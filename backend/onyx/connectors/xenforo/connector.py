@@ -12,24 +12,24 @@ can be used to specify a state from which to start loading documents.
 """
 
 import re
-from datetime import datetime
-from datetime import timedelta
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
 
-import pytz
 import requests
-from bs4 import BeautifulSoup
-from bs4 import Tag
+from bs4 import BeautifulSoup, Tag
 
 from onyx.configs.constants import DocumentSource
-from onyx.connectors.cross_connector_utils.miscellaneous_utils import datetime_to_utc
-from onyx.connectors.interfaces import GenerateDocumentsOutput
-from onyx.connectors.interfaces import LoadConnector
-from onyx.connectors.models import BasicExpertInfo
-from onyx.connectors.models import Document
-from onyx.connectors.models import TextSection
+from onyx.connectors.interfaces import GenerateDocumentsOutput, LoadConnector
+from onyx.connectors.models import (
+    BasicExpertInfo,
+    ConnectorMissingCredentialError,
+    Document,
+    HierarchyNode,
+    TextSection,
+)
+from onyx.connectors.outbound_http import connector_http_session
+from onyx.utils.datetime import datetime_to_utc
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
@@ -47,23 +47,20 @@ def get_title(soup: BeautifulSoup) -> str:
 
 def get_pages(soup: BeautifulSoup, url: str) -> list[str]:
     page_tags = soup.select("li.pageNav-page")
-    page_numbers = []
-    for button in page_tags:
-        if re.match(r"^\d+$", button.text):
-            page_numbers.append(button.text)
+    page_numbers = [
+        button.text for button in page_tags if re.match(r"^\d+$", button.text)
+    ]
 
     max_pages = int(max(page_numbers, key=int)) if page_numbers else 1
 
-    all_pages = []
-    for x in range(1, int(max_pages) + 1):
-        all_pages.append(f"{url}page-{x}")
+    all_pages = [f"{url}page-{x}" for x in range(1, int(max_pages) + 1)]
     return all_pages
 
 
 def parse_post_date(post_element: BeautifulSoup) -> datetime:
     el = post_element.find("time")
     if not isinstance(el, Tag) or "datetime" not in el.attrs:
-        return datetime.utcfromtimestamp(0).replace(tzinfo=timezone.utc)
+        return datetime.fromtimestamp(0, tz=timezone.utc)
 
     date_value = el["datetime"]
 
@@ -116,6 +113,7 @@ def scrape_page_posts(
                     "time": formatted_time,
                 },
                 doc_updated_at=post_date,
+                doc_created_at=post_date,
             )
 
             documents.append(document)
@@ -129,8 +127,9 @@ class XenforoConnector(LoadConnector):
     def __init__(self, base_url: str) -> None:
         self.base_url = base_url
         self.initial_run = not XenforoConnector.has_been_run_before
-        self.start = datetime.utcnow().replace(tzinfo=pytz.utc) - timedelta(days=1)
+        self.start = datetime.now(tz=timezone.utc) - timedelta(days=1)
         self.cookies: dict[str, str] = {}
+        self.session: requests.Session | None = None
         # mimic user browser to avoid being blocked by the website (see: https://www.useragents.me/)
         self.headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -141,14 +140,13 @@ class XenforoConnector(LoadConnector):
     def load_credentials(self, credentials: dict[str, Any]) -> dict[str, Any] | None:
         if credentials:
             logger.warning("Unexpected credentials provided for Xenforo Connector")
+        self.session = connector_http_session()
         return None
 
     def load_from_state(self) -> GenerateDocumentsOutput:
-        # Standardize URL to always end in /.
         if self.base_url[-1] != "/":
             self.base_url += "/"
 
-        # Remove all extra parameters from the end such as page, post.
         matches = ("threads/", "boards/", "forums/")
         for each in matches:
             if each in self.base_url:
@@ -162,34 +160,35 @@ class XenforoConnector(LoadConnector):
                 except ValueError:
                     pass
 
-        doc_batch: list[Document] = []
+        doc_batch: list[Document | HierarchyNode] = []
         all_threads = []
 
-        # If the URL contains "boards/" or "forums/", find all threads.
         if "boards/" in self.base_url or "forums/" in self.base_url:
             pages = get_pages(self.requestsite(self.base_url), self.base_url)
 
-            # Get all pages on thread_list_page
             for pre_count, thread_list_page in enumerate(pages, start=1):
                 logger.info(
-                    f"Getting pages from thread_list_page.. Current: {pre_count}/{len(pages)}\r"
+                    "Getting pages from thread_list_page.. Current: %s/%s\r",
+                    pre_count,
+                    len(pages),
                 )
                 all_threads += self.get_threads(thread_list_page)
-        # If the URL contains "threads/", add the thread to the list.
         elif "threads/" in self.base_url:
             all_threads.append(self.base_url)
 
-        # Process all threads
         for thread_count, thread_url in enumerate(all_threads, start=1):
             soup = self.requestsite(thread_url)
             if soup is None:
-                logger.error(f"Failed to load page: {self.base_url}")
+                logger.error("Failed to load page: %s", self.base_url)
                 continue
             pages = get_pages(soup, thread_url)
-            # Getting all pages for all threads
             for page_index, page in enumerate(pages, start=1):
                 logger.info(
-                    f"Progress: Page {page_index}/{len(pages)} - Thread {thread_count}/{len(all_threads)}\r"
+                    "Progress: Page %s/%s - Thread %s/%s\r",
+                    page_index,
+                    len(pages),
+                    thread_count,
+                    len(all_threads),
                 )
                 soup_page = self.requestsite(page)
                 doc_batch.extend(
@@ -219,19 +218,22 @@ class XenforoConnector(LoadConnector):
         return threads
 
     def requestsite(self, url: str) -> BeautifulSoup:
+        if self.session is None:
+            raise ConnectorMissingCredentialError("Xenforo")
         try:
-            response = requests.get(
+            response = self.session.get(
                 url, cookies=self.cookies, headers=self.headers, timeout=10
             )
             if response.status_code != 200:
                 logger.error(
-                    f"<{url}> Request Error: {response.status_code} - {response.reason}"
+                    "<%s> Request Error: %s - %s",
+                    url,
+                    response.status_code,
+                    response.reason,
                 )
             return BeautifulSoup(response.text, "html.parser")
-        except TimeoutError:
-            logger.error("Timed out Error.")
-        except Exception as e:
-            logger.error(f"Error on {url}")
+        except requests.RequestException as e:
+            logger.error("Error on %s", url)
             logger.exception(e)
         return BeautifulSoup("", "html.parser")
 
@@ -241,5 +243,6 @@ if __name__ == "__main__":
         # base_url="https://cassiopaea.org/forum/threads/how-to-change-your-emotional-state.41381/"
         base_url="https://xenforo.com/community/threads/whats-new-with-enhanced-search-resource-manager-and-media-gallery-in-xenforo-2-3.220935/"
     )
+    connector.load_credentials({})
     document_batches = connector.load_from_state()
     print(next(document_batches))

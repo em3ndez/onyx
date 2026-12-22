@@ -1,5 +1,7 @@
-import { cn } from "@/lib/utils";
-import { FieldContext } from "./FieldContext";
+"use client";
+
+import { cn, richNodes } from "@opal/utils";
+import { FieldContext } from "@opal/form";
 import {
   ControlProps,
   DescriptionProps,
@@ -10,10 +12,11 @@ import {
   APIMessageProps,
 } from "./types";
 import React, { useId, useMemo } from "react";
-import { useFieldContext } from "./FieldContext";
+import { useTranslations } from "next-intl";
+import { useFieldContext } from "@opal/form";
 import { Slot } from "@radix-ui/react-slot";
-import Text from "../texts/Text";
-import { FieldMessage } from "../messages/FieldMessage";
+import { Text } from "@opal/components";
+import { FieldMessage } from "@opal/form";
 
 export const FormFieldRoot: React.FC<FormFieldRootProps> = ({
   id,
@@ -56,27 +59,43 @@ export const FormFieldLabel: React.FC<LabelProps> = ({
   leftIcon,
   rightIcon,
   optional,
+  required,
+  rightAction,
   className,
   children,
   ...props
 }) => {
+  const t = useTranslations("common.formField");
   const { baseId } = useFieldContext();
   return (
     <label
       id={`${baseId}-label`}
       htmlFor={`${baseId}-control`}
       className={cn(
-        "ml-0.5 text-text-04 font-main-ui-action flex flex-row",
+        "ms-0.5 text-text-04 font-main-ui-action flex flex-row items-center gap-1",
         className
       )}
       {...props}
     >
+      {leftIcon && <span className="flex items-center">{leftIcon}</span>}
       {children}
-      {optional ? (
-        <Text text03 mainUiMuted className="mx-0.5">
-          {"(Optional)"}
-        </Text>
+      {required ? (
+        <span className="mx-0.5">
+          <Text font="main-ui-muted" color="text-03">
+            {t("required.label")}
+          </Text>
+        </span>
+      ) : optional ? (
+        <span className="mx-0.5">
+          <Text font="main-ui-muted" color="text-03">
+            {t("optional.label")}
+          </Text>
+        </span>
       ) : null}
+      {rightIcon && <span className="flex items-center">{rightIcon}</span>}
+      {rightAction && (
+        <span className="ms-auto flex items-center">{rightAction}</span>
+      )}
     </label>
   );
 };
@@ -111,21 +130,16 @@ export const FormFieldControl: React.FC<ControlProps> = ({
 export const FormFieldDescription: React.FC<DescriptionProps> = ({
   className,
   children,
-  ...props
 }) => {
   const { baseId } = useFieldContext();
   const content = children;
   if (!content) return null;
   return (
-    <Text
-      id={`${baseId}-desc`}
-      text03
-      secondaryBody
-      className={cn("ml-0.5", className)}
-      {...props}
-    >
-      {content}
-    </Text>
+    <div className={cn("ms-0.5", className)}>
+      <Text as="p" id={`${baseId}-desc`} font="secondary-body" color="text-03">
+        {typeof content === "string" ? content : richNodes(content)}
+      </Text>
+    </div>
   );
 };
 
@@ -137,7 +151,6 @@ export const FormFieldMessage: React.FC<MessageProps> = ({
   const { baseId, state } = useFieldContext();
   let tempState = state;
   let content = messages?.[tempState];
-  // If the state is success and there is no content, set the state to idle and use the idle message
   if (tempState === "success" && !content) {
     tempState = "idle";
     content = messages?.idle;

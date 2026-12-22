@@ -1,20 +1,44 @@
 "use client";
 
-import { usePopup } from "@/components/admin/connectors/Popup";
-import { SlackBot, ValidSources } from "@/lib/types";
-import { useRouter } from "next/navigation";
+import { useNavigation } from "@opal/navigation";
+import { toast } from "@opal/layouts";
+import { SlackBot } from "@/lib/types";
+import { useTranslations } from "next-intl";
 import { useState, useEffect, useRef } from "react";
 import { updateSlackBotField } from "@/lib/updateSlackBotField";
-import { Checkbox } from "@/app/admin/settings/SettingsForm";
 import { SlackTokensForm } from "./SlackTokensForm";
-import { SourceIcon } from "@/components/SourceIcon";
+
 import { EditableStringFieldDisplay } from "@/components/EditableStringFieldDisplay";
 import { deleteSlackBot } from "./new/lib";
-import { GenericConfirmModal } from "@/components/modals/GenericConfirmModal";
-import Button from "@/refresh-components/buttons/Button";
-import SvgTrash from "@/icons/trash";
-import SvgChevronDownSmall from "@/icons/chevron-down-small";
-import { cn } from "@/lib/utils";
+import GenericConfirmModal from "@/sections/modals/GenericConfirmModal";
+import {
+  Button,
+  InputCheckbox as OpalInputCheckbox,
+  useCreateModal,
+} from "@opal/components";
+import { cn } from "@opal/utils";
+import { SvgChevronDownSmall, SvgTrash } from "@opal/icons";
+
+function InputCheckbox({
+  label,
+  checked,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  onChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
+}) {
+  return (
+    <label className="flex items-center gap-2 text-xs cursor-pointer">
+      <OpalInputCheckbox
+        checked={checked}
+        onChange={onChange}
+        aria-label={label}
+      />
+      <span className="block font-medium text-text-700 text-sm">{label}</span>
+    </label>
+  );
+}
 
 export const ExistingSlackBotForm = ({
   existingSlackBot,
@@ -23,12 +47,12 @@ export const ExistingSlackBotForm = ({
   existingSlackBot: SlackBot;
   refreshSlackBot?: () => void;
 }) => {
+  const t = useTranslations("admin.slackBots");
   const [isExpanded, setIsExpanded] = useState(false);
   const [formValues, setFormValues] = useState(existingSlackBot);
-  const { popup, setPopup } = usePopup();
-  const router = useRouter();
+  const navigation = useNavigation();
   const dropdownRef = useRef<HTMLDivElement>(null);
-  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const deleteModal = useCreateModal();
 
   const handleUpdateField = async (
     field: keyof SlackBot,
@@ -43,15 +67,8 @@ export const ExistingSlackBotForm = ({
       if (!response.ok) {
         throw new Error(await response.text());
       }
-      setPopup({
-        message: `Connector ${field} updated successfully`,
-        type: "success",
-      });
     } catch (error) {
-      setPopup({
-        message: `Failed to update connector ${field}`,
-        type: "error",
-      });
+      toast.error(t("updateForm.fieldUpdateFailed.toast", { field }));
     }
     setFormValues((prev) => ({ ...prev, [field]: value }));
   };
@@ -75,13 +92,9 @@ export const ExistingSlackBotForm = ({
 
   return (
     <div>
-      {popup}
       <div className="flex items-center justify-between h-14">
         <div className="flex items-center gap-2">
-          <div className="my-auto">
-            <SourceIcon iconSize={32} sourceType={ValidSources.Slack} />
-          </div>
-          <div className="ml-1">
+          <div>
             <EditableStringFieldDisplay
               value={formValues.name}
               isEditable={true}
@@ -94,35 +107,33 @@ export const ExistingSlackBotForm = ({
         <div className="flex flex-col" ref={dropdownRef}>
           <div className="flex items-center gap-4">
             <Button
-              leftIcon={({ className }) => (
+              prominence="secondary"
+              icon={({ className }) => (
                 <SvgChevronDownSmall
                   className={cn(className, !isExpanded && "-rotate-90")}
                 />
               )}
               onClick={() => setIsExpanded(!isExpanded)}
-              secondary
             >
-              Update Tokens
+              {t("updateForm.updateTokensButton.label")}
             </Button>
             <Button
-              danger
-              onClick={() => setShowDeleteModal(true)}
-              leftIcon={SvgTrash}
+              variant="danger"
+              onClick={() => deleteModal.toggle(true)}
+              icon={SvgTrash}
             >
-              Delete
+              {t("updateForm.deleteButton.label")}
             </Button>
           </div>
 
           {isExpanded && (
-            <div className="bg-background border rounded-lg border-background-200 shadow-lg absolute mt-12 right-0 z-10 w-full md:w-3/4 lg:w-1/2">
+            <div className="bg-background border rounded-lg border-background-200 shadow-lg absolute mt-12 end-0 z-10 w-full md:w-3/4 lg:w-1/2">
               <div className="p-4">
                 <SlackTokensForm
                   isUpdate={true}
                   initialValues={formValues}
                   existingSlackBotId={existingSlackBot.id}
                   refreshSlackBot={refreshSlackBot}
-                  setPopup={setPopup}
-                  router={router}
                   onValuesChange={(values) => setFormValues(values)}
                 />
               </div>
@@ -132,39 +143,33 @@ export const ExistingSlackBotForm = ({
       </div>
       <div className="mt-2">
         <div className="inline-block border rounded-lg border-background-200 p-2">
-          <Checkbox
-            label="Enabled"
+          <InputCheckbox
+            label={t("updateForm.enabledCheckbox.label")}
             checked={formValues.enabled}
             onChange={(e) => handleUpdateField("enabled", e.target.checked)}
           />
         </div>
-        {showDeleteModal && (
+        <deleteModal.Provider>
           <GenericConfirmModal
-            title="Delete Slack Bot"
-            message="Are you sure you want to delete this Slack bot? This action cannot be undone."
-            confirmText="Delete"
-            onClose={() => setShowDeleteModal(false)}
+            title={t("deleteModal.title")}
+            message={t("deleteModal.message")}
+            confirmText={t("deleteModal.confirmButton.label")}
+            onClose={() => deleteModal.toggle(false)}
             onConfirm={async () => {
               try {
                 const response = await deleteSlackBot(existingSlackBot.id);
                 if (!response.ok) {
                   throw new Error(await response.text());
                 }
-                setPopup({
-                  message: "Slack bot deleted successfully",
-                  type: "success",
-                });
-                router.push("/admin/bots");
+                toast.success(t("deleteModal.success.toast"));
+                navigation.go("/admin/bots");
               } catch (error) {
-                setPopup({
-                  message: "Failed to delete Slack bot",
-                  type: "error",
-                });
+                toast.error(t("deleteModal.error.toast"));
               }
-              setShowDeleteModal(false);
+              deleteModal.toggle(false);
             }}
           />
-        )}
+        </deleteModal.Provider>
       </div>
     </div>
   );

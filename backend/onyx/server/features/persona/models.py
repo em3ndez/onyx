@@ -1,21 +1,129 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel
-from pydantic import Field
+from pydantic import BaseModel, Field, field_validator
 
-from onyx.context.search.enums import RecencyBiasSetting
-from onyx.db.models import Persona
-from onyx.db.models import PersonaLabel
-from onyx.db.models import StarterMessage
+from onyx.configs.constants import DocumentSource
+from onyx.db.enums import (
+    HierarchyNodeType,
+    PersonaAccessLevel,
+    PersonaSharePermission,
+    PersonaSharingStatus,
+)
+from onyx.db.models import (
+    Document,
+    HierarchyNode,
+    Persona,
+    PersonaLabel,
+    StarterMessage,
+)
+from onyx.db.persona_sharing import derive_persona_sharing_status
+from onyx.integrations.models import (
+    PersonaIntegrationLink,
+    PersonaIntegrationSnapshot,
+)
 from onyx.server.features.document_set.models import DocumentSetSummary
-from onyx.server.features.tool.models import should_expose_tool_to_fe
 from onyx.server.features.tool.models import ToolSnapshot
+from onyx.server.features.tool.tool_visibility import should_expose_tool_to_fe
 from onyx.server.models import MinimalUserSnapshot
 from onyx.utils.logger import setup_logger
 
-
 logger = setup_logger()
+
+
+class PersonaUserShare(BaseModel):
+    user: MinimalUserSnapshot
+    permission: PersonaSharePermission
+
+
+class PersonaGroupShare(BaseModel):
+    group_id: int
+    group_name: str
+    permission: PersonaSharePermission
+
+
+class PersonaOwnerGroupSnapshot(BaseModel):
+    id: int
+    name: str
+
+
+def _user_shares_from_model(persona: Persona) -> list[PersonaUserShare]:
+    return [
+        PersonaUserShare(
+            user=MinimalUserSnapshot(id=share.user.id, email=share.user.email),
+            permission=share.permission,
+        )
+        for share in persona.user_shares
+        if share.user is not None
+    ]
+
+
+def _group_shares_from_model(persona: Persona) -> list[PersonaGroupShare]:
+    return [
+        PersonaGroupShare(
+            group_id=share.user_group_id,
+            group_name=share.user_group.name,
+            permission=share.permission,
+        )
+        for share in persona.group_shares
+        if share.user_group is not None
+    ]
+
+
+def _owner_group_from_model(persona: Persona) -> PersonaOwnerGroupSnapshot | None:
+    if persona.owner_group is None:
+        return None
+    return PersonaOwnerGroupSnapshot(
+        id=persona.owner_group.id, name=persona.owner_group.name
+    )
+
+
+class HierarchyNodeSnapshot(BaseModel):
+    """Minimal representation of a hierarchy node for persona responses."""
+
+    id: int
+    raw_node_id: str
+    display_name: str
+    link: str | None
+    source: DocumentSource
+    node_type: HierarchyNodeType
+
+    @classmethod
+    def from_model(cls, node: HierarchyNode) -> "HierarchyNodeSnapshot":
+        return HierarchyNodeSnapshot(
+            id=node.id,
+            raw_node_id=node.raw_node_id,
+            display_name=node.display_name,
+            link=node.link,
+            source=node.source,
+            node_type=node.node_type,
+        )
+
+
+class AttachedDocumentSnapshot(BaseModel):
+    """Minimal representation of an attached document for persona responses."""
+
+    id: str
+    title: str
+    link: str | None
+    parent_id: int | None
+    last_modified: datetime | None
+    last_synced: datetime | None
+    source: DocumentSource | None
+
+    @classmethod
+    def from_model(cls, doc: Document) -> "AttachedDocumentSnapshot":
+        return AttachedDocumentSnapshot(
+            id=doc.id,
+            title=doc.semantic_id,
+            link=doc.link,
+            parent_id=doc.parent_hierarchy_node_id,
+            last_modified=doc.doc_updated_at,
+            last_synced=doc.last_synced,
+            source=(
+                doc.parent_hierarchy_node.source if doc.parent_hierarchy_node else None
+            ),  # TODO(evan) we really should just store this in the document table directly
+        )
 
 
 class PromptSnapshot(BaseModel):
@@ -25,7 +133,6 @@ class PromptSnapshot(BaseModel):
     system_prompt: str
     task_prompt: str
     datetime_aware: bool
-    # Not including persona info, not needed
 
     @classmethod
     def from_model(cls, persona: Persona) -> "PromptSnapshot":
@@ -43,7 +150,6 @@ class PromptSnapshot(BaseModel):
         )
 
 
-# More minimal request for generating a persona prompt
 class GenerateStarterMessageRequest(BaseModel):
     name: str
     description: str
@@ -56,106 +162,155 @@ class PersonaUpsertRequest(BaseModel):
     name: str
     description: str
     document_set_ids: list[int]
-    num_chunks: float
-    is_public: bool
-    recency_bias: RecencyBiasSetting
-    llm_filter_extraction: bool
-    llm_relevance_filter: bool
-    llm_model_provider_override: str | None = None
-    llm_model_version_override: str | None = None
+    # None leaves the stored value/shares unchanged — sharing is managed by
+    # the share endpoint, so form saves must not clobber it with stale state
+    is_public: bool | None = None
+    default_model_configuration_id: int | None = None
     starter_messages: list[StarterMessage] | None = None
-    # For Private Personas, who should be able to access these
-    users: list[UUID] = Field(default_factory=list)
-    groups: list[int] = Field(default_factory=list)
-    # e.g. ID of SearchTool or ImageGenerationTool or <USER_DEFINED_TOOL>
+    users: list[UUID] | None = None
+    groups: list[int] | None = None
     tool_ids: list[int]
-    icon_color: str | None = None
-    icon_shape: int | None = None
+    # The integrations of the agent with their action settings. None keeps
+    # the current links, except the links of integrations that have an
+    # OpenAPI tool or an old MCP tool: tool_ids replaces those, so a link that
+    # tool_ids does not select is removed.
+    integrations: list[PersonaIntegrationLink] | None = None
     remove_image: bool | None = None
-    uploaded_image_id: str | None = None  # New field for uploaded image
+    uploaded_image_id: str | None = None
+    icon_name: str | None = None
     search_start_date: datetime | None = None
     label_ids: list[int] | None = None
-    is_default_persona: bool = False
+    # None preserves the stored value; non-admins can never change it
+    is_featured: bool | None = None
     display_priority: int | None = None
-    # Accept string UUIDs from frontend
     user_file_ids: list[str] | None = None
+    # Hierarchy nodes (folders, spaces, channels) attached for scoped search.
+    # None leaves the stored attachments alone; [] clears them. Without this a
+    # client updating any other field had to read both lists back and resend
+    # them, which reverts an attachment added in between.
+    hierarchy_node_ids: list[int] | None = None
+    # Individual documents attached for scoped search; same None semantics
+    document_ids: list[str] | None = None
 
-    # prompt fields
     system_prompt: str
+    replace_base_system_prompt: bool = False
     task_prompt: str
     datetime_aware: bool
+
+    @field_validator("integrations")
+    @classmethod
+    def _one_link_for_each_integration(
+        cls, value: list[PersonaIntegrationLink] | None
+    ) -> list[PersonaIntegrationLink] | None:
+        if value is not None:
+            ids = [link.integration_id for link in value]
+            if len(ids) != len(set(ids)):
+                raise ValueError("Each integration can appear only one time.")
+        return value
 
 
 class MinimalPersonaSnapshot(BaseModel):
     """Minimal persona model optimized for ChatPage.tsx - only includes fields actually used"""
 
-    # Core fields used by ChatPage
     id: int
     name: str
     description: str
-    # Used for retrieval capability checking
     tools: list[ToolSnapshot]
     starter_messages: list[StarterMessage] | None
 
-    llm_relevance_filter: bool
-    llm_filter_extraction: bool
-
     # only show document sets in the UI that the assistant has access to
     document_sets: list[DocumentSetSummary]
-    llm_model_version_override: str | None
-    llm_model_provider_override: str | None
+    hierarchy_node_count: int
+    attached_document_count: int
+    knowledge_sources: list[DocumentSource]
+    default_model_configuration_id: int | None
 
     uploaded_image_id: str | None
-    icon_shape: int | None
-    icon_color: str | None
+    icon_name: str | None
 
     is_public: bool
-    is_visible: bool
+    is_listed: bool
     display_priority: int | None
-    is_default_persona: bool
+    is_featured: bool
     builtin_persona: bool
 
-    # Used for filtering
     labels: list["PersonaLabelSnapshot"]
 
-    # Used to display ownership
     owner: MinimalUserSnapshot | None
+    owner_group: PersonaOwnerGroupSnapshot | None
+    user_permission: PersonaAccessLevel | None = None
+    # Per-action affordance map for the requesting user; empty on paths that don't
+    # stamp it (fail-closed on the client). List endpoints stamp it so each card
+    # doesn't refetch the full agent just to gate its icons.
+    permissions: dict[str, bool] = Field(default_factory=dict)
 
     @classmethod
-    def from_model(cls, persona: Persona) -> "MinimalPersonaSnapshot":
+    def from_model(
+        cls,
+        persona: Persona,
+        user_permission: PersonaAccessLevel | None = None,
+        # Fail closed: the owner email is PII and is only included when a caller
+        # explicitly opts in (owner / admin paths). See the DB-layer callers.
+        include_owner_email: bool = False,
+    ) -> "MinimalPersonaSnapshot":
+        sources: set[DocumentSource] = set()
+
+        for doc_set in persona.document_sets:
+            for cc_pair in doc_set.connector_credential_pairs:
+                sources.add(cc_pair.connector.source)
+            for fed_ds in doc_set.federated_connectors:
+                non_fed = fed_ds.federated_connector.source.to_non_federated_source()
+                if non_fed is not None:
+                    sources.add(non_fed)
+
+        for node in persona.hierarchy_nodes:
+            sources.add(node.source)
+
+        for doc in persona.attached_documents:
+            if doc.parent_hierarchy_node:
+                sources.add(doc.parent_hierarchy_node.source)
+
+        if persona.user_files:
+            sources.add(DocumentSource.USER_FILE)
+
         return MinimalPersonaSnapshot(
-            # Core fields actually used by ChatPage
             id=persona.id,
             name=persona.name,
             description=persona.description,
             tools=[
-                ToolSnapshot.from_model(tool)
+                ToolSnapshot.from_model(tool, with_headers=False)
                 for tool in persona.tools
                 if should_expose_tool_to_fe(tool)
             ],
             starter_messages=persona.starter_messages,
-            llm_relevance_filter=persona.llm_relevance_filter,
-            llm_filter_extraction=persona.llm_filter_extraction,
             document_sets=[
                 DocumentSetSummary.from_model(document_set)
                 for document_set in persona.document_sets
             ],
-            llm_model_version_override=persona.llm_model_version_override,
-            llm_model_provider_override=persona.llm_model_provider_override,
+            hierarchy_node_count=len(persona.hierarchy_nodes),
+            attached_document_count=len(persona.attached_documents),
+            knowledge_sources=list(sources),
+            default_model_configuration_id=persona.default_model_configuration_id,
             uploaded_image_id=persona.uploaded_image_id,
-            icon_shape=persona.icon_shape,
-            icon_color=persona.icon_color,
+            icon_name=persona.icon_name,
             is_public=persona.is_public,
-            is_visible=persona.is_visible,
+            is_listed=persona.is_listed,
             display_priority=persona.display_priority,
-            is_default_persona=persona.is_default_persona,
+            is_featured=persona.is_featured,
             builtin_persona=persona.builtin_persona,
             labels=[PersonaLabelSnapshot.from_model(label) for label in persona.labels],
             owner=(
-                MinimalUserSnapshot(id=persona.user.id, email=persona.user.email)
+                # Owner email is PII: keep the id (needed for ownership/creator
+                # filtering) but blank the email for non-owner/non-admin callers.
+                MinimalUserSnapshot(
+                    id=persona.user.id,
+                    email=persona.user.email if include_owner_email else "",
+                )
                 if persona.user
                 else None
             ),
+            owner_group=_owner_group_from_model(persona),
+            user_permission=user_permission,
         )
 
 
@@ -164,30 +319,34 @@ class PersonaSnapshot(BaseModel):
     name: str
     description: str
     is_public: bool
-    is_visible: bool
-    icon_shape: int | None
-    icon_color: str | None
+    is_listed: bool
     uploaded_image_id: str | None
-    # Return string UUIDs to frontend for consistency
+    icon_name: str | None
     user_file_ids: list[str]
     display_priority: int | None
-    is_default_persona: bool
+    is_featured: bool
     builtin_persona: bool
     starter_messages: list[StarterMessage] | None
-    llm_relevance_filter: bool
-    llm_filter_extraction: bool
     tools: list[ToolSnapshot]
     labels: list["PersonaLabelSnapshot"]
     owner: MinimalUserSnapshot | None
+    owner_group: PersonaOwnerGroupSnapshot | None
     users: list[MinimalUserSnapshot]
     groups: list[int]
+    user_shares: list[PersonaUserShare]
+    group_shares: list[PersonaGroupShare]
+    public_permission: PersonaSharePermission
+    sharing_status: PersonaSharingStatus
     document_sets: list[DocumentSetSummary]
-    llm_model_provider_override: str | None
-    llm_model_version_override: str | None
-    num_chunks: float | None
+    default_model_configuration_id: int | None = None
+    hierarchy_nodes: list[HierarchyNodeSnapshot] = Field(default_factory=list)
+    attached_documents: list[AttachedDocumentSnapshot] = Field(default_factory=list)
+    # Per-action affordance map for the requesting user, stamped by the endpoint. Empty
+    # where unstamped, so the client fails closed. Inherited by FullPersonaSnapshot.
+    permissions: dict[str, bool] = Field(default_factory=dict)
 
-    # Embedded prompt fields (no longer separate prompt_ids)
     system_prompt: str | None = None
+    replace_base_system_prompt: bool = False
     task_prompt: str | None = None
     datetime_aware: bool = True
 
@@ -198,52 +357,63 @@ class PersonaSnapshot(BaseModel):
             name=persona.name,
             description=persona.description,
             is_public=persona.is_public,
-            is_visible=persona.is_visible,
-            icon_shape=persona.icon_shape,
-            icon_color=persona.icon_color,
+            is_listed=persona.is_listed,
             uploaded_image_id=persona.uploaded_image_id,
+            icon_name=persona.icon_name,
             user_file_ids=[str(file.id) for file in persona.user_files],
             display_priority=persona.display_priority,
-            is_default_persona=persona.is_default_persona,
+            is_featured=persona.is_featured,
             builtin_persona=persona.builtin_persona,
             starter_messages=persona.starter_messages,
-            llm_relevance_filter=persona.llm_relevance_filter,
-            llm_filter_extraction=persona.llm_filter_extraction,
             tools=[
-                ToolSnapshot.from_model(tool)
+                ToolSnapshot.from_model(tool, with_headers=False)
                 for tool in persona.tools
                 if should_expose_tool_to_fe(tool)
             ],
             labels=[PersonaLabelSnapshot.from_model(label) for label in persona.labels],
+            hierarchy_nodes=[
+                HierarchyNodeSnapshot.from_model(node)
+                for node in persona.hierarchy_nodes
+            ],
+            attached_documents=[
+                AttachedDocumentSnapshot.from_model(doc)
+                for doc in persona.attached_documents
+            ],
             owner=(
                 MinimalUserSnapshot(id=persona.user.id, email=persona.user.email)
                 if persona.user
                 else None
             ),
+            owner_group=_owner_group_from_model(persona),
             users=[
                 MinimalUserSnapshot(id=user.id, email=user.email)
                 for user in persona.users
             ],
             groups=[user_group.id for user_group in persona.groups],
+            user_shares=_user_shares_from_model(persona),
+            group_shares=_group_shares_from_model(persona),
+            public_permission=persona.public_permission,
+            sharing_status=derive_persona_sharing_status(persona),
             document_sets=[
                 DocumentSetSummary.from_model(document_set_model)
                 for document_set_model in persona.document_sets
             ],
-            llm_model_provider_override=persona.llm_model_provider_override,
-            llm_model_version_override=persona.llm_model_version_override,
-            num_chunks=persona.num_chunks,
+            default_model_configuration_id=persona.default_model_configuration_id,
             system_prompt=persona.system_prompt,
+            replace_base_system_prompt=persona.replace_base_system_prompt,
             task_prompt=persona.task_prompt,
             datetime_aware=persona.datetime_aware,
         )
 
 
-# Model with full context on perona's internal settings
+# Model with full context on persona's internal settings
 # This is used for flows which need to know all settings
 class FullPersonaSnapshot(PersonaSnapshot):
     search_start_date: datetime | None = None
-    llm_relevance_filter: bool = False
-    llm_filter_extraction: bool = False
+    integrations: list[PersonaIntegrationSnapshot] = Field(default_factory=list)
+    user_permission: PersonaAccessLevel | None = None
+    admin_count: int = 0
+    ownership_vacant: bool = False
 
     @classmethod
     def from_model(
@@ -261,13 +431,12 @@ class FullPersonaSnapshot(PersonaSnapshot):
             name=persona.name,
             description=persona.description,
             is_public=persona.is_public,
-            is_visible=persona.is_visible,
-            icon_shape=persona.icon_shape,
-            icon_color=persona.icon_color,
+            is_listed=persona.is_listed,
             uploaded_image_id=persona.uploaded_image_id,
+            icon_name=persona.icon_name,
             user_file_ids=[str(file.id) for file in persona.user_files],
             display_priority=persona.display_priority,
-            is_default_persona=persona.is_default_persona,
+            is_featured=persona.is_featured,
             builtin_persona=persona.builtin_persona,
             starter_messages=persona.starter_messages,
             users=[
@@ -275,28 +444,38 @@ class FullPersonaSnapshot(PersonaSnapshot):
                 for user in persona.users
             ],
             groups=[user_group.id for user_group in persona.groups],
+            user_shares=_user_shares_from_model(persona),
+            group_shares=_group_shares_from_model(persona),
+            public_permission=persona.public_permission,
+            sharing_status=derive_persona_sharing_status(persona),
             tools=[
-                ToolSnapshot.from_model(tool)
+                ToolSnapshot.from_model(tool, with_headers=False)
                 for tool in persona.tools
                 if should_expose_tool_to_fe(tool)
             ],
             labels=[PersonaLabelSnapshot.from_model(label) for label in persona.labels],
+            hierarchy_nodes=[
+                HierarchyNodeSnapshot.from_model(node)
+                for node in persona.hierarchy_nodes
+            ],
+            attached_documents=[
+                AttachedDocumentSnapshot.from_model(doc)
+                for doc in persona.attached_documents
+            ],
             owner=(
                 MinimalUserSnapshot(id=persona.user.id, email=persona.user.email)
                 if persona.user
                 else None
             ),
+            owner_group=_owner_group_from_model(persona),
             document_sets=[
                 DocumentSetSummary.from_model(document_set_model)
                 for document_set_model in persona.document_sets
             ],
-            num_chunks=persona.num_chunks,
             search_start_date=persona.search_start_date,
-            llm_relevance_filter=persona.llm_relevance_filter,
-            llm_filter_extraction=persona.llm_filter_extraction,
-            llm_model_provider_override=persona.llm_model_provider_override,
-            llm_model_version_override=persona.llm_model_version_override,
+            default_model_configuration_id=persona.default_model_configuration_id,
             system_prompt=persona.system_prompt,
+            replace_base_system_prompt=persona.replace_base_system_prompt,
             task_prompt=persona.task_prompt,
             datetime_aware=persona.datetime_aware,
         )

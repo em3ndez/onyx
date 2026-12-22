@@ -1,7 +1,8 @@
+{{- if .Values.vectorDB.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "onyx.fullname" . }}-indexing-model-service
+  name: {{ include "onyx.resourceName" (list . "indexing-model-service") }}
   labels:
     {{- include "onyx.labels" . | nindent 4 }}
 spec:
@@ -16,3 +17,4 @@ spec:
       port: {{ .Values.indexCapability.service.servicePort  }}
       targetPort: {{ .Values.indexCapability.service.targetPort }}
   type: {{ .Values.indexCapability.service.type }}
+{{- end }}

@@ -3,17 +3,18 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
-from sqlalchemy.orm import joinedload
-from sqlalchemy.orm import selectinload
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from onyx.configs.constants import FederatedConnectorSource
 from onyx.db.engine.sql_engine import get_session_with_current_tenant
-from onyx.db.models import DocumentSet
-from onyx.db.models import FederatedConnector
-from onyx.db.models import FederatedConnector__DocumentSet
-from onyx.db.models import FederatedConnectorOAuthToken
+from onyx.db.models import (
+    DocumentSet,
+    FederatedConnector,
+    FederatedConnector__DocumentSet,
+    FederatedConnectorOAuthToken,
+)
 from onyx.federated_connectors.factory import get_federated_connector
+from onyx.utils.encryption import reject_masked_credentials
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
@@ -28,6 +29,10 @@ def fetch_federated_connector_by_id(
     )
     result = db_session.execute(stmt)
     return result.scalar_one_or_none()
+
+
+def has_federated_connectors(db_session: Session) -> bool:
+    return bool(db_session.scalar(select(select(FederatedConnector.id).exists())))
 
 
 def fetch_all_federated_connectors(db_session: Session) -> list[FederatedConnector]:
@@ -51,11 +56,10 @@ def validate_federated_connector_credentials(
 ) -> bool:
     """Validate credentials for a federated connector using the connector's validation logic."""
     try:
-        # the initialization will fail if the credentials are invalid
         get_federated_connector(source, credentials)
         return True
     except Exception as e:
-        logger.error(f"Error validating credentials for source {source}: {e}")
+        logger.error("Error validating credentials for source %s: %s", source, e)
         return False
 
 
@@ -66,16 +70,16 @@ def create_federated_connector(
     config: dict[str, Any] | None = None,
 ) -> FederatedConnector:
     """Create a new federated connector with credential and config validation."""
+    reject_masked_credentials(credentials)
+
     # Validate credentials before creating
     if not validate_federated_connector_credentials(source, credentials):
         raise ValueError(
             f"Invalid credentials for federated connector source: {source}"
         )
 
-    # Validate config using connector-specific validation
     if config:
         try:
-            # Get connector instance to access validate_config method
             connector = get_federated_connector(source, credentials)
             if not connector.validate_config(config):
                 raise ValueError(
@@ -110,13 +114,11 @@ def update_federated_connector_oauth_token(
     existing_token = db_session.execute(stmt).scalar_one_or_none()
 
     if existing_token:
-        # Update existing token
-        existing_token.token = token
+        existing_token.token = token  # ty: ignore[invalid-assignment]
         existing_token.expires_at = expires_at
         db_session.commit()
         return existing_token
     else:
-        # Create new token
         oauth_token = FederatedConnectorOAuthToken(
             federated_connector_id=federated_connector_id,
             user_id=user_id,
@@ -160,20 +162,24 @@ def list_federated_connector_oauth_tokens(
     return list(result)
 
 
-def create_federated_connector_document_set_mapping(
+def create_federated_connector_document_set_mapping__no_commit(
     db_session: Session,
     federated_connector_id: int,
     document_set_id: int,
     entities: dict[str, Any],
 ) -> FederatedConnector__DocumentSet:
-    """Create a mapping between federated connector and document set with entities."""
+    """Create a mapping between federated connector and document set with entities.
+
+    Does NOT commit — callers write these in a loop inside a larger document-set
+    transaction, and committing per mapping would make a partial write durable and
+    drop the caller's FOR UPDATE lock mid-write.
+    """
     mapping = FederatedConnector__DocumentSet(
         federated_connector_id=federated_connector_id,
         document_set_id=document_set_id,
         entities=entities,
     )
     db_session.add(mapping)
-    db_session.commit()
     return mapping
 
 
@@ -267,10 +273,18 @@ def update_federated_connector(
     # Use provided credentials if updating them, otherwise use existing credentials
     # This is needed to instantiate the connector for config validation when only config is being updated
     creds_to_use = (
-        credentials if credentials is not None else federated_connector.credentials
+        credentials
+        if credentials is not None
+        else (
+            federated_connector.credentials.get_value(apply_mask=False)
+            if federated_connector.credentials
+            else {}
+        )
     )
 
     if credentials is not None:
+        reject_masked_credentials(credentials)
+
         # Validate credentials before updating
         if not validate_federated_connector_credentials(
             federated_connector.source, credentials
@@ -278,12 +292,10 @@ def update_federated_connector(
             raise ValueError(
                 f"Invalid credentials for federated connector source: {federated_connector.source}"
             )
-        federated_connector.credentials = credentials
+        federated_connector.credentials = credentials  # ty: ignore[invalid-assignment]
 
     if config is not None:
-        # Validate config using connector-specific validation
         try:
-            # Get connector instance to access validate_config method
             connector = get_federated_connector(
                 federated_connector.source, creds_to_use
             )
@@ -317,3 +329,9 @@ def delete_federated_connector(
     db_session.delete(federated_connector)
     db_session.commit()
     return True
+
+
+def delete_federated_connector_oauth_token__no_commit(
+    db_session: Session, oauth_token: FederatedConnectorOAuthToken
+) -> None:
+    db_session.delete(oauth_token)

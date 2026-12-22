@@ -21,10 +21,10 @@ def get_kg_config_settings() -> KGConfigSettings:
         return KGConfigSettings.model_validate(stored_config or {})
     except KvKeyNotFoundError:
         # Default to empty kg config if no config have been set yet
-        logger.debug(f"No kg config found in KV store for key: {KV_KG_CONFIG_KEY}")
+        logger.debug("No kg config found in KV store for key: %s", KV_KG_CONFIG_KEY)
         return KGConfigSettings()
     except Exception as e:
-        logger.error(f"Error loading kg config from KV store: {str(e)}")
+        logger.error("Error loading kg config from KV store: %s", str(e))
         return KGConfigSettings()
 
 
@@ -35,14 +35,6 @@ def validate_kg_settings(kg_config_settings: KGConfigSettings) -> None:
         raise ValueError("KG_VENDOR is not set")
     if not kg_config_settings.KG_VENDOR_DOMAINS:
         raise ValueError("KG_VENDOR_DOMAINS is not set")
-
-
-def is_kg_config_settings_enabled_valid(kg_config_settings: KGConfigSettings) -> bool:
-    try:
-        validate_kg_settings(kg_config_settings)
-        return True
-    except Exception:
-        return False
 
 
 def enable_kg(enable_req: EnableKGConfigRequest) -> None:

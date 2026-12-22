@@ -1,61 +1,53 @@
 "use client";
 
+import type { DefaultModel } from "@onyx-ai/shared/api";
 import {
   DocumentBoostStatus,
   Tag,
   UserGroup,
   ConnectorStatus,
-  CCPairBasicInfo,
-  FederatedConnectorDetail,
-  ValidSources,
   ConnectorIndexingStatusLiteResponse,
   IndexingStatusRequest,
 } from "@/lib/types";
+import { getConfiguredSources } from "@/lib/connectors/utils";
+import { SourceMetadata, ValidSources } from "@/lib/connectors/types/source";
 import useSWR, { mutate, useSWRConfig } from "swr";
 import { errorHandlingFetcher } from "./fetcher";
 import {
   useCallback,
-  useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { DateRangePickerValue } from "@/components/dateRangeSelectors/AdminDateRangeSelector";
-import { SourceMetadata } from "./search/interfaces";
-import { parseLlmDescriptor } from "./llm/utils";
-import { ChatSession } from "@/app/chat/interfaces";
-import { AllUsersResponse } from "./types";
-import { Credential } from "./connectors/credentials";
-import { SettingsContext } from "@/components/settings/SettingsProvider";
+import { InputDateRangePickerValue } from "@opal/components";
 import {
-  MinimalPersonaSnapshot,
-  PersonaLabel,
-} from "@/app/admin/assistants/interfaces";
-import { LLMProviderDescriptor } from "@/app/admin/configuration/llm/interfaces";
-import { isAnthropic } from "@/app/admin/configuration/llm/utils";
-import { getSourceMetadataForSources } from "./sources";
-import { AuthType, NEXT_PUBLIC_CLOUD_ENABLED } from "./constants";
-import { useUser } from "@/components/user/UserProvider";
-import { SEARCH_TOOL_ID } from "@/app/chat/components/tools/constants";
-import { updateTemperatureOverrideForChatSession } from "@/app/chat/services/lib";
-import { useLLMProviders } from "./hooks/useLLMProviders";
-import { useChatContext } from "@/refresh-components/contexts/ChatContext";
-
-const CREDENTIAL_URL = "/api/manage/admin/credential";
-
-export const usePublicCredentials = () => {
-  const { mutate } = useSWRConfig();
-  const swrResponse = useSWR<Credential<any>[]>(
-    CREDENTIAL_URL,
-    errorHandlingFetcher
-  );
-
-  return {
-    ...swrResponse,
-    refreshCredentials: () => mutate(CREDENTIAL_URL),
-  };
-};
+  getProviderOverrideForAgent,
+  parseLlmDescriptor,
+} from "@/lib/languageModels/utils";
+import { ChatSession } from "@/app/app/types";
+import { useSettings } from "@/lib/settings/hooks";
+import { MinimalAgent } from "@/lib/agents/types";
+import {
+  LLMProviderDescriptor,
+  ModelPaging,
+  ReasoningEffortOverride,
+} from "@/lib/languageModels/types";
+import { isAnthropic } from "@/lib/languageModels/svc";
+import { DEFAULT_AGENT_ID, NEXT_PUBLIC_CLOUD_ENABLED } from "./constants";
+import { useUser } from "@/providers/UserProvider";
+import { SEARCH_TOOL_ID } from "@/lib/tools/constants";
+import {
+  updateReasoningEffortForChatSession,
+  updateTemperatureOverrideForChatSession,
+} from "@/app/app/services/lib";
+import {
+  useLanguageModels,
+  useLanguageModelsForAgent,
+} from "@/lib/languageModels/hooks";
+import { SWR_KEYS } from "@/lib/swr-keys";
+import { userGroupListUrl } from "@/hooks/useGroups";
 
 const buildReactedDocsUrl = (ascending: boolean, limit: number) => {
   return `/api/manage/admin/doc-boosts?ascending=${ascending}&limit=${limit}`;
@@ -74,46 +66,27 @@ export const useMostReactedToDocuments = (
   };
 };
 
-export const useObjectState = <T>(
-  initialValue: T
-): [T, (update: Partial<T>) => void] => {
-  const [state, setState] = useState<T>(initialValue);
-  const set = (update: Partial<T>) => {
-    setState((prevState) => {
-      return {
-        ...prevState,
-        ...update,
-      };
-    });
-  };
-  return [state, set];
-};
-
-const INDEXING_STATUS_URL = "/api/manage/admin/connector/indexing-status";
-const CONNECTOR_STATUS_URL = "/api/manage/admin/connector/status";
-
 export const useConnectorIndexingStatusWithPagination = (
   filters: Omit<IndexingStatusRequest, "source" | "source_to_page"> = {},
-  refreshInterval = 30000
+  refreshInterval = 30000,
+  enabled: boolean = true
 ) => {
   const { mutate } = useSWRConfig();
-  //maintains the current page for each source
   const [sourcePages, setSourcePages] = useState<Record<ValidSources, number>>(
     {} as Record<ValidSources, number>
   );
   const [mergedData, setMergedData] = useState<
     ConnectorIndexingStatusLiteResponse[]
   >([]);
-  //maintains the loading state for each source
   const [sourceLoadingStates, setSourceLoadingStates] = useState<
     Record<ValidSources, boolean>
   >({} as Record<ValidSources, boolean>);
 
-  //ref to maintain the current source pages for the main request
   const sourcePagesRef = useRef(sourcePages);
-  sourcePagesRef.current = sourcePages;
+  useLayoutEffect(() => {
+    sourcePagesRef.current = sourcePages;
+  }, [sourcePages]);
 
-  // Main request that includes current pagination state
   const mainRequest: IndexingStatusRequest = useMemo(
     () => ({
       secondary_index: false,
@@ -126,10 +99,11 @@ export const useConnectorIndexingStatusWithPagination = (
     [filters]
   );
 
-  const swrKey = [INDEXING_STATUS_URL, JSON.stringify(mainRequest)];
+  const swrKey = enabled
+    ? [SWR_KEYS.indexingStatus, JSON.stringify(mainRequest)]
+    : null;
 
-  // Main data fetch with auto-refresh
-  const { data, isLoading, error } = useSWR<
+  const { data, isLoading, isValidating, error } = useSWR<
     ConnectorIndexingStatusLiteResponse[]
   >(
     swrKey,
@@ -139,17 +113,14 @@ export const useConnectorIndexingStatusWithPagination = (
     }
   );
 
-  // Update merged data when main data changes
   useEffect(() => {
     if (data) {
       setMergedData(data);
     }
   }, [data]);
 
-  // Function to handle page changes for a specific source
   const handlePageChange = useCallback(
     async (source: ValidSources, page: number) => {
-      // Update the source page state
       setSourcePages((prev) => ({ ...prev, [source]: page }));
 
       const sourceRequest: IndexingStatusRequest = {
@@ -187,12 +158,10 @@ export const useConnectorIndexingStatusWithPagination = (
     [filters]
   );
 
-  // Function to refresh all data (maintains current pagination)
   const refreshAllData = useCallback(() => {
-    mutate(swrKey);
+    if (swrKey) mutate(swrKey);
   }, [mutate, swrKey]);
 
-  // Reset pagination when filters change (but not search)
   const resetPagination = useCallback(() => {
     setSourcePages({} as Record<ValidSources, number>);
   }, []);
@@ -200,6 +169,7 @@ export const useConnectorIndexingStatusWithPagination = (
   return {
     data: mergedData,
     isLoading,
+    isValidating,
     error,
     handlePageChange,
     sourcePages,
@@ -209,272 +179,21 @@ export const useConnectorIndexingStatusWithPagination = (
   };
 };
 
-export const useConnectorStatus = (refreshInterval = 30000) => {
+export const useConnectorStatus = (
+  refreshInterval = 30000,
+  enabled: boolean = true
+) => {
   const { mutate } = useSWRConfig();
-  const url = CONNECTOR_STATUS_URL;
+  const url = SWR_KEYS.adminConnectorStatus;
   const swrResponse = useSWR<ConnectorStatus<any, any>[]>(
-    url,
+    enabled ? url : null,
     errorHandlingFetcher,
     { refreshInterval: refreshInterval }
   );
 
   return {
     ...swrResponse,
-    refreshIndexingStatus: () => mutate(url),
-  };
-};
-
-export const useBasicConnectorStatus = () => {
-  const url = "/api/manage/connector-status";
-  const swrResponse = useSWR<CCPairBasicInfo[]>(url, errorHandlingFetcher);
-  return {
-    ...swrResponse,
-    refreshIndexingStatus: () => mutate(url),
-  };
-};
-
-export const useFederatedConnectors = () => {
-  const { mutate } = useSWRConfig();
-  const url = "/api/federated";
-  const swrResponse = useSWR<FederatedConnectorDetail[]>(
-    url,
-    errorHandlingFetcher
-  );
-
-  return {
-    ...swrResponse,
-    refreshFederatedConnectors: () => mutate(url),
-  };
-};
-
-export const useLabels = () => {
-  const { mutate } = useSWRConfig();
-  const { data: labels, error } = useSWR<PersonaLabel[]>(
-    "/api/persona/labels",
-    errorHandlingFetcher
-  );
-
-  const refreshLabels = async () => {
-    return mutate("/api/persona/labels");
-  };
-
-  const createLabel = async (name: string) => {
-    const response = await fetch("/api/persona/labels", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
-    });
-
-    if (response.ok) {
-      const newLabel = await response.json();
-      mutate("/api/persona/labels", [...(labels || []), newLabel], false);
-    }
-
-    return response;
-  };
-
-  const updateLabel = async (id: number, name: string) => {
-    const response = await fetch(`/api/admin/persona/label/${id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ label_name: name }),
-    });
-
-    if (response.ok) {
-      mutate(
-        "/api/persona/labels",
-        labels?.map((label) => (label.id === id ? { ...label, name } : label)),
-        false
-      );
-    }
-
-    return response;
-  };
-
-  const deleteLabel = async (id: number) => {
-    const response = await fetch(`/api/admin/persona/label/${id}`, {
-      method: "DELETE",
-      headers: { "Content-Type": "application/json" },
-    });
-
-    if (response.ok) {
-      mutate(
-        "/api/persona/labels",
-        labels?.filter((label) => label.id !== id),
-        false
-      );
-    }
-
-    return response;
-  };
-
-  return {
-    labels,
-    error,
-    refreshLabels,
-    createLabel,
-    updateLabel,
-    deleteLabel,
-  };
-};
-
-export const useTimeRange = (initialValue?: DateRangePickerValue) => {
-  return useState<DateRangePickerValue | null>(null);
-};
-
-export interface FilterManager {
-  timeRange: DateRangePickerValue | null;
-  setTimeRange: React.Dispatch<
-    React.SetStateAction<DateRangePickerValue | null>
-  >;
-  selectedSources: SourceMetadata[];
-  setSelectedSources: React.Dispatch<React.SetStateAction<SourceMetadata[]>>;
-  selectedDocumentSets: string[];
-  setSelectedDocumentSets: React.Dispatch<React.SetStateAction<string[]>>;
-  selectedTags: Tag[];
-  setSelectedTags: React.Dispatch<React.SetStateAction<Tag[]>>;
-  getFilterString: () => string;
-  buildFiltersFromQueryString: (
-    filterString: string,
-    availableSources: SourceMetadata[],
-    availableDocumentSets: string[],
-    availableTags: Tag[]
-  ) => void;
-  clearFilters: () => void;
-}
-
-export function useFilters(): FilterManager {
-  const [timeRange, setTimeRange] = useTimeRange();
-  const [selectedSources, setSelectedSources] = useState<SourceMetadata[]>([]);
-  const [selectedDocumentSets, setSelectedDocumentSets] = useState<string[]>(
-    []
-  );
-  const [selectedTags, setSelectedTags] = useState<Tag[]>([]);
-
-  function getFilterString() {
-    const params = new URLSearchParams();
-
-    if (timeRange) {
-      params.set("from", timeRange.from.toISOString());
-      params.set("to", timeRange.to.toISOString());
-    }
-
-    if (selectedSources.length > 0) {
-      const sourcesParam = selectedSources
-        .map((source) => encodeURIComponent(source.internalName))
-        .join(",");
-      params.set("sources", sourcesParam);
-    }
-
-    if (selectedDocumentSets.length > 0) {
-      const docSetsParam = selectedDocumentSets
-        .map((ds) => encodeURIComponent(ds))
-        .join(",");
-      params.set("documentSets", docSetsParam);
-    }
-
-    if (selectedTags.length > 0) {
-      const tagsParam = selectedTags
-        .map((tag) => encodeURIComponent(tag.tag_value))
-        .join(",");
-      params.set("tags", tagsParam);
-    }
-
-    const queryString = params.toString();
-    return queryString ? `&${queryString}` : "";
-  }
-
-  function clearFilters() {
-    setTimeRange(null);
-    setSelectedSources([]);
-    setSelectedDocumentSets([]);
-    setSelectedTags([]);
-  }
-
-  function buildFiltersFromQueryString(
-    filterString: string,
-    availableSources: SourceMetadata[],
-    availableDocumentSets: string[],
-    availableTags: Tag[]
-  ): void {
-    const params = new URLSearchParams(filterString);
-
-    // Parse the "from" parameter as a DateRangePickerValue
-    let newTimeRange: DateRangePickerValue | null = null;
-    const fromParam = params.get("from");
-    const toParam = params.get("to");
-    if (fromParam && toParam) {
-      const fromDate = new Date(fromParam);
-      const toDate = new Date(toParam);
-      if (!isNaN(fromDate.getTime()) && !isNaN(toDate.getTime())) {
-        newTimeRange = { from: fromDate, to: toDate, selectValue: "" };
-      }
-    }
-
-    // Parse sources
-    let newSelectedSources: SourceMetadata[] = [];
-    const sourcesParam = params.get("sources");
-    if (sourcesParam) {
-      const sourceNames = sourcesParam.split(",").map(decodeURIComponent);
-      newSelectedSources = availableSources.filter((source) =>
-        sourceNames.includes(source.internalName)
-      );
-    }
-
-    // Parse document sets
-    let newSelectedDocSets: string[] = [];
-    const docSetsParam = params.get("documentSets");
-    if (docSetsParam) {
-      const docSetNames = docSetsParam.split(",").map(decodeURIComponent);
-      newSelectedDocSets = availableDocumentSets.filter((ds) =>
-        docSetNames.includes(ds)
-      );
-    }
-
-    // Parse tags
-    let newSelectedTags: Tag[] = [];
-    const tagsParam = params.get("tags");
-    if (tagsParam) {
-      const tagValues = tagsParam.split(",").map(decodeURIComponent);
-      newSelectedTags = availableTags.filter((tag) =>
-        tagValues.includes(tag.tag_value)
-      );
-    }
-
-    // Update filter manager's values instead of returning
-    setTimeRange(newTimeRange);
-    setSelectedSources(newSelectedSources);
-    setSelectedDocumentSets(newSelectedDocSets);
-    setSelectedTags(newSelectedTags);
-  }
-
-  return {
-    clearFilters,
-    timeRange,
-    setTimeRange,
-    selectedSources,
-    setSelectedSources,
-    selectedDocumentSets,
-    setSelectedDocumentSets,
-    selectedTags,
-    setSelectedTags,
-    getFilterString,
-    buildFiltersFromQueryString,
-  };
-}
-
-interface UseUsersParams {
-  includeApiKeys: boolean;
-}
-
-export const useUsers = ({ includeApiKeys }: UseUsersParams) => {
-  const url = `/api/manage/users?include_api_keys=${includeApiKeys}`;
-
-  const swrResponse = useSWR<AllUsersResponse>(url, errorHandlingFetcher);
-
-  return {
-    ...swrResponse,
-    refreshIndexingStatus: () => mutate(url),
+    refreshIndexingStatus: enabled ? () => mutate(url) : () => {},
   };
 };
 
@@ -482,6 +201,8 @@ export interface LlmDescriptor {
   name: string;
   provider: string;
   modelName: string;
+  // Provider display names are not unique; only the id routes unambiguously.
+  modelConfigurationId?: number | null;
 }
 
 export interface LlmManager {
@@ -489,163 +210,142 @@ export interface LlmManager {
   updateCurrentLlm: (newOverride: LlmDescriptor) => void;
   temperature: number;
   updateTemperature: (temperature: number) => void;
+  /** True once updateTemperature was called for the current session, marking
+   * an explicit choice vs the 0/0.5 heuristic default. */
+  temperatureExplicitlySet: boolean;
+  reasoningEffort: ReasoningEffortOverride | null;
+  updateReasoningEffort: (effort: ReasoningEffortOverride | null) => void;
+  /** True when updates persist to a session row at selection time. */
+  hasBoundSession: boolean;
+  /** Ensure the session row reflects the local override selections. No-op
+   * when the session is bound and every selection is confirmed persisted.
+   * Safe to call through a stale reference: reads the selections as last
+   * rendered. Throws when a write fails, leaving the overrides unconfirmed
+   * for retry. */
+  persistOverrides: (sessionId: string) => Promise<void>;
   updateModelOverrideBasedOnChatSession: (chatSession?: ChatSession) => void;
   imageFilesPresent: boolean;
   updateImageFilesPresent: (present: boolean) => void;
-  liveAssistant: MinimalPersonaSnapshot | null;
+  activeAgent: MinimalAgent | null;
   maxTemperature: number;
+  /** True only when an override was set locally or is stored on the session. */
+  hasTemperatureOverride: boolean;
   llmProviders: LLMProviderDescriptor[] | undefined;
+  /** Pages in the models `llmProviders` left out, for pickers fed that list. */
+  modelPaging: ModelPaging;
   isLoadingProviders: boolean;
   hasAnyProvider: boolean;
 }
 
-// Things to test
-// 1. User override
-// 2. User preference (defaults to system wide default if no preference set)
-// 3. Current assistant
-// 4. Current chat session
-// 5. Live assistant
-
-/*
-LLM Override is as follows (i.e. this order)
-- User override (explicitly set in the chat input bar)
-- User preference (defaults to system wide default if no preference set)
-
-On switching to an existing or new chat session or a different assistant:
-- If we have a live assistant after any switch with a model override, use that- otherwise use the above hierarchy
-
-Thus, the input should be
-- User preference
-- LLM Providers (which contain the system wide default)
-- Current assistant
-
-Changes take place as
-- liveAssistant or currentChatSession changes (and the associated model override is set)
-- (updateCurrentLlm) User explicitly setting a model override (and we explicitly override and set the userSpecifiedOverride which we'll use in place of the user preferences unless overridden by an assistant)
-
-If we have a live assistant, we should use that model override
-
-Relevant test: `llm_ordering.spec.ts`.
-
-Temperature override is set as follows:
-- For existing chat sessions:
-  - If the user has previously overridden the temperature for a specific chat session,
-    that value is persisted and used when the user returns to that chat.
-  - This persistence applies even if the temperature was set before sending the first message in the chat.
-- For new chat sessions:
-  - If the search tool is available, the default temperature is set to 0.
-  - If the search tool is not available, the default temperature is set to 0.5.
-
-This approach ensures that user preferences are maintained for existing chats while
-providing appropriate defaults for new conversations based on the available tools.
-*/
-
-export function useLlmManager(
-  currentChatSession?: ChatSession,
-  liveAssistant?: MinimalPersonaSnapshot
-): LlmManager {
-  const { user } = useUser();
-
-  // Get all user-accessible providers from ChatContext (loaded server-side)
-  // This includes public + all restricted providers user can access via groups
-  const { llmProviders: allUserProviders } = useChatContext();
-  // Fetch persona-specific providers to enforce RBAC restrictions per assistant
-  // Only fetch if we have an assistant selected
-  const personaId =
-    liveAssistant?.id !== undefined ? liveAssistant.id : undefined;
-  const {
-    llmProviders: personaProviders,
-    isLoading: isLoadingPersonaProviders,
-  } = useLLMProviders(personaId);
-
-  const llmProviders =
-    personaProviders !== undefined ? personaProviders : allUserProviders;
-
-  const [userHasManuallyOverriddenLLM, setUserHasManuallyOverriddenLLM] =
-    useState(false);
-  const [chatSession, setChatSession] = useState<ChatSession | null>(null);
-  const [currentLlm, setCurrentLlm] = useState<LlmDescriptor>({
-    name: "",
-    provider: "",
-    modelName: "",
-  });
-
-  const llmUpdate = () => {
-    /* Should be called when the live assistant or current chat session changes */
-
-    // Don't update if providers haven't loaded yet (undefined/null)
-    // Empty arrays are valid (user has no provider access for this assistant)
-    if (llmProviders === undefined || llmProviders === null) {
-      return;
+export function getDefaultLlmDescriptor(
+  llmProviders: LLMProviderDescriptor[],
+  defaultText?: DefaultModel | null
+): LlmDescriptor | null {
+  if (defaultText) {
+    const provider = llmProviders.find((p) => p.id === defaultText.provider_id);
+    if (provider) {
+      return {
+        name: provider.name ?? "",
+        provider: provider.provider,
+        modelName: defaultText.model_name,
+        modelConfigurationId: provider.model_configurations.find(
+          (m) => m.name === defaultText.model_name
+        )?.id,
+      };
     }
-
-    // separate function so we can `return` to break out
-    const _llmUpdate = () => {
-      // if the user has overridden in this session and just switched to a brand
-      // new session, use their manually specified model
-      if (userHasManuallyOverriddenLLM && !currentChatSession) {
-        return;
-      }
-
-      if (currentChatSession?.current_alternate_model) {
-        setCurrentLlm(
-          getValidLlmDescriptor(currentChatSession.current_alternate_model)
-        );
-      } else if (liveAssistant?.llm_model_version_override) {
-        setCurrentLlm(
-          getValidLlmDescriptor(liveAssistant.llm_model_version_override)
-        );
-      } else if (userHasManuallyOverriddenLLM) {
-        // if the user has an override and there's nothing special about the
-        // current chat session, use the override
-        return;
-      } else if (user?.preferences?.default_model) {
-        setCurrentLlm(getValidLlmDescriptor(user.preferences.default_model));
-      } else {
-        const defaultProvider = llmProviders.find(
-          (provider) => provider.is_default_provider
-        );
-
-        if (defaultProvider) {
-          setCurrentLlm({
-            name: defaultProvider.name,
-            provider: defaultProvider.provider,
-            modelName: defaultProvider.default_model_name,
-          });
-        }
-      }
+  }
+  // Fallback: first provider with visible models
+  const firstLlmProvider = llmProviders.find(
+    (provider) => provider.model_configurations.length > 0
+  );
+  if (firstLlmProvider) {
+    const firstModel = firstLlmProvider.model_configurations.find(
+      (m) => m.is_enabled
+    );
+    return {
+      name: firstLlmProvider.name ?? "",
+      provider: firstLlmProvider.provider,
+      modelConfigurationId: firstModel?.id,
+      modelName: firstModel?.name ?? "",
     };
+  }
+  return null;
+}
 
-    _llmUpdate();
-    setChatSession(currentChatSession || null);
-  };
+export function getValidLlmDescriptorForProviders(
+  modelName: string | null | undefined,
+  llmProviders: LLMProviderDescriptor[] | undefined | null,
+  defaultText?: DefaultModel | null
+): LlmDescriptor {
+  // Return early if providers haven't loaded yet (undefined/null)
+  // Empty arrays are valid (user has no provider access for this assistant)
+  if (llmProviders === undefined || llmProviders === null) {
+    return { name: "", provider: "", modelName: "" };
+  }
 
-  function getValidLlmDescriptor(
-    modelName: string | null | undefined
-  ): LlmDescriptor {
-    // Return early if providers haven't loaded yet (undefined/null)
-    // Empty arrays are valid (user has no provider access for this assistant)
-    if (llmProviders === undefined || llmProviders === null) {
-      return { name: "", provider: "", modelName: "" };
-    }
+  if (modelName) {
+    const model = parseLlmDescriptor(modelName);
 
-    if (modelName) {
-      const model = parseLlmDescriptor(modelName);
-      if (!(model.modelName && model.modelName.length > 0)) {
-        const provider = llmProviders.find((p) =>
-          p.model_configurations
-            .map((modelConfiguration) => modelConfiguration.name)
-            .includes(modelName)
+    if (model.modelConfigurationId != null) {
+      for (const provider of llmProviders) {
+        const mc = provider.model_configurations.find(
+          (config) => config.id === model.modelConfigurationId
         );
-        if (provider) {
+        if (mc) {
           return {
-            modelName: modelName,
-            name: provider.name,
+            name: provider.name ?? "",
             provider: provider.provider,
+            modelName: mc.name,
+            modelConfigurationId: mc.id,
           };
         }
       }
+    }
 
+    if (!(model.modelName && model.modelName.length > 0)) {
+      const provider = llmProviders.find((p) =>
+        p.model_configurations
+          .map((modelConfiguration) => modelConfiguration.name)
+          .includes(modelName)
+      );
+      if (provider) {
+        return {
+          modelName: modelName,
+          name: provider.name ?? "",
+          provider: provider.provider,
+          modelConfigurationId: provider.model_configurations.find(
+            (mc) => mc.name === modelName
+          )?.id,
+        };
+      }
+    }
+
+    // If we have parsed provider info, try to find that specific provider.
+    // This ensures we don't incorrectly match a model to the wrong provider
+    // when the same model name exists across multiple providers (e.g., gpt-6-sol in Azure and OpenAI)
+    if (model.provider && model.provider.length > 0) {
+      const hasModel = (p: LLMProviderDescriptor) =>
+        p.model_configurations.some((mc) => mc.name === model.modelName);
+      const typeMatches = llmProviders.filter(
+        (p) => p.provider === model.provider && hasModel(p)
+      );
+      // When multiple providers share the same type (e.g., two "anthropic"
+      // providers with different API keys), prefer the one whose name matches
+      // the user's explicit selection to avoid silently switching providers.
+      const matchingProvider =
+        typeMatches.find((p) => p.name === model.name) ?? typeMatches[0];
+      if (matchingProvider) {
+        return {
+          ...model,
+          name: matchingProvider.name ?? "",
+          provider: matchingProvider.provider,
+          modelConfigurationId: matchingProvider.model_configurations.find(
+            (mc) => mc.name === model.modelName
+          )?.id,
+        };
+      }
+    } else {
+      // Only search by model name when no provider info was parsed
       const provider = llmProviders.find((p) =>
         p.model_configurations
           .map((modelConfiguration) => modelConfiguration.name)
@@ -653,11 +353,181 @@ export function useLlmManager(
       );
 
       if (provider) {
-        return { ...model, provider: provider.provider, name: provider.name };
+        return {
+          ...model,
+          provider: provider.provider,
+          name: provider.name ?? "",
+          modelConfigurationId: provider.model_configurations.find(
+            (mc) => mc.name === model.modelName
+          )?.id,
+        };
       }
     }
-    return { name: "", provider: "", modelName: "" };
   }
+
+  // Model not found in available providers - fall back to the admin-configured
+  // global default before resorting to the first provider with visible models.
+  // Without this, a stale personal default (e.g. its provider was deleted)
+  // would silently land on an arbitrary provider instead of the global default.
+  return (
+    getDefaultLlmDescriptor(llmProviders, defaultText) ?? {
+      name: "",
+      provider: "",
+      modelName: "",
+    }
+  );
+}
+
+export function useLlmManager(
+  currentChatSession?: ChatSession,
+  activeAgent?: MinimalAgent
+): LlmManager {
+  const { user } = useUser();
+
+  const {
+    llmProviders: allUserProviders,
+    defaultText: allUserDefaultText,
+    isLoading: isLoadingAllProviders,
+    modelPaging: allUserModelPaging,
+  } = useLanguageModels();
+  // Fetch persona-specific providers to enforce RBAC restrictions per assistant
+  // Only fetch if we have an agent selected
+  const personaId = activeAgent?.id !== undefined ? activeAgent.id : undefined;
+  const {
+    llmProviders: personaProviders,
+    defaultText: personaDefaultText,
+    isLoading: isLoadingPersonaProviders,
+    modelPaging: personaModelPaging,
+  } = useLanguageModelsForAgent(personaId);
+
+  const llmProviders =
+    personaProviders !== undefined ? personaProviders : allUserProviders;
+  const defaultText =
+    personaProviders !== undefined ? personaDefaultText : allUserDefaultText;
+  const modelPaging =
+    personaProviders !== undefined ? personaModelPaging : allUserModelPaging;
+
+  const [userHasManuallyOverriddenLLM, setUserHasManuallyOverriddenLLM] =
+    useState(false);
+  const [chatSession, setChatSession] = useState<ChatSession | null>(null);
+  // Manual override value — only used when userHasManuallyOverriddenLLM is true
+  const [manualLlm, setManualLlm] = useState<LlmDescriptor>({
+    name: "",
+    provider: "",
+    modelName: "",
+  });
+
+  const prevAgentIdRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    if (
+      activeAgent?.id !== undefined &&
+      prevAgentIdRef.current !== undefined &&
+      activeAgent.id !== prevAgentIdRef.current
+    ) {
+      setUserHasManuallyOverriddenLLM(false);
+    }
+    prevAgentIdRef.current = activeAgent?.id;
+  }, [activeAgent?.id]);
+
+  // Clear manual override when arriving at a *different* existing session
+  // from any previously-seen defined session. Tracks only the last
+  // *defined* session id so a round-trip through new-chat (A → undefined
+  // → B) still resets, while A → undefined (new-chat) preserves it.
+  const prevDefinedSessionIdRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const nextId = currentChatSession?.id;
+    if (
+      nextId !== undefined &&
+      prevDefinedSessionIdRef.current !== undefined &&
+      nextId !== prevDefinedSessionIdRef.current
+    ) {
+      setUserHasManuallyOverriddenLLM(false);
+    }
+    if (nextId !== undefined) {
+      prevDefinedSessionIdRef.current = nextId;
+    }
+  }, [currentChatSession?.id]);
+
+  function getValidLlmDescriptor(
+    modelName: string | null | undefined
+  ): LlmDescriptor {
+    return getValidLlmDescriptorForProviders(
+      modelName,
+      llmProviders,
+      defaultText
+    );
+  }
+
+  // Compute the resolved LLM synchronously so it's never one render behind.
+  // A second memo preserves object identity when the resolved fields stay the
+  // same, preventing unnecessary re-creation of downstream callbacks.
+  const resolvedCurrentLlm = useMemo((): LlmDescriptor => {
+    if (llmProviders === undefined || llmProviders === null) {
+      return manualLlm;
+    }
+
+    if (userHasManuallyOverriddenLLM) {
+      return manualLlm;
+    }
+
+    if (currentChatSession?.current_alternate_model) {
+      return getValidLlmDescriptorForProviders(
+        currentChatSession.current_alternate_model,
+        llmProviders,
+        defaultText
+      );
+    }
+
+    if (activeAgent && activeAgent.id !== DEFAULT_AGENT_ID) {
+      const agentOverride = getProviderOverrideForAgent(
+        activeAgent,
+        llmProviders
+      );
+      return (
+        agentOverride ??
+        getDefaultLlmDescriptor(llmProviders, defaultText) ??
+        manualLlm
+      );
+    }
+
+    if (user?.preferences?.default_model) {
+      return getValidLlmDescriptorForProviders(
+        user.preferences.default_model,
+        llmProviders,
+        defaultText
+      );
+    }
+
+    return getDefaultLlmDescriptor(llmProviders, defaultText) ?? manualLlm;
+  }, [
+    llmProviders,
+    defaultText,
+    currentChatSession?.current_alternate_model,
+    userHasManuallyOverriddenLLM,
+    manualLlm.name,
+    manualLlm.provider,
+    manualLlm.modelName,
+    manualLlm.modelConfigurationId,
+    activeAgent?.id,
+    activeAgent?.default_model_configuration_id,
+    user?.preferences?.default_model,
+  ]);
+  const currentLlm = useMemo(
+    () => resolvedCurrentLlm,
+    [
+      resolvedCurrentLlm.name,
+      resolvedCurrentLlm.provider,
+      resolvedCurrentLlm.modelName,
+      // Normalized so undefined vs null cannot produce a fresh identity.
+      resolvedCurrentLlm.modelConfigurationId ?? null,
+    ]
+  );
+
+  // Keep chatSession state in sync (used by temperature effect)
+  useEffect(() => {
+    setChatSession(currentChatSession || null);
+  }, [currentChatSession]);
 
   const [imageFilesPresent, setImageFilesPresent] = useState(false);
 
@@ -665,164 +535,302 @@ export function useLlmManager(
     setImageFilesPresent(present);
   };
 
-  // Manually set the LLM
   const updateCurrentLlm = (newLlm: LlmDescriptor) => {
-    setCurrentLlm(newLlm);
+    setManualLlm(newLlm);
     setUserHasManuallyOverriddenLLM(true);
   };
 
   const updateCurrentLlmToModelName = (modelName: string) => {
-    setCurrentLlm(getValidLlmDescriptor(modelName));
+    setManualLlm(getValidLlmDescriptor(modelName));
     setUserHasManuallyOverriddenLLM(true);
   };
 
   const updateModelOverrideBasedOnChatSession = (chatSession?: ChatSession) => {
     if (chatSession && chatSession.current_alternate_model?.length > 0) {
-      setCurrentLlm(getValidLlmDescriptor(chatSession.current_alternate_model));
+      setManualLlm(getValidLlmDescriptor(chatSession.current_alternate_model));
     }
   };
 
   const [temperature, setTemperature] = useState<number>(() => {
-    llmUpdate();
-
     if (currentChatSession?.current_temperature_override != null) {
-      return Math.min(
-        currentChatSession.current_temperature_override,
-        isAnthropic(currentLlm.provider, currentLlm.modelName) ? 1.0 : 2.0
-      );
+      return currentChatSession.current_temperature_override;
     } else if (
-      liveAssistant?.tools.some((tool) => tool.name === SEARCH_TOOL_ID)
+      activeAgent?.tools.some((tool) => tool.in_code_tool_id === SEARCH_TOOL_ID)
     ) {
       return 0;
     }
     return 0.5;
   });
 
-  const maxTemperature = useMemo(() => {
-    return isAnthropic(currentLlm.provider, currentLlm.modelName) ? 1.0 : 2.0;
-  }, [currentLlm]);
+  const [reasoningEffort, setReasoningEffort] =
+    useState<ReasoningEffortOverride | null>(
+      currentChatSession?.current_reasoning_effort_override ?? null
+    );
+  const [temperatureExplicitlySet, setTemperatureExplicitlySet] =
+    useState(false);
 
+  // A selection bumps selectionGen alongside its value, and a confirmed
+  // persist records the generation whose values it wrote. Overrides are
+  // unconfirmed while persistedGen trails, so a selection made mid-persist
+  // can never be marked clean by an older persist completing.
+  const [selectionGen, setSelectionGen] = useState(0);
+  const persistedGenRef = useRef(0);
+
+  // Serializes every override PUT so an older selection can never land on
+  // the server after a newer one. persistOverrides joins the same chain.
+  const overrideWriteChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  const enqueueOverrideWrite = useCallback(
+    (write: () => Promise<Response>): Promise<Response> => {
+      const next = overrideWriteChainRef.current.then(write, write);
+      overrideWriteChainRef.current = next.catch(() => undefined);
+      return next;
+    },
+    []
+  );
+
+  // Session persisted while unbound. Its placeholder snapshot has no
+  // overrides, so adopting it would wipe the selections just written to it.
+  const handedOffSessionIdRef = useRef<string | null>(null);
+
+  // Adopt the stored reasoning override (and reset the explicit-temperature
+  // flag) only when session identity changes. Keying on identity, not the
+  // object, keeps new-chat dep churn from wiping a pre-first-message choice.
+  const prevSessionIdRef = useRef<string | null>(
+    currentChatSession?.id ?? null
+  );
   useEffect(() => {
-    if (isAnthropic(currentLlm.provider, currentLlm.modelName)) {
-      const newTemperature = Math.min(temperature, 1.0);
-      setTemperature(newTemperature);
-      if (chatSession?.id) {
-        updateTemperatureOverrideForChatSession(chatSession.id, newTemperature);
-      }
-    }
-  }, [currentLlm]);
-
-  useEffect(() => {
-    llmUpdate();
-
-    if (!chatSession && currentChatSession) {
-      if (temperature) {
-        updateTemperatureOverrideForChatSession(
-          currentChatSession.id,
-          temperature
-        );
-      }
+    const sessionId = currentChatSession?.id ?? null;
+    if (prevSessionIdRef.current === sessionId) return;
+    prevSessionIdRef.current = sessionId;
+    if (sessionId !== null && sessionId === handedOffSessionIdRef.current) {
+      handedOffSessionIdRef.current = null;
       return;
     }
+    setTemperatureExplicitlySet(false);
+    persistedGenRef.current = selectionGen;
+    setReasoningEffort(
+      currentChatSession?.current_reasoning_effort_override ?? null
+    );
+  }, [currentChatSession]);
 
-    if (currentChatSession?.current_temperature_override) {
+  const maxTemperature = useMemo(() => {
+    // Check currentLlm first, fall back to chat session model if currentLlm isn't populated
+    if (currentLlm.provider) {
+      return isAnthropic(currentLlm.provider, currentLlm.modelName) ? 1.0 : 2.0;
+    }
+    const sessionModel = currentChatSession?.current_alternate_model
+      ? parseLlmDescriptor(currentChatSession.current_alternate_model)
+      : null;
+    if (sessionModel?.provider) {
+      return isAnthropic(sessionModel.provider, sessionModel.modelName)
+        ? 1.0
+        : 2.0;
+    }
+    return 2.0;
+  }, [currentLlm, currentChatSession]);
+  const boundedTemperature = Math.min(temperature, maxTemperature);
+
+  // Mirrors the session's saved override into local state; opening a chat
+  // never writes. A choice made before the session exists must survive until
+  // persistOverrides writes it to the session the send creates. The send
+  // calls persistOverrides before the new session binds, and the hand-off it
+  // marks stops the identity reset above from discarding the choice.
+  useEffect(() => {
+    // A local slider choice outranks the snapshot, which may not reflect the
+    // write yet. The flag is a dep so a session switch, which resets it,
+    // re-runs this sync for the new session.
+    if (temperatureExplicitlySet) return;
+
+    if (currentChatSession?.current_temperature_override != null) {
       setTemperature(currentChatSession.current_temperature_override);
     } else if (
-      liveAssistant?.tools.some((tool) => tool.name === SEARCH_TOOL_ID)
+      activeAgent?.tools.some((tool) => tool.in_code_tool_id === SEARCH_TOOL_ID)
     ) {
       setTemperature(0);
     } else {
       setTemperature(0.5);
     }
   }, [
-    liveAssistant,
+    activeAgent,
     currentChatSession,
     llmProviders,
     user?.preferences?.default_model,
+    temperatureExplicitlySet,
   ]);
 
   const updateTemperature = (temperature: number) => {
-    if (isAnthropic(currentLlm.provider, currentLlm.modelName)) {
-      setTemperature(Math.min(temperature, 1.0));
-    } else {
-      setTemperature(temperature);
-    }
-    if (chatSession) {
-      updateTemperatureOverrideForChatSession(chatSession.id, temperature);
+    const boundedChoice = Math.min(temperature, maxTemperature);
+    setTemperature(boundedChoice);
+    setTemperatureExplicitlySet(true);
+    setSelectionGen((generation) => generation + 1);
+    const sessionId = chatSession?.id;
+    if (sessionId) {
+      void enqueueOverrideWrite(() =>
+        updateTemperatureOverrideForChatSession(sessionId, boundedChoice)
+      );
     }
   };
 
-  // Track if any provider exists from ChatContext (for onboarding checks)
-  const hasAnyProvider = (allUserProviders?.length ?? 0) > 0;
+  const updateReasoningEffort = (effort: ReasoningEffortOverride | null) => {
+    setReasoningEffort(effort);
+    setSelectionGen((generation) => generation + 1);
+    const sessionId = chatSession?.id;
+    if (sessionId) {
+      void enqueueOverrideWrite(() =>
+        updateReasoningEffortForChatSession(sessionId, effort)
+      );
+    }
+  };
+
+  // persistOverrides is identity-stable, so it reads selections through this
+  // ref instead of its closure.
+  const latestSelection = {
+    reasoningEffort,
+    temperature: boundedTemperature,
+    temperatureExplicitlySet,
+    selectionGen,
+    chatSessionId: chatSession?.id ?? null,
+  };
+  const latestSelectionRef = useRef(latestSelection);
+  useLayoutEffect(() => {
+    latestSelectionRef.current = latestSelection;
+  });
+
+  const persistOverrides = useCallback(
+    async (sessionId: string): Promise<void> => {
+      const selection = latestSelectionRef.current;
+      if (
+        selection.chatSessionId != null &&
+        persistedGenRef.current >= selection.selectionGen
+      ) {
+        return;
+      }
+      const writes: Promise<Response>[] = [];
+      if (selection.reasoningEffort) {
+        writes.push(
+          enqueueOverrideWrite(() =>
+            updateReasoningEffortForChatSession(
+              sessionId,
+              selection.reasoningEffort
+            )
+          )
+        );
+      }
+      if (selection.temperatureExplicitlySet) {
+        writes.push(
+          enqueueOverrideWrite(() =>
+            updateTemperatureOverrideForChatSession(
+              sessionId,
+              selection.temperature
+            )
+          )
+        );
+      }
+      if (writes.length === 0) return;
+      if (selection.chatSessionId == null) {
+        handedOffSessionIdRef.current = sessionId;
+      }
+      const responses = await Promise.all(writes);
+      const failed = responses.find((response) => !response.ok);
+      if (failed) {
+        throw new Error(
+          `Failed to persist chat session overrides: ${failed.status}`
+        );
+      }
+      persistedGenRef.current = Math.max(
+        persistedGenRef.current,
+        selection.selectionGen
+      );
+    },
+    [enqueueOverrideWrite]
+  );
+
+  // Track if any provider exists for the current persona context.
+  // Uses the persona-aware list so chat input reflects actual access,
+  // falling back to the global list when no persona is selected.
+  const hasAnyProvider = (llmProviders?.length ?? 0) > 0;
 
   return {
     updateModelOverrideBasedOnChatSession,
     currentLlm,
     updateCurrentLlm,
-    temperature,
+    temperature: boundedTemperature,
     updateTemperature,
+    temperatureExplicitlySet,
+    reasoningEffort,
+    updateReasoningEffort,
+    hasBoundSession: chatSession != null,
+    persistOverrides,
     imageFilesPresent,
     updateImageFilesPresent,
-    liveAssistant: liveAssistant ?? null,
+    activeAgent: activeAgent ?? null,
     maxTemperature,
+    hasTemperatureOverride:
+      temperatureExplicitlySet ||
+      currentChatSession?.current_temperature_override != null,
     llmProviders,
-    isLoadingProviders: personaId !== undefined && isLoadingPersonaProviders,
+    modelPaging,
+    isLoadingProviders:
+      isLoadingAllProviders ||
+      (personaId !== undefined && isLoadingPersonaProviders),
     hasAnyProvider,
   };
 }
 
-export function useAuthType(): AuthType | null {
-  const { data, error } = useSWR<{ auth_type: AuthType }>(
-    "/api/auth/type",
-    errorHandlingFetcher
-  );
-
-  if (NEXT_PUBLIC_CLOUD_ENABLED) {
-    return "cloud";
-  }
-
-  if (error || !data) {
-    return null;
-  }
-
-  return data.auth_type;
-}
-
-/*
-EE Only APIs
-*/
-
-const USER_GROUP_URL = "/api/manage/admin/user-group";
-
-export const useUserGroups = (): {
+/**
+ * Groups without member lists; read `member_count`. `enabled: false` skips the
+ * request, e.g. below the plan groups need.
+ */
+export const useUserGroups = (
+  enabled: boolean = true
+): {
   data: UserGroup[] | undefined;
   isLoading: boolean;
   error: string;
   refreshUserGroups: () => void;
 } => {
-  const combinedSettings = useContext(SettingsContext);
+  const settings = useSettings();
+  const isLoading = settings.isLoading;
   const isPaidEnterpriseFeaturesEnabled =
-    combinedSettings && combinedSettings.enterpriseSettings !== null;
+    enabled && !isLoading && settings.enterprise !== null;
 
+  const url = userGroupListUrl({
+    includeDefault: false,
+    includeMembers: false,
+  });
   const swrResponse = useSWR<UserGroup[]>(
-    isPaidEnterpriseFeaturesEnabled ? USER_GROUP_URL : null,
+    isPaidEnterpriseFeaturesEnabled ? url : null,
     errorHandlingFetcher
   );
 
+  // Every variant, the same as useGroups' refreshGroups.
+  const refreshUserGroups = () =>
+    mutate(
+      (key) =>
+        typeof key === "string" && key.startsWith(SWR_KEYS.adminUserGroups)
+    );
+
+  if (isLoading) {
+    return {
+      data: undefined,
+      isLoading: true,
+      error: "",
+      refreshUserGroups,
+    };
+  }
+
   if (!isPaidEnterpriseFeaturesEnabled) {
     return {
-      ...{
-        data: [],
-        isLoading: false,
-        error: "",
-      },
-      refreshUserGroups: () => {},
+      data: [],
+      isLoading: false,
+      error: "",
+      refreshUserGroups,
     };
   }
 
   return {
     ...swrResponse,
-    refreshUserGroups: () => mutate(USER_GROUP_URL),
+    refreshUserGroups,
   };
 };
 
@@ -830,7 +838,7 @@ export const fetchConnectorIndexingStatus = async (
   request: IndexingStatusRequest = {},
   sourcePages: Record<ValidSources, number> | null = null
 ): Promise<ConnectorIndexingStatusLiteResponse[]> => {
-  const response = await fetch(INDEXING_STATUS_URL, {
+  const response = await fetch(SWR_KEYS.indexingStatus, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -841,7 +849,7 @@ export const fetchConnectorIndexingStatus = async (
       last_status_filters: [],
       docs_count_operator: null,
       docs_count_value: null,
-      source_to_page: sourcePages || {}, // Use current pagination state
+      source_to_page: sourcePages || {},
       ...request,
     }),
   });
@@ -852,407 +860,3 @@ export const fetchConnectorIndexingStatus = async (
 
   return response.json();
 };
-
-const MODEL_DISPLAY_NAMES: { [key: string]: string } = {
-  // OpenAI models
-  "o1-2025-12-17": "o1 (December 2025)",
-  "o3-mini": "o3 Mini",
-  "o1-mini": "o1 Mini",
-  "o1-preview": "o1 Preview",
-  o1: "o1",
-  "gpt-5": "GPT 5",
-  "gpt-5-mini": "GPT 5 Mini",
-  "gpt-4.1": "GPT 4.1",
-  "gpt-4": "GPT 4",
-  "gpt-4o": "GPT 4o",
-  "o4-mini": "o4 Mini",
-  o3: "o3",
-  "gpt-4o-2024-08-06": "GPT 4o (Structured Outputs)",
-  "gpt-4o-mini": "GPT 4o Mini",
-  "gpt-4-0314": "GPT 4 (March 2023)",
-  "gpt-4-0613": "GPT 4 (June 2023)",
-  "gpt-4-32k-0314": "GPT 4 32k (March 2023)",
-  "gpt-4-turbo": "GPT 4 Turbo",
-  "gpt-4-turbo-preview": "GPT 4 Turbo (Preview)",
-  "gpt-4-1106-preview": "GPT 4 Turbo (November 2023)",
-  "gpt-4-vision-preview": "GPT 4 Vision (Preview)",
-  "gpt-3.5-turbo": "GPT 3.5 Turbo",
-  "gpt-3.5-turbo-0125": "GPT 3.5 Turbo (January 2024)",
-  "gpt-3.5-turbo-1106": "GPT 3.5 Turbo (November 2023)",
-  "gpt-3.5-turbo-16k": "GPT 3.5 Turbo 16k",
-  "gpt-3.5-turbo-0613": "GPT 3.5 Turbo (June 2023)",
-  "gpt-3.5-turbo-16k-0613": "GPT 3.5 Turbo 16k (June 2023)",
-  "gpt-3.5-turbo-0301": "GPT 3.5 Turbo (March 2023)",
-
-  // Amazon models
-  "amazon.nova-micro@v1": "Amazon Nova Micro",
-  "amazon.nova-lite@v1": "Amazon Nova Lite",
-  "amazon.nova-pro@v1": "Amazon Nova Pro",
-
-  // Meta models
-  "llama-3.2-90b-vision-instruct": "Llama 3.2 90B",
-  "llama-3.2-11b-vision-instruct": "Llama 3.2 11B",
-  "llama-3.3-70b-instruct": "Llama 3.3 70B",
-
-  // Microsoft models
-  "phi-3.5-mini-instruct": "Phi 3.5 Mini",
-  "phi-3.5-moe-instruct": "Phi 3.5 MoE",
-  "phi-3.5-vision-instruct": "Phi 3.5 Vision",
-  "phi-4": "Phi 4",
-
-  // Deepseek Models
-  "deepseek-r1": "DeepSeek R1",
-
-  // Anthropic models
-  "claude-3-opus-20240229": "Claude 3 Opus",
-  "claude-3-haiku-20240307": "Claude 3 Haiku",
-  "claude-2.0": "Claude 2.0",
-  "claude-3-5-sonnet-20240620": "Claude 3.5 Sonnet (June 2024)",
-  "claude-3-5-sonnet-20241022": "Claude 3.5 Sonnet",
-  "claude-3-7-sonnet-20250219": "Claude 3.7 Sonnet",
-  "claude-3-5-sonnet-v2@20241022": "Claude 3.5 Sonnet",
-  "claude-3.5-sonnet-v2@20241022": "Claude 3.5 Sonnet",
-  "claude-3-5-haiku-20241022": "Claude 3.5 Haiku",
-  "claude-3-5-haiku@20241022": "Claude 3.5 Haiku",
-  "claude-3.5-haiku@20241022": "Claude 3.5 Haiku",
-  "claude-3.7-sonnet@202502019": "Claude 3.7 Sonnet",
-  "claude-3-7-sonnet-202502019": "Claude 3.7 Sonnet",
-  "claude-sonnet-4-5-20250929": "Claude 4.5 Sonnet",
-  "claude-haiku-4-5-20251001": "Claude 4.5 Haiku",
-  "claude-opus-4-5-20251101": "Claude 4.5 Opus",
-  "claude-opus-4-1-20250805": "Claude 4.1 Opus",
-  "claude-opus-4-1": "Claude 4.1 Opus",
-  "claude-opus-4-20250514": "Claude 4 Opus",
-  "claude-4-opus-20250514": "Claude 4 Opus",
-  "claude-sonnet-4-5": "Claude 4.5 Sonnet (Latest)",
-  "claude-sonnet-4-20250514": "Claude 4 Sonnet",
-  "claude-4-sonnet-20250514": "Claude 4 Sonnet",
-  "claude-haiku-4-5": "Claude 4.5 Haiku (Latest)",
-  "claude-3-7-sonnet-latest": "Claude 3.7 Sonnet (Latest)",
-
-  // Google Models
-
-  // 2.5 pro models
-  "gemini-2.5-pro": "Gemini 2.5 Pro",
-  "gemini-2.5-flash": "Gemini 2.5 Flash",
-  "gemini-2.5-flash-lite": "Gemini 2.5 Flash Lite",
-  // "gemini-2.5-pro-preview-05-06": "Gemini 2.5 Pro (Preview May 6th)",
-
-  // 2.0 flash lite models
-  "gemini-2.0-flash-lite": "Gemini 2.0 Flash Lite",
-  "gemini-2.0-flash-lite-001": "Gemini 2.0 Flash Lite (v1)",
-  // "gemini-2.0-flash-lite-preview-02-05": "Gemini 2.0 Flash Lite (Prv)",
-  // "gemini-2.0-pro-exp-02-05": "Gemini 2.0 Pro (Exp)",
-
-  // 2.0 flash models
-  "gemini-2.0-flash": "Gemini 2.0 Flash",
-  "gemini-2.0-flash-001": "Gemini 2.0 Flash (v1)",
-  "gemini-2.0-flash-exp": "Gemini 2.0 Flash (Experimental)",
-  // "gemini-2.5-flash-preview-05-20": "Gemini 2.5 Flash (Preview May 20th)",
-  // "gemini-2.0-flash-thinking-exp-01-02":
-  //   "Gemini 2.0 Flash Thinking (Experimental January 2nd)",
-  // "gemini-2.0-flash-thinking-exp-01-21":
-  //   "Gemini 2.0 Flash Thinking (Experimental January 21st)",
-
-  // 1.5 pro models
-  "gemini-1.5-pro": "Gemini 1.5 Pro",
-  "gemini-1.5-pro-latest": "Gemini 1.5 Pro (Latest)",
-  "gemini-1.5-pro-001": "Gemini 1.5 Pro (v1)",
-  "gemini-1.5-pro-002": "Gemini 1.5 Pro (v2)",
-
-  // 1.5 flash models
-  "gemini-1.5-flash": "Gemini 1.5 Flash",
-  "gemini-1.5-flash-002": "Gemini 1.5 Flash (v2)",
-  "gemini-1.5-flash-001": "Gemini 1.5 Flash (v1)",
-
-  // Mistral Models
-  "mistral-large-2411": "Mistral Large 24.11",
-  "mistral-large@2411": "Mistral Large 24.11",
-  "ministral-3b": "Ministral 3B",
-
-  // Bedrock models
-  "ai21.j2-mid-v1": "J2 Mid",
-  "ai21.j2-ultra-v1": "J2 Ultra",
-  "ai21.jamba-instruct-v1:0": "Jamba Instruct",
-  "amazon.titan-text-express-v1": "Titan Text Express",
-  "amazon.titan-text-lite-v1": "Titan Text Lite",
-  "anthropic.claude-3-5-sonnet-20240620-v1:0": "Claude 3.5 Sonnet v1",
-  "anthropic.claude-3-5-sonnet-20241022-v2:0": "Claude 3.5 Sonnet v2",
-  "anthropic.claude-3-haiku-20240307-v1:0": "Claude 3 Haiku",
-  "anthropic.claude-3-opus-20240229-v1:0": "Claude 3 Opus",
-  "anthropic.claude-3-sonnet-20240229-v1:0": "Claude 3 Sonnet",
-  "anthropic.claude-3-7-sonnet-20250219-v1:0": "Claude 3.7 Sonnet",
-  "anthropic.claude-haiku-4-5-20251001-v1:0": "Claude 4.5 Haiku",
-  "anthropic.claude-instant-v1": "Claude Instant",
-  "anthropic.claude-v1": "Claude v1",
-  "anthropic.claude-v2:1": "Claude v2.1",
-  "cohere.command-light-text-v14": "Command Light Text",
-  "cohere.command-r-plus-v1:0": "Command R Plus",
-  "cohere.command-r-v1:0": "Command R",
-  "cohere.command-text-v14": "Command Text",
-  "global.anthropic.claude-sonnet-4-5-20250929-v1:0":
-    "Claude 4.5 Sonnet (Global)",
-  "global.anthropic.claude-sonnet-4-20250514-v1:0": "Claude 4 Sonnet (Global)",
-  "meta.llama2-13b-chat-v1": "Llama 2 13B",
-  "meta.llama2-70b-chat-v1": "Llama 2 70B",
-  "meta.llama3-1-70b-instruct-v1:0": "Llama 3.1 70B",
-  "meta.llama3-1-8b-instruct-v1:0": "Llama 3.1 8B",
-  "meta.llama3-2-1b-instruct-v1:0": "Llama 3.2 1B",
-  "meta.llama3-2-11b-instruct-v1:0": "Llama 3.2 11B",
-  "meta.llama3-2-3b-instruct-v1:0": "Llama 3.2 3B",
-  "meta.llama3-2-90b-instruct-v1:0": "Llama 3.2 90B",
-  "meta.llama3-70b-instruct-v1:0": "Llama 3 70B",
-  "meta.llama3-8b-instruct-v1:0": "Llama 3 8B",
-  "mistral.mistral-7b-instruct-v0:2": "Mistral 7B Instruct",
-  "mistral.mistral-large-2402-v1:0": "Mistral Large",
-  "mistral.mixtral-8x7b-instruct-v0:1": "Mixtral 8x7B Instruct",
-  "us.amazon.nova-lite-v1:0": "Nova Lite (US)",
-  "us.amazon.nova-micro-v1:0": "Nova Micro (US)",
-  "us.amazon.nova-premier-v1:0": "Nova Premier (US)",
-  "us.amazon.nova-pro-v1:0": "Nova Pro (US)",
-  "us.anthropic.claude-3-5-haiku-20241022-v1:0": "Claude 3.5 Haiku (US)",
-  "us.anthropic.claude-3-5-sonnet-20240620-v1:0": "Claude 3.5 Sonnet v1 (US)",
-  "us.anthropic.claude-3-5-sonnet-20241022-v2:0": "Claude 3.5 Sonnet v2 (US)",
-  "us.anthropic.claude-3-7-sonnet-20250219-v1:0": "Claude 3.7 Sonnet (US)",
-  "us.anthropic.claude-3-haiku-20240307-v1:0": "Claude 3 Haiku (US)",
-  "us.anthropic.claude-opus-4-1-20250805-v1:0": "Claude Opus 4.1 (US)",
-  "us.anthropic.claude-opus-4-20250514-v1:0": "Claude Opus 4 (US)",
-  "us.anthropic.claude-sonnet-4-20250514-v1:0": "Claude 4 Sonnet (US)",
-  "us.anthropic.claude-sonnet-4-5-20250929-v1:0": "Claude 4.5 Sonnet (US)",
-  "us.anthropic.claude-haiku-4-5-20251001-v1:0": "Claude 4.5 Haiku (US)",
-  "us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0":
-    "Claude 4.5 Sonnet (US Gov)",
-  "us-gov.anthropic.claude-sonnet-4-20250514-v1:0": "Claude 4 Sonnet (US Gov)",
-  "us-gov.anthropic.claude-haiku-4-5-20251001-v1:0":
-    "Claude 4.5 Haiku (US Gov)",
-  "us-gov.anthropic.claude-3-5-haiku-20241022-v1:0":
-    "Claude 3.5 Haiku (US Gov)",
-  "us-gov.anthropic.claude-3-5-sonnet-20241022-v2:0":
-    "Claude 3.5 Sonnet v2 (US Gov)",
-  "us-gov.anthropic.claude-3-7-sonnet-20250219-v1:0":
-    "Claude 3.7 Sonnet (US Gov)",
-  "us-gov.anthropic.claude-3-haiku-20240307-v1:0": "Claude 3 Haiku (US Gov)",
-  "us-gov.anthropic.claude-opus-4-1-20250805-v1:0": "Claude Opus 4.1 (US Gov)",
-  "us-gov.anthropic.claude-opus-4-20250514-v1:0": "Claude Opus 4 (US Gov)",
-  "us.deepseek.r1-v1:0": "DeepSeek R1 (US)",
-  "us.meta.llama3-1-405b-instruct-v1:0": "Llama 3.1 405B (US)",
-  "us.meta.llama3-1-70b-instruct-v1:0": "Llama 3.1 70B (US)",
-  "us.meta.llama3-1-8b-instruct-v1:0": "Llama 3.1 8B (US)",
-  "us.meta.llama3-2-1b-instruct-v1:0": "Llama 3.2 1B (US)",
-  "us.meta.llama3-2-11b-instruct-v1:0": "Llama 3.2 11B (US)",
-  "us.meta.llama3-2-3b-instruct-v1:0": "Llama 3.2 3B (US)",
-  "us.meta.llama3-2-90b-instruct-v1:0": "Llama 3.2 90B (US)",
-  "us.meta.llama3-3-70b-instruct-v1:0": "Llama 3.3 70B (US)",
-  "us.meta.llama4-maverick-17b-instruct-v1:0": "Llama 4 Maverick 17B (US)",
-  "us.meta.llama4-scout-17b-instruct-v1:0": "Llama 4 Scout 17B (US)",
-  "us.mistral.pixtral-large-2502-v1:0": "Pixtral Large (US)",
-
-  // Ollama cloud models
-  "gpt-oss:20b": "gpt-oss 20B",
-  "gpt-oss:120b": "gpt-oss 120B",
-  "deepseek-v3.1:671b": "DeepSeek-v3.1 671B",
-  "kimi-k2:1t": "Kimi K2 1T",
-  "qwen3-coder:480b": "Qwen3-Coder 480B",
-  "glm-4.6": "GLM 4.6",
-
-  // Ollama models in litellm map (disjoint from ollama's supported model list)
-  // https://models.litellm.ai --> provider ollama
-  codegeex4: "CodeGeeX 4",
-  codegemma: "CodeGemma",
-  codellama: "CodeLLama",
-  "deepseek-coder-v2-base": "DeepSeek-Coder-v2 Base",
-  "deepseek-coder-v2-instruct": "DeepSeek-Coder-v2 Instruct",
-  "deepseek-coder-v2-lite-base": "DeepSeek-Coder-v2 Lite Base",
-  "deepseek-coder-v2-lite-instruct": "DeepSeek-Coder-v2 Lite Instruct",
-  "internlm2_5-20b-chat": "InternLM 2.5 20B Chat",
-  llama2: "Llama 2",
-  "llama2-uncensored": "Llama 2 Uncensored",
-  "llama2:13b": "Llama 2 13B",
-  "llama2:70b": "Llama 2 70B",
-  "llama2:7b": "Llama 2 7B",
-  llama3: "Llama 3",
-  "llama3:70b": "Llama 3 70B",
-  "llama3:8b": "Llama 3 8B",
-  mistral: "Mistral", // Mistral 7b
-  "mistral-7B-Instruct-v0.1": "Mistral 7B Instruct v0.1",
-  "mistral-7B-Instruct-v0.2": "Mistral 7B Instruct v0.2",
-  "mistral-large-instruct-2407": "Mistral Large Instruct 24.07",
-  "mixtral-8x22B-Instruct-v0.1": "Mixtral 8x22B Instruct v0.1",
-  "mixtral8x7B-Instruct-v0.1": "Mixtral 8x7B Instruct v0.1",
-  "orca-mini": "Orca Mini",
-  vicuna: "Vicuna",
-};
-
-export function getDisplayNameForModel(modelName: string): string {
-  if (modelName.startsWith("bedrock/")) {
-    const parts = modelName.split("/");
-    const lastPart = parts[parts.length - 1];
-    if (lastPart === undefined) {
-      return "";
-    }
-
-    const displayName = MODEL_DISPLAY_NAMES[lastPart];
-    return displayName || lastPart;
-  }
-
-  return MODEL_DISPLAY_NAMES[modelName] || modelName;
-}
-
-// Get source metadata for configured sources - deduplicated by source type
-function getConfiguredSources(
-  availableSources: ValidSources[]
-): Array<SourceMetadata & { originalName: string; uniqueKey: string }> {
-  const allSources = getSourceMetadataForSources(availableSources);
-
-  const seenSources = new Set<string>();
-  const configuredSources: Array<
-    SourceMetadata & { originalName: string; uniqueKey: string }
-  > = [];
-
-  availableSources.forEach((sourceName) => {
-    // Handle federated connectors by removing the federated_ prefix
-    const cleanName = sourceName.replace("federated_", "");
-    // Skip if we've already seen this source type
-    if (seenSources.has(cleanName)) return;
-    seenSources.add(cleanName);
-    const source = allSources.find(
-      (source) => source.internalName === cleanName
-    );
-    if (source) {
-      configuredSources.push({
-        ...source,
-        originalName: sourceName,
-        uniqueKey: cleanName,
-      });
-    }
-  });
-  return configuredSources;
-}
-
-interface UseSourcePreferencesProps {
-  availableSources: ValidSources[];
-  selectedSources: SourceMetadata[];
-  setSelectedSources: (sources: SourceMetadata[]) => void;
-}
-
-const LS_SELECTED_INTERNAL_SEARCH_SOURCES_KEY = "selectedInternalSearchSources";
-
-export function useSourcePreferences({
-  availableSources,
-  selectedSources,
-  setSelectedSources,
-}: UseSourcePreferencesProps) {
-  const [sourcesInitialized, setSourcesInitialized] = useState(false);
-
-  // Load saved source preferences from localStorage
-  const loadSavedSourcePreferences = () => {
-    if (typeof window === "undefined") return null;
-    const saved = localStorage.getItem(LS_SELECTED_INTERNAL_SEARCH_SOURCES_KEY);
-    if (!saved) return null;
-    try {
-      return JSON.parse(saved);
-    } catch {
-      return null;
-    }
-  };
-
-  const persistSourcePreferencesState = (sources: SourceMetadata[]) => {
-    if (typeof window === "undefined") return;
-    localStorage.setItem(
-      LS_SELECTED_INTERNAL_SEARCH_SOURCES_KEY,
-      JSON.stringify(sources)
-    );
-  };
-
-  // Initialize sources - load from localStorage or enable all by default
-  useEffect(() => {
-    if (!sourcesInitialized && availableSources.length > 0) {
-      const savedSources = loadSavedSourcePreferences();
-      const availableSourceMetadata = getConfiguredSources(availableSources);
-
-      if (savedSources !== null) {
-        // Filter out saved sources that no longer exist
-        const validSavedSources = savedSources.filter(
-          (savedSource: SourceMetadata) =>
-            availableSourceMetadata.some(
-              (availableSource) =>
-                availableSource.uniqueKey === savedSource.uniqueKey
-            )
-        );
-
-        // Find new sources that weren't in the saved preferences
-        const savedSourceKeys = new Set(
-          validSavedSources.map((s: SourceMetadata) => s.uniqueKey)
-        );
-        const newSources = availableSourceMetadata.filter(
-          (availableSource) => !savedSourceKeys.has(availableSource.uniqueKey)
-        );
-
-        // Merge valid saved sources with new sources (enable new sources by default)
-        const mergedSources = [...validSavedSources, ...newSources];
-        setSelectedSources(mergedSources);
-
-        // Persist the merged state if there were any new sources
-        if (newSources.length > 0) {
-          persistSourcePreferencesState(mergedSources);
-        }
-      } else {
-        // First time user - enable all sources by default
-        setSelectedSources(availableSourceMetadata);
-      }
-      setSourcesInitialized(true);
-    }
-  }, [availableSources, sourcesInitialized, setSelectedSources]);
-
-  const enableAllSources = () => {
-    const allSourceMetadata = getConfiguredSources(availableSources);
-    setSelectedSources(allSourceMetadata);
-    persistSourcePreferencesState(allSourceMetadata);
-  };
-
-  const disableAllSources = () => {
-    setSelectedSources([]);
-    persistSourcePreferencesState([]);
-  };
-
-  const toggleSource = (sourceUniqueKey: string) => {
-    const configuredSource = getConfiguredSources(availableSources).find(
-      (s) => s.uniqueKey === sourceUniqueKey
-    );
-    if (!configuredSource) return;
-
-    const isCurrentlySelected = selectedSources.some(
-      (s) => s.uniqueKey === configuredSource.uniqueKey
-    );
-
-    let newSources: SourceMetadata[];
-    if (isCurrentlySelected) {
-      newSources = selectedSources.filter(
-        (s) => s.uniqueKey !== configuredSource.uniqueKey
-      );
-    } else {
-      newSources = [...selectedSources, configuredSource];
-    }
-
-    setSelectedSources(newSources);
-    persistSourcePreferencesState(newSources);
-  };
-
-  const isSourceEnabled = (sourceUniqueKey: string) => {
-    const configuredSource = getConfiguredSources(availableSources).find(
-      (s) => s.uniqueKey === sourceUniqueKey
-    );
-    if (!configuredSource) return false;
-    return selectedSources.some(
-      (s: SourceMetadata) => s.uniqueKey === configuredSource.uniqueKey
-    );
-  };
-
-  return {
-    sourcesInitialized,
-    enableAllSources,
-    disableAllSources,
-    toggleSource,
-    isSourceEnabled,
-  };
-}

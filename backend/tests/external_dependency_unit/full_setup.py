@@ -4,20 +4,15 @@ import os
 from pathlib import Path
 from typing import Optional
 
-import nltk  # type: ignore
-
-from onyx.db.engine.sql_engine import get_session_with_current_tenant
-from onyx.db.engine.sql_engine import SqlEngine
+from onyx.db.engine.sql_engine import SqlEngine, get_session_with_current_tenant
 from onyx.db.search_settings import get_active_search_settings
 from onyx.document_index.factory import get_default_document_index
 from onyx.file_store.file_store import get_default_file_store
 from onyx.indexing.models import IndexingSetting
-from onyx.setup import setup_postgres
-from onyx.setup import setup_vespa
+from onyx.setup import setup_document_index, setup_postgres
 from shared_configs import configs as shared_configs_module
+from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
 from shared_configs.contextvars import CURRENT_TENANT_ID_CONTEXTVAR
-from tests.external_dependency_unit.constants import TEST_TENANT_ID
-
 
 _SETUP_COMPLETE: bool = False
 
@@ -29,10 +24,9 @@ def ensure_full_deployment_setup(
 
     - Initializes DB engine and sets tenant context
     - Skips model warm-ups during setup
-    - Runs setup_onyx (Postgres defaults, Vespa indices)
+    - Runs setup_postgres (Postgres defaults)
     - Initializes file store (best-effort)
-    - Ensures Vespa indices exist
-    - Installs NLTK stopwords and punkt_tab
+    - Ensures the document index exists
     """
     global _SETUP_COMPLETE
     if _SETUP_COMPLETE:
@@ -41,16 +35,12 @@ def ensure_full_deployment_setup(
     if os.environ.get("SKIP_EXTERNAL_DEPENDENCY_UNIT_SETUP", "").lower() == "true":
         return
 
-    tenant = tenant_id or TEST_TENANT_ID
+    tenant = tenant_id or POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
 
-    # Initialize engine (noop if already initialized)
     SqlEngine.init_engine(pool_size=10, max_overflow=5)
 
     # Avoid warm-up network calls during setup
     shared_configs_module.SKIP_WARM_UP = True
-
-    nltk.download("stopwords", quiet=True)
-    nltk.download("punkt_tab", quiet=True)
 
     token = CURRENT_TENANT_ID_CONTEXTVAR.set(tenant)
     original_cwd = os.getcwd()
@@ -67,24 +57,19 @@ def ensure_full_deployment_setup(
             except Exception:
                 pass
 
-        # Also ensure indices exist explicitly (no-op if already created)
+        # Also ensure the index exists explicitly (no-op if already created)
         with get_session_with_current_tenant() as db_session:
             active = get_active_search_settings(db_session)
-            document_index = get_default_document_index(
-                active.primary, active.secondary
-            )
-            ok = setup_vespa(
-                document_index=document_index,
-                index_setting=IndexingSetting.from_db_model(active.primary),
-                secondary_index_setting=(
-                    IndexingSetting.from_db_model(active.secondary)
-                    if active.secondary
-                    else None
+            ok = setup_document_index(
+                document_index=get_default_document_index(
+                    active.primary, active.secondary
                 ),
+                index_setting=IndexingSetting.from_db_model(active.primary),
             )
             if not ok:
                 raise RuntimeError(
-                    "Vespa did not initialize within the specified timeout."
+                    "The document index did not initialize within the specified "
+                    "timeout."
                 )
 
         _SETUP_COMPLETE = True

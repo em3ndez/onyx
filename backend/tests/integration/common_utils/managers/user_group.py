@@ -1,23 +1,23 @@
 import time
 from uuid import uuid4
 
-import requests
+import httpx2
 
 from ee.onyx.server.user_group.models import UserGroup
-from tests.integration.common_utils.constants import API_SERVER_URL
-from tests.integration.common_utils.constants import GENERAL_HEADERS
-from tests.integration.common_utils.constants import MAX_DELAY
-from tests.integration.common_utils.test_models import DATestUser
-from tests.integration.common_utils.test_models import DATestUserGroup
+from onyx.db.enums import ConnectorManageRole
+from tests.integration.common_utils.constants import API_SERVER_URL, MAX_DELAY
+from tests.integration.common_utils.document_index import DocumentIndexClient
+from tests.integration.common_utils.http_client import client
+from tests.integration.common_utils.test_models import DATestUser, DATestUserGroup
 
 
 class UserGroupManager:
     @staticmethod
     def create(
+        user_performing_action: DATestUser,
         name: str | None = None,
         user_ids: list[str] | None = None,
         cc_pair_ids: list[int] | None = None,
-        user_performing_action: DATestUser | None = None,
     ) -> DATestUserGroup:
         name = f"{name}-user-group" if name else f"test-user-group-{uuid4()}"
 
@@ -26,14 +26,10 @@ class UserGroupManager:
             "user_ids": user_ids or [],
             "cc_pair_ids": cc_pair_ids or [],
         }
-        response = requests.post(
+        response = client.post(
             f"{API_SERVER_URL}/manage/admin/user-group",
             json=request,
-            headers=(
-                user_performing_action.headers
-                if user_performing_action
-                else GENERAL_HEADERS
-            ),
+            headers=user_performing_action.headers,
         )
         response.raise_for_status()
         test_user_group = DATestUserGroup(
@@ -47,31 +43,42 @@ class UserGroupManager:
     @staticmethod
     def edit(
         user_group: DATestUserGroup,
-        user_performing_action: DATestUser | None = None,
+        user_performing_action: DATestUser,
     ) -> None:
-        response = requests.patch(
+        response = client.patch(
             f"{API_SERVER_URL}/manage/admin/user-group/{user_group.id}",
             json=user_group.model_dump(),
-            headers=(
-                user_performing_action.headers
-                if user_performing_action
-                else GENERAL_HEADERS
-            ),
+            headers=user_performing_action.headers,
         )
         response.raise_for_status()
 
     @staticmethod
+    def set_managed_cc_pairs(
+        user_group: DATestUserGroup,
+        cc_pairs: dict[int, ConnectorManageRole],
+        user_performing_action: DATestUser,
+    ) -> None:
+        response = client.put(
+            f"{API_SERVER_URL}/manage/admin/user-group/{user_group.id}/managed-cc-pairs",
+            json={
+                "cc_pairs": [
+                    {"cc_pair_id": cc_pair_id, "role": role.value}
+                    for cc_pair_id, role in cc_pairs.items()
+                ]
+            },
+            headers=user_performing_action.headers,
+        )
+        response.raise_for_status()
+        user_group.cc_pair_ids = [entry["cc_pair_id"] for entry in response.json()]
+
+    @staticmethod
     def delete(
         user_group: DATestUserGroup,
-        user_performing_action: DATestUser | None = None,
+        user_performing_action: DATestUser,
     ) -> None:
-        response = requests.delete(
+        response = client.delete(
             f"{API_SERVER_URL}/manage/admin/user-group/{user_group.id}",
-            headers=(
-                user_performing_action.headers
-                if user_performing_action
-                else GENERAL_HEADERS
-            ),
+            headers=user_performing_action.headers,
         )
         response.raise_for_status()
 
@@ -79,20 +86,16 @@ class UserGroupManager:
     def add_users(
         user_group: DATestUserGroup,
         user_ids: list[str],
-        user_performing_action: DATestUser | None = None,
+        user_performing_action: DATestUser,
     ) -> DATestUserGroup:
         request = {
             "user_ids": user_ids,
         }
 
-        response = requests.post(
+        response = client.post(
             f"{API_SERVER_URL}/manage/admin/user-group/{user_group.id}/add-users",
             json=request,
-            headers=(
-                user_performing_action.headers
-                if user_performing_action
-                else GENERAL_HEADERS
-            ),
+            headers=user_performing_action.headers,
         )
         response.raise_for_status()
 
@@ -104,47 +107,148 @@ class UserGroupManager:
         return user_group
 
     @staticmethod
-    def set_curator_status(
-        test_user_group: DATestUserGroup,
-        user_to_set_as_curator: DATestUser,
-        is_curator: bool = True,
-        user_performing_action: DATestUser | None = None,
-    ) -> None:
-        set_curator_request = {
-            "user_id": user_to_set_as_curator.id,
-            "is_curator": is_curator,
-        }
-        response = requests.post(
-            f"{API_SERVER_URL}/manage/admin/user-group/{test_user_group.id}/set-curator",
-            json=set_curator_request,
-            headers=(
-                user_performing_action.headers
-                if user_performing_action
-                else GENERAL_HEADERS
+    def get_permissions(
+        user_group: DATestUserGroup,
+        user_performing_action: DATestUser,
+        include_non_toggleable: bool = False,
+    ) -> list[str]:
+        return UserGroupManager.get_permissions_by_id(
+            user_group.id, user_performing_action, include_non_toggleable
+        )
+
+    # *_by_id variants: SCIM tests hold only the group id the SCIM API returns, and
+    # default-group tests hold the API model from get_default.
+
+    @staticmethod
+    def get_permissions_by_id(
+        user_group_id: int | str,
+        user_performing_action: DATestUser,
+        include_non_toggleable: bool = False,
+    ) -> list[str]:
+        response = client.get(
+            f"{API_SERVER_URL}/manage/admin/user-group/{user_group_id}/permissions",
+            params=(
+                {"include_non_toggleable": "true"} if include_non_toggleable else None
             ),
+            headers=user_performing_action.headers,
         )
         response.raise_for_status()
+        return response.json()
+
+    @staticmethod
+    def set_permissions_by_id(
+        user_group_id: int | str,
+        permissions: list[str],
+        user_performing_action: DATestUser,
+    ) -> httpx2.Response:
+        return client.put(
+            f"{API_SERVER_URL}/manage/admin/user-group/{user_group_id}/permissions",
+            json={"permissions": permissions},
+            headers=user_performing_action.headers,
+        )
+
+    @staticmethod
+    def set_permissions(
+        user_group: DATestUserGroup,
+        permissions: list[str],
+        user_performing_action: DATestUser,
+    ) -> httpx2.Response:
+        return UserGroupManager.set_permissions_by_id(
+            user_group.id, permissions, user_performing_action
+        )
+
+    @staticmethod
+    def set_manager_by_id(
+        user_group_id: int | str,
+        user_id: str,
+        is_manager: bool,
+        user_performing_action: DATestUser,
+    ) -> httpx2.Response:
+        return client.put(
+            f"{API_SERVER_URL}/manage/admin/user-group/{user_group_id}/manager",
+            json={"user_id": user_id, "is_manager": is_manager},
+            headers=user_performing_action.headers,
+        )
+
+    @staticmethod
+    def set_manager(
+        user_group: DATestUserGroup,
+        user: DATestUser,
+        is_manager: bool,
+        user_performing_action: DATestUser,
+    ) -> httpx2.Response:
+        """(De)assign a group manager. The target must already be a member."""
+        return UserGroupManager.set_manager_by_id(
+            user_group.id, user.id, is_manager, user_performing_action
+        )
+
+    @staticmethod
+    def set_data_access_cc_pairs(
+        user_group: DATestUserGroup,
+        cc_pair_ids: list[int],
+        user_performing_action: DATestUser,
+    ) -> httpx2.Response:
+        return client.put(
+            f"{API_SERVER_URL}/manage/admin/user-group/{user_group.id}/data-access-cc-pairs",
+            json={"cc_pair_ids": cc_pair_ids},
+            headers=user_performing_action.headers,
+        )
+
+    @staticmethod
+    def get_manager_ids(
+        user_group_id: int | str, user_performing_action: DATestUser
+    ) -> set[str]:
+        response = client.get(
+            f"{API_SERVER_URL}/manage/admin/user-group",
+            headers=user_performing_action.headers,
+        )
+        response.raise_for_status()
+        for group in response.json():
+            if str(group["id"]) == str(user_group_id):
+                return {str(uid) for uid in group["manager_ids"]}
+        raise AssertionError(f"group {user_group_id} not found")
 
     @staticmethod
     def get_all(
-        user_performing_action: DATestUser | None = None,
+        user_performing_action: DATestUser,
+        include_default: bool = False,
+        include_users: bool = True,
     ) -> list[UserGroup]:
-        response = requests.get(
+        params: dict[str, str] = {}
+        if include_default:
+            params["include_default"] = "true"
+        if not include_users:
+            params["include_users"] = "false"
+        response = client.get(
             f"{API_SERVER_URL}/manage/admin/user-group",
-            headers=(
-                user_performing_action.headers
-                if user_performing_action
-                else GENERAL_HEADERS
-            ),
+            headers=user_performing_action.headers,
+            params=params,
         )
         response.raise_for_status()
         return [UserGroup(**ug) for ug in response.json()]
 
     @staticmethod
+    def get_default(
+        user_performing_action: DATestUser,
+        name: str,
+    ) -> UserGroup:
+        """Fetch a seeded default group ("Admin" or "Basic") by name."""
+        all_groups = UserGroupManager.get_all(
+            user_performing_action=user_performing_action,
+            include_default=True,
+        )
+        match = next((g for g in all_groups if g.name == name and g.is_default), None)
+        assert match is not None, (
+            f"Default group {name!r} not found. "
+            "Ensure the seed_default_groups migration has run."
+        )
+        return match
+
+    @staticmethod
     def verify(
         user_group: DATestUserGroup,
+        user_performing_action: DATestUser,
         verify_deleted: bool = False,
-        user_performing_action: DATestUser | None = None,
     ) -> None:
         all_user_groups = UserGroupManager.get_all(user_performing_action)
         for fetched_user_group in all_user_groups:
@@ -167,8 +271,8 @@ class UserGroupManager:
 
     @staticmethod
     def wait_for_sync(
+        user_performing_action: DATestUser,
         user_groups_to_check: list[DATestUserGroup] | None = None,
-        user_performing_action: DATestUser | None = None,
     ) -> None:
         start = time.time()
         while True:
@@ -185,6 +289,7 @@ class UserGroupManager:
                 ]
             if all(ug.is_up_to_date for ug in user_groups):
                 print("User groups synced successfully.")
+                DocumentIndexClient().refresh()
                 return
 
             if time.time() - start > MAX_DELAY:
@@ -193,12 +298,12 @@ class UserGroupManager:
                 )
             else:
                 print("User groups were not synced yet, waiting...")
-            time.sleep(2)
+            time.sleep(1)
 
     @staticmethod
     def wait_for_deletion_completion(
         user_groups_to_check: list[DATestUserGroup],
-        user_performing_action: DATestUser | None = None,
+        user_performing_action: DATestUser,
     ) -> None:
         start = time.time()
         user_group_ids_to_check = {user_group.id for user_group in user_groups_to_check}
@@ -208,6 +313,7 @@ class UserGroupManager:
                 user_group.id for user_group in fetched_user_groups
             }
             if not user_group_ids_to_check.intersection(fetched_user_group_ids):
+                DocumentIndexClient().refresh()
                 return
 
             if time.time() - start > MAX_DELAY:
@@ -216,4 +322,4 @@ class UserGroupManager:
                 )
             else:
                 print("Some user groups are still being deleted, waiting...")
-            time.sleep(2)
+            time.sleep(1)

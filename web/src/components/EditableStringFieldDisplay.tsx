@@ -1,12 +1,10 @@
-import { usePopup } from "@/components/admin/connectors/Popup";
-import { EditIcon } from "@/components/icons/icons";
+import { SvgEdit } from "@opal/icons";
+import { Button } from "@opal/components";
+import { useTranslations } from "next-intl";
 import { useEffect, useRef, useState } from "react";
 import { Input } from "@/components/ui/input";
-import { cn } from "@/lib/utils";
-import IconButton from "@/refresh-components/buttons/IconButton";
-import SvgCheck from "@/icons/check";
-import SvgX from "@/icons/x";
-
+import { cn } from "@opal/utils";
+import { SvgCheck, SvgX } from "@opal/icons";
 interface EditableStringFieldDisplayProps {
   value: string;
   isEditable: boolean;
@@ -22,10 +20,10 @@ export function EditableStringFieldDisplay({
   textClassName,
   scale = 1,
 }: EditableStringFieldDisplayProps) {
+  const t = useTranslations("common.editable");
   const [isEditing, setIsEditing] = useState(false);
   const [editableValue, setEditableValue] = useState(value);
   const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement>(null);
-  const { popup, setPopup } = usePopup();
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -33,6 +31,11 @@ export function EditableStringFieldDisplay({
       inputRef.current.focus();
     }
   }, [isEditing]);
+
+  const resetEditing = () => {
+    setIsEditing(false);
+    setEditableValue(value);
+  };
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -60,11 +63,6 @@ export function EditableStringFieldDisplay({
     setIsEditing(false);
   };
 
-  const resetEditing = () => {
-    setIsEditing(false);
-    setEditableValue(value);
-  };
-
   const handleKeyDown = (
     e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>
   ) => {
@@ -73,10 +71,15 @@ export function EditableStringFieldDisplay({
     }
   };
 
+  const displayClassName = cn(
+    textClassName,
+    "text-3xl font-bold text-text-800",
+    "user-text",
+    isEditable && "cursor-pointer"
+  );
+
   return (
     <div ref={containerRef} className={"flex items-center"}>
-      {popup}
-
       <Input
         ref={inputRef as React.RefObject<HTMLInputElement>}
         type="text"
@@ -91,46 +94,53 @@ export function EditableStringFieldDisplay({
         )}
         style={{ fontSize: `${scale}rem` }}
       />
-      {!isEditing && (
-        <span
-          onClick={() => isEditable && setIsEditing(true)}
-          className={cn(
-            textClassName,
-            "text-3xl font-bold text-text-800",
-            "cursor-pointer user-text"
-          )}
-          style={{ fontSize: `${scale}rem` }}
-        >
-          {value}
-        </span>
-      )}
+      {!isEditing &&
+        (isEditable ? (
+          <button
+            type="button"
+            onClick={() => setIsEditing(true)}
+            className={displayClassName}
+            style={{ fontSize: `${scale}rem` }}
+          >
+            {value}
+          </button>
+        ) : (
+          <span
+            className={displayClassName}
+            style={{ fontSize: `${scale}rem` }}
+          >
+            {value}
+          </span>
+        ))}
       {isEditing && isEditable ? (
         <>
-          <div className={cn("flex", "flex-row")}>
-            <IconButton
+          <div className={cn("flex", "flex-row", "gap-2", "ps-2")}>
+            <Button
               onClick={handleUpdate}
-              internal
-              className="ml-2"
+              prominence="internal"
+              size="sm"
               icon={SvgCheck}
             />
-            <IconButton
+            <Button
               onClick={resetEditing}
-              internal
-              className="ml-2"
+              prominence="internal"
+              size="sm"
               icon={SvgX}
             />
           </div>
         </>
       ) : (
-        <h1
-          onClick={() => isEditable && setIsEditing(true)}
-          className={`group flex ${isEditable ? "cursor-pointer" : ""} ${""}`}
-          style={{ fontSize: `${scale}rem` }}
-        >
-          {isEditable && (
-            <EditIcon className={`visible ml-2`} size={12 * scale} />
-          )}
-        </h1>
+        isEditable && (
+          <button
+            type="button"
+            onClick={() => setIsEditing(true)}
+            aria-label={t("rename.ariaLabel")}
+            className="group flex cursor-pointer"
+            style={{ fontSize: `${scale}rem` }}
+          >
+            <SvgEdit className="visible ms-2" size={12 * scale} />
+          </button>
+        )
       )}
     </div>
   );

@@ -5,14 +5,13 @@ from pydantic import BaseModel
 from typing_extensions import override
 
 from onyx.access.models import ExternalAccess
-from onyx.connectors.interfaces import CheckpointedConnectorWithPermSync
-from onyx.connectors.interfaces import CheckpointOutput
-from onyx.connectors.interfaces import SecondsSinceUnixEpoch
-from onyx.connectors.models import ConnectorCheckpoint
-from onyx.connectors.models import ConnectorFailure
-from onyx.connectors.models import Document
+from onyx.connectors.interfaces import (
+    CheckpointedConnectorWithPermSync,
+    CheckpointOutput,
+    SecondsSinceUnixEpoch,
+)
+from onyx.connectors.models import ConnectorCheckpoint, ConnectorFailure, Document
 from onyx.utils.logger import setup_logger
-
 
 logger = setup_logger()
 
@@ -45,7 +44,10 @@ class MockConnector(CheckpointedConnectorWithPermSync[MockConnectorCheckpoint]):
         self.connector_yields: list[SingleConnectorYield] | None = None
         self.current_yield_index: int = 0
 
-    def load_credentials(self, credentials: dict[str, Any]) -> dict[str, Any] | None:
+    def load_credentials(
+        self,
+        credentials: dict[str, Any],  # noqa: ARG002
+    ) -> dict[str, Any] | None:
         response = self.client.get(self._get_mock_server_url("get-documents"))
         response.raise_for_status()
         data = response.json()
@@ -67,31 +69,25 @@ class MockConnector(CheckpointedConnectorWithPermSync[MockConnectorCheckpoint]):
 
     def _load_from_checkpoint_common(
         self,
-        start: SecondsSinceUnixEpoch,
-        end: SecondsSinceUnixEpoch,
+        start: SecondsSinceUnixEpoch,  # noqa: ARG002
+        end: SecondsSinceUnixEpoch,  # noqa: ARG002
         checkpoint: MockConnectorCheckpoint,
         include_permissions: bool = False,
     ) -> CheckpointOutput[MockConnectorCheckpoint]:
         if self.connector_yields is None:
             raise ValueError("No connector yields configured")
 
-        # Save the checkpoint to the mock server
         self._save_checkpoint(checkpoint)
 
         yield_index = self.current_yield_index
         self.current_yield_index += 1
         current_yield = self.connector_yields[yield_index]
 
-        # If the current yield has an unhandled exception, raise it
-        # This is used to simulate an unhandled failure in the connector.
         if current_yield.unhandled_exception:
             raise RuntimeError(current_yield.unhandled_exception)
 
-        # yield all documents
         for document in current_yield.documents:
-            # If permissions are requested and not already set, add mock permissions
             if include_permissions and document.external_access is None:
-                # Add mock permissions - make documents accessible to specific users/groups
                 document.external_access = ExternalAccess(
                     external_user_emails=EXTERNAL_USER_EMAILS,
                     external_user_group_ids=EXTERNAL_USER_GROUP_IDS,

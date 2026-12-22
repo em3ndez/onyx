@@ -1,13 +1,16 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { useRouter, useSearchParams } from "next/navigation";
-import { CheckmarkIcon, TriangleAlertIcon } from "@/components/icons/icons";
+import { useNavigation, useSearchParams } from "@opal/navigation";
+import { useEffect, useRef, useState } from "react";
+import { withDesktopOAuthHandoff } from "@/sections/oauth/DesktopOAuthHandoff";
+import { leaveOAuthCallback, reportOAuthCallback } from "@/lib/oauth/launch";
+import { useTranslations } from "next-intl";
+import type { Route } from "next";
+import { SvgCheck, SvgAlertTriangle } from "@opal/icons";
 import CardSection from "@/components/admin/CardSection";
-import Button from "@/refresh-components/buttons/Button";
+import { Button } from "@opal/components";
 
 interface OAuthCallbackConfig {
-  // UI customization
   processingMessage?: string;
   processingDetails?: string;
   successMessage?: string;
@@ -16,14 +19,11 @@ interface OAuthCallbackConfig {
   backButtonText?: string;
   redirectingMessage?: string;
 
-  // Behavior
   autoRedirectDelay?: number; // milliseconds
   defaultRedirectPath?: string;
 
-  // API integration - all flows now use the same pattern
   callbackApiUrl: string; // Required - API endpoint to call
 
-  // Error message mapping
   errorMessageMap?: Record<string, string>;
 }
 
@@ -31,15 +31,16 @@ interface OAuthCallbackPageProps {
   config: OAuthCallbackConfig;
 }
 
-export default function OAuthCallbackPage({ config }: OAuthCallbackPageProps) {
-  const router = useRouter();
+function OAuthCallbackPageContent({ config }: OAuthCallbackPageProps) {
+  const t = useTranslations("common.oauthCallback");
+  const navigation = useNavigation();
   const searchParams = useSearchParams();
 
   const [statusMessage, setStatusMessage] = useState(
-    config.processingMessage || "Processing..."
+    config.processingMessage || t("processing.title")
   );
   const [statusDetails, setStatusDetails] = useState(
-    config.processingDetails || "Please wait while we complete the setup."
+    config.processingDetails || t("processing.description")
   );
   const [isError, setIsError] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);
@@ -50,13 +51,15 @@ export default function OAuthCallbackPage({ config }: OAuthCallbackPageProps) {
   );
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
 
-  // Extract query parameters
-  const code = searchParams?.get("code");
-  const state = searchParams?.get("state");
-  const error = searchParams?.get("error");
-  const errorDescription = searchParams?.get("error_description");
+  // State + auth code are single-use; block duplicate POSTs (StrictMode
+  // double-invoke or re-renders) that race the first request and 400.
+  const hasProcessedRef = useRef(false);
 
-  // Auto-redirect for success cases (with countdown)
+  const code = searchParams.get("code");
+  const state = searchParams.get("state");
+  const error = searchParams.get("error");
+  const errorDescription = searchParams.get("error_description");
+
   useEffect(() => {
     if (!isSuccess) return;
 
@@ -68,8 +71,8 @@ export default function OAuthCallbackPage({ config }: OAuthCallbackPageProps) {
     }, 1000);
 
     const timer = setTimeout(() => {
-      const target = redirectPath || config.defaultRedirectPath || "/chat";
-      router.push(target);
+      const target = redirectPath || config.defaultRedirectPath || "/app";
+      navigation.go(target as Route);
     }, delayMs);
 
     return () => {
@@ -79,38 +82,39 @@ export default function OAuthCallbackPage({ config }: OAuthCallbackPageProps) {
   }, [
     isSuccess,
     redirectPath,
-    router,
+    navigation,
     config.autoRedirectDelay,
     config.defaultRedirectPath,
   ]);
 
   useEffect(() => {
+    if (hasProcessedRef.current) return;
+    hasProcessedRef.current = true;
+
     const handleOAuthCallback = async () => {
-      // Handle OAuth error from provider
       if (error) {
-        setStatusMessage(config.errorMessage || "Authorization Failed");
-        setStatusDetails(
-          errorDescription ||
-            "The authorization was cancelled or failed. Please try again."
-        );
+        const failure = {
+          title: config.errorMessage || t("authorizationFailed.title"),
+          description: errorDescription || t("authorizationFailed.description"),
+        };
+        if (state && reportOAuthCallback(state, false, undefined, failure))
+          return;
+        setStatusMessage(failure.title);
+        setStatusDetails(failure.description);
         setIsError(true);
         setIsLoading(false);
         return;
       }
 
-      // Validate required parameters
       if (!code || !state) {
-        setStatusMessage("Invalid Request");
-        setStatusDetails(
-          "The authorization request was incomplete. Please try again."
-        );
+        setStatusMessage(t("invalidRequest.title"));
+        setStatusDetails(t("invalidRequest.description"));
         setIsError(true);
         setIsLoading(false);
         return;
       }
 
       try {
-        // Make API call to process callback - all flows use this pattern now
         const url = `${config.callbackApiUrl}?code=${encodeURIComponent(
           code
         )}&state=${encodeURIComponent(state)}`;
@@ -124,11 +128,10 @@ export default function OAuthCallbackPage({ config }: OAuthCallbackPageProps) {
         });
 
         if (!response.ok) {
-          let errorMessage = "Failed to complete authorization";
+          let errorMessage = t("completeFailed.message");
           try {
             const errorData = await response.json();
             if (errorData.detail && config.errorMessageMap) {
-              // Use custom error mapping
               for (const [pattern, message] of Object.entries(
                 config.errorMessageMap
               )) {
@@ -146,8 +149,8 @@ export default function OAuthCallbackPage({ config }: OAuthCallbackPageProps) {
           throw new Error(errorMessage);
         }
 
-        // Parse the response to get service and redirect information
         const responseData = await response.json();
+        if (reportOAuthCallback(state, true)) return;
         const result = {
           success: true,
           serviceName:
@@ -158,22 +161,25 @@ export default function OAuthCallbackPage({ config }: OAuthCallbackPageProps) {
 
         setServiceName(result.serviceName || "");
         // Respect backend-provided redirect path (from state.return_path)
-        setRedirectPath(
+        // Sanitize to prevent open redirects (e.g. "//evil.com")
+        const rawPath =
           responseData.redirect_url ||
-            searchParams?.get("return_path") ||
-            config.defaultRedirectPath ||
-            "/chat"
-        );
-        setStatusMessage(config.successMessage || "Success!");
+          searchParams.get("return_path") ||
+          config.defaultRedirectPath ||
+          "/app";
+        const sanitizedPath =
+          rawPath.startsWith("http://") || rawPath.startsWith("https://")
+            ? "/app"
+            : "/" + rawPath.replace(/^\/+/, "");
+        const redirectUrl = new URL(sanitizedPath, window.location.origin);
+        redirectUrl.searchParams.set("message", "oauth_connected");
+        setRedirectPath(redirectUrl.pathname + redirectUrl.search);
+        setStatusMessage(config.successMessage || t("success.title"));
 
+        const serviceName = result.serviceName || t("serviceFallback.text");
         const successDetails = config.successDetailsTemplate
-          ? config.successDetailsTemplate.replace(
-              "{serviceName}",
-              result.serviceName || "service"
-            )
-          : `Your ${
-              result.serviceName || "service"
-            } authorization completed successfully.`;
+          ? config.successDetailsTemplate.replace("{serviceName}", serviceName)
+          : t("success.detailsTemplate", { serviceName });
 
         setStatusDetails(successDetails);
         setIsSuccess(true);
@@ -181,19 +187,24 @@ export default function OAuthCallbackPage({ config }: OAuthCallbackPageProps) {
         setIsLoading(false);
       } catch (error) {
         console.error("OAuth callback error:", error);
-        setStatusMessage(config.errorMessage || "Something Went Wrong");
-        setStatusDetails(
-          error instanceof Error
-            ? error.message
-            : "An error occurred during the OAuth process. Please try again."
-        );
+        const failure = {
+          title: config.errorMessage || t("genericError.title"),
+          description:
+            error instanceof Error
+              ? error.message
+              : t("genericError.description"),
+        };
+        if (reportOAuthCallback(state, false, undefined, failure)) return;
+        setStatusMessage(failure.title);
+        setStatusDetails(failure.description);
         setIsError(true);
         setIsLoading(false);
       }
     };
 
     handleOAuthCallback();
-  }, [code, state, error, errorDescription, searchParams, config]);
+    // Run once; the single-use callback must not re-fire (see hasProcessedRef).
+  }, []);
 
   const getStatusIcon = () => {
     if (isLoading) {
@@ -203,7 +214,7 @@ export default function OAuthCallbackPage({ config }: OAuthCallbackPageProps) {
     }
     if (isSuccess) {
       return (
-        <CheckmarkIcon
+        <SvgCheck
           size={64}
           className="text-green-500 dark:text-green-400 mx-auto mb-4"
         />
@@ -211,7 +222,7 @@ export default function OAuthCallbackPage({ config }: OAuthCallbackPageProps) {
     }
     if (isError) {
       return (
-        <TriangleAlertIcon
+        <SvgAlertTriangle
           size={64}
           className="text-red-500 dark:text-red-400 mx-auto mb-4"
         />
@@ -244,8 +255,7 @@ export default function OAuthCallbackPage({ config }: OAuthCallbackPageProps) {
             {isSuccess && secondsLeft !== null && (
               <div className="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-lg p-4 mb-6">
                 <p className="text-green-800 dark:text-green-200 text-sm">
-                  Redirecting in {secondsLeft}{" "}
-                  {secondsLeft === 1 ? "second" : "seconds"}...
+                  {t("redirecting.text", { count: secondsLeft })}
                 </p>
               </div>
             )}
@@ -254,21 +264,25 @@ export default function OAuthCallbackPage({ config }: OAuthCallbackPageProps) {
               {isError && (
                 <div className="flex flex-col space-y-2">
                   <Button
-                    onClick={() => {
-                      const target =
-                        redirectPath || config.defaultRedirectPath || "/chat";
-                      router.push(target);
-                    }}
-                    className="w-full"
+                    onClick={() =>
+                      leaveOAuthCallback(() =>
+                        navigation.go(
+                          (redirectPath ||
+                            config.defaultRedirectPath ||
+                            "/app") as Route
+                        )
+                      )
+                    }
+                    width="full"
                   >
-                    {config.backButtonText || "Back to Chat"}
+                    {config.backButtonText || t("backButton.label")}
                   </Button>
                 </div>
               )}
 
               {isLoading && (
                 <p className="text-sm text-gray-500 dark:text-gray-400">
-                  This may take a few moments...
+                  {t("loadingHint.text")}
                 </p>
               )}
             </div>
@@ -278,3 +292,5 @@ export default function OAuthCallbackPage({ config }: OAuthCallbackPageProps) {
     </div>
   );
 }
+
+export default withDesktopOAuthHandoff(OAuthCallbackPageContent);

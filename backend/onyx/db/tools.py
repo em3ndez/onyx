@@ -1,134 +1,96 @@
-from typing import Any
-from typing import cast
 from typing import Type
-from typing import TYPE_CHECKING
-from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
-from onyx.db.constants import UNSET
-from onyx.db.constants import UnsetType
-from onyx.db.models import Tool
-from onyx.server.features.tool.models import Header
+from onyx.context.search.models import PersonaSearchInfo
+from onyx.db.enums import MCPServerStatus
+from onyx.db.integration_policy import list_persona_link_settings
+from onyx.db.models import (
+    MCPServer,
+    Persona,
+    Tool,
+)
 from onyx.tools.built_in_tools import BUILT_IN_TOOL_TYPES
-from onyx.utils.headers import HeaderItemDict
-from onyx.utils.logger import setup_logger
-
-if TYPE_CHECKING:
-    pass
-
-logger = setup_logger()
+from onyx.tools.models import (
+    IntegrationLinkConfiguration,
+    PersonaToolConfiguration,
+    ToolConfiguration,
+)
 
 
-def get_tools(db_session: Session, *, only_enabled: bool = False) -> list[Tool]:
-    query = select(Tool)
-    if only_enabled:
-        query = query.where(Tool.enabled.is_(True))
-    return list(db_session.scalars(query).all())
+def capture_persona_tool_configuration(
+    persona: Persona, db_session: Session
+) -> PersonaToolConfiguration:
+    """Copies built-in tools and integration links; the caller owns the session."""
+    return PersonaToolConfiguration(
+        persona_id=persona.id,
+        persona_name=persona.name,
+        tools=[
+            ToolConfiguration.model_validate(tool)
+            for tool in persona.tools
+            if tool.in_code_tool_id is not None
+        ],
+        integration_links=[
+            IntegrationLinkConfiguration(
+                integration_id=integration_id, action_settings=settings
+            )
+            for integration_id, settings in list_persona_link_settings(
+                db_session, persona.id
+            ).items()
+        ],
+        search=PersonaSearchInfo(
+            document_set_names=[item.name for item in persona.document_sets],
+            search_start_date=persona.search_start_date,
+            attached_document_ids=[item.id for item in persona.attached_documents],
+            hierarchy_node_ids=[item.id for item in persona.hierarchy_nodes],
+        ),
+    )
 
 
-def get_tools_by_mcp_server_id(
-    mcp_server_id: int,
+def _openapi_tool_clause() -> ColumnElement[bool]:
+    return and_(
+        func.jsonb_typeof(Tool.openapi_schema) == "object",
+        Tool.in_code_tool_id.is_(None),
+        Tool.mcp_server_id.is_(None),
+    )
+
+
+def get_tools(
     db_session: Session,
     *,
     only_enabled: bool = False,
+    only_connected_mcp: bool = False,
+    only_openapi: bool = False,
 ) -> list[Tool]:
-    query = select(Tool).where(Tool.mcp_server_id == mcp_server_id)
+    query = select(Tool)
+
+    if only_connected_mcp:
+        # Keep tools that either:
+        # 1. Don't have an MCP server (mcp_server_id IS NULL) - Non-MCP tools
+        # 2. Have an MCP server that is connected - Connected MCP tools
+        query = query.outerjoin(MCPServer, Tool.mcp_server_id == MCPServer.id).where(
+            or_(
+                Tool.mcp_server_id.is_(None),  # Non-MCP tools (built-in, custom)
+                MCPServer.status == MCPServerStatus.CONNECTED,  # MCP tools connected
+            )
+        )
+
     if only_enabled:
-        query = query.where(Tool.enabled.is_(True))
+        query = query.where(or_(Tool.enabled.is_(True), _openapi_tool_clause()))
+
+    if only_openapi:
+        query = query.where(_openapi_tool_clause())
+
     return list(db_session.scalars(query).all())
 
 
-def get_tool_by_id(tool_id: int, db_session: Session) -> Tool:
-    tool = db_session.scalar(select(Tool).where(Tool.id == tool_id))
-    if not tool:
-        raise ValueError("Tool by specified id does not exist")
-    return tool
-
-
-def get_tool_by_name(tool_name: str, db_session: Session) -> Tool:
-    tool = db_session.scalar(select(Tool).where(Tool.name == tool_name))
-    if not tool:
-        raise ValueError("Tool by specified name does not exist")
-    return tool
-
-
-def create_tool__no_commit(
-    name: str,
-    description: str | None,
-    openapi_schema: dict[str, Any] | None,
-    custom_headers: list[Header] | None,
-    user_id: UUID | None,
-    db_session: Session,
-    passthrough_auth: bool,
-    *,
-    mcp_server_id: int | None = None,
-    oauth_config_id: int | None = None,
-    enabled: bool = True,
-) -> Tool:
-    new_tool = Tool(
-        name=name,
-        description=description,
-        in_code_tool_id=None,
-        openapi_schema=openapi_schema,
-        custom_headers=(
-            [header.model_dump() for header in custom_headers] if custom_headers else []
-        ),
-        user_id=user_id,
-        passthrough_auth=passthrough_auth,
-        mcp_server_id=mcp_server_id,
-        oauth_config_id=oauth_config_id,
-        enabled=enabled,
-    )
-    db_session.add(new_tool)
-    db_session.flush()  # Don't commit yet, let caller decide when to commit
-    return new_tool
-
-
-def update_tool(
-    tool_id: int,
-    name: str | None,
-    description: str | None,
-    openapi_schema: dict[str, Any] | None,
-    custom_headers: list[Header] | None,
-    user_id: UUID | None,
-    db_session: Session,
-    passthrough_auth: bool | None,
-    oauth_config_id: int | None | UnsetType = UNSET,
-) -> Tool:
-    tool = get_tool_by_id(tool_id, db_session)
-    if tool is None:
-        raise ValueError(f"Tool with ID {tool_id} does not exist")
-
-    if name is not None:
-        tool.name = name
-    if description is not None:
-        tool.description = description
-    if openapi_schema is not None:
-        tool.openapi_schema = openapi_schema
-    if user_id is not None:
-        tool.user_id = user_id
-    if custom_headers is not None:
-        tool.custom_headers = [
-            cast(HeaderItemDict, header.model_dump()) for header in custom_headers
-        ]
-    if passthrough_auth is not None:
-        tool.passthrough_auth = passthrough_auth
-    if not isinstance(oauth_config_id, UnsetType):
-        tool.oauth_config_id = oauth_config_id
-    db_session.commit()
-
-    return tool
-
-
-def delete_tool__no_commit(tool_id: int, db_session: Session) -> None:
-    tool = get_tool_by_id(tool_id, db_session)
-    if tool is None:
-        raise ValueError(f"Tool with ID {tool_id} does not exist")
-
-    db_session.delete(tool)
-    db_session.flush()  # Don't commit yet, let caller decide when to commit
+def get_tools_by_ids(tool_ids: list[int], db_session: Session) -> list[Tool]:
+    if not tool_ids:
+        return []
+    stmt = select(Tool).where(Tool.id.in_(tool_ids))
+    return list(db_session.scalars(stmt).all())
 
 
 def get_builtin_tool(
@@ -163,3 +125,8 @@ def get_builtin_tool(
         raise RuntimeError(f"Tool type {tool_type.__name__} not found in the database.")
 
     return db_tool
+
+
+def add_tool__no_commit(tool: Tool, db_session: Session) -> None:
+    """Add a newly built tool row as is, without a flush."""
+    db_session.add(tool)

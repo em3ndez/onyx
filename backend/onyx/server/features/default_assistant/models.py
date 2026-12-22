@@ -1,7 +1,6 @@
 """Models for default assistant configuration API."""
 
-from pydantic import BaseModel
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 
 class DefaultAssistantConfiguration(BaseModel):
@@ -10,8 +9,12 @@ class DefaultAssistantConfiguration(BaseModel):
     tool_ids: list[int] = Field(
         default_factory=list, description="List of enabled tool IDs"
     )
-    system_prompt: str = Field(
-        ..., description="System prompt (instructions) for the assistant"
+    system_prompt: str | None = Field(
+        ...,
+        description="System prompt (instructions) for the assistant. None means use default.",
+    )
+    default_system_prompt: str = Field(
+        ..., description="The default system prompt used when system_prompt is null."
     )
 
 
@@ -24,5 +27,15 @@ class DefaultAssistantUpdateRequest(BaseModel):
     )
     system_prompt: str | None = Field(
         default=None,
-        description="New system prompt (instructions). Can be empty string but not null",
+        description=(
+            "Omit to keep the saved prompt. Null or the current built-in prompt "
+            "restores the default. An empty string is a valid override."
+        ),
     )
+
+
+class DefaultAssistantToolsUpdateRequest(BaseModel):
+    """Add or remove only the given tools, keeping the rest of the selection."""
+
+    tool_ids: list[int]
+    enabled: bool

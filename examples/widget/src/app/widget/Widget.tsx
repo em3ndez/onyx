@@ -10,28 +10,23 @@ type NonEmptyObject = { [k: string]: any };
 
 const processSingleChunk = <T extends NonEmptyObject>(
   chunk: string,
-  currPartialChunk: string | null,
+  currPartialChunk: string | null
 ): [T | null, string | null] => {
   const completeChunk = (currPartialChunk || "") + chunk;
   try {
-    // every complete chunk should be valid JSON
     const chunkJson = JSON.parse(completeChunk);
     return [chunkJson, null];
   } catch (err) {
-    // if it's not valid JSON, then it's probably an incomplete chunk
     return [null, completeChunk];
   }
 };
 
 const processRawChunkString = <T extends NonEmptyObject>(
   rawChunkString: string,
-  previousPartialChunk: string | null,
+  previousPartialChunk: string | null
 ): [T[], string | null] => {
-  /* This is required because, in practice, we see that nginx does not send over
-  each chunk one at a time even with buffering turned off. Instead,
-  chunks are sometimes in batches or are sometimes incomplete */
   if (!rawChunkString) {
-    return [[], null];
+    return [[], previousPartialChunk];
   }
   const chunkSections = rawChunkString
     .split("\n")
@@ -41,7 +36,7 @@ const processRawChunkString = <T extends NonEmptyObject>(
   chunkSections.forEach((chunk) => {
     const [processedChunk, partialChunk] = processSingleChunk<T>(
       chunk,
-      currPartialChunk,
+      currPartialChunk
     );
     if (processedChunk) {
       parsedChunkSections.push(processedChunk);
@@ -55,7 +50,7 @@ const processRawChunkString = <T extends NonEmptyObject>(
 };
 
 async function* handleStream<T extends NonEmptyObject>(
-  streamingResponse: Response,
+  streamingResponse: Response
 ): AsyncGenerator<T[], void, unknown> {
   const reader = streamingResponse.body?.getReader();
   const decoder = new TextDecoder("utf-8");
@@ -73,11 +68,8 @@ async function* handleStream<T extends NonEmptyObject>(
 
     const [completedChunks, partialChunk] = processRawChunkString<T>(
       decoder.decode(value, { stream: true }),
-      previousPartialChunk,
+      previousPartialChunk
     );
-    if (!completedChunks.length && !partialChunk) {
-      break;
-    }
     previousPartialChunk = partialChunk as string | null;
 
     yield await Promise.resolve(completedChunks);
@@ -90,11 +82,10 @@ async function* sendMessage({
   parentMessageId,
 }: {
   message: string;
-  chatSessionId?: number;
+  chatSessionId?: string;
   parentMessageId?: number;
 }) {
   if (!chatSessionId || !parentMessageId) {
-    // Create a new chat session if one doesn't exist
     const createSessionResponse = await fetch(
       `${API_URL}/chat/create-chat-session`,
       {
@@ -104,10 +95,9 @@ async function* sendMessage({
           Authorization: `Bearer ${API_KEY}`,
         },
         body: JSON.stringify({
-          // or specify an assistant you have defined
           persona_id: 0,
         }),
-      },
+      }
     );
 
     if (!createSessionResponse.ok) {
@@ -120,7 +110,7 @@ async function* sendMessage({
     chatSessionId = sessionData.chat_session_id;
   }
 
-  const sendMessageResponse = await fetch(`${API_URL}/chat/send-message`, {
+  const sendMessageResponse = await fetch(`${API_URL}/chat/send-chat-message`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -130,16 +120,6 @@ async function* sendMessage({
       chat_session_id: chatSessionId,
       parent_message_id: parentMessageId || null,
       message: message,
-      prompt_id: null,
-      search_doc_ids: null,
-      file_descriptors: [],
-      // checkout https://github.com/onyx-dot-app/onyx/blob/main/backend/onyx/search/models.py#L105 for
-      // all available options
-      retrieval_options: {
-        run_search: "always",
-        filters: null,
-      },
-      query_override: null,
     }),
   });
   if (!sendMessageResponse.ok) {
@@ -153,7 +133,7 @@ async function* sendMessage({
 
 export const ChatWidget = () => {
   const [messages, setMessages] = useState<{ text: string; isUser: boolean }[]>(
-    [],
+    []
   );
   const [inputText, setInputText] = useState("");
   const [isLoading, setIsLoading] = useState(false);
@@ -176,8 +156,15 @@ export const ChatWidget = () => {
 
         for await (const chunks of messageGenerator) {
           for (const chunk of chunks) {
-            if ("answer_piece" in chunk) {
-              fullResponse += chunk.answer_piece;
+            if (chunk.error) {
+              throw new Error(chunk.error);
+            }
+            // Metadata lines, such as the message IDs, have no "obj".
+            if (chunk.obj?.type === "message_start") {
+              // An answer has more than one section when a tool call splits it.
+              if (fullResponse) fullResponse += "\n\n";
+            } else if (chunk.obj?.type === "message_delta") {
+              fullResponse += chunk.obj.content;
               setMessages([
                 ...initialPrevMessages,
                 { text: inputText, isUser: true },

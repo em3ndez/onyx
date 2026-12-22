@@ -21,7 +21,6 @@ from uuid import UUID
 
 import aiohttp
 
-# Configure logging
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -88,17 +87,13 @@ class ChatLoadTester:
         token_count = 0
 
         async with session.post(
-            f"{self.base_url}/chat/send-message",
+            f"{self.base_url}/chat/send-chat-message",
             headers=self.headers,
             json={
                 "chat_session_id": chat_session_id,
                 "message": message,
                 "parent_message_id": parent_message_id,
                 "prompt_id": None,
-                "retrieval_options": {
-                    "run_search": "always",
-                    "real_time": True,
-                },
                 "file_descriptors": [],
                 "search_doc_ids": [],
             },
@@ -106,7 +101,7 @@ class ChatLoadTester:
             response.raise_for_status()
 
             async for chunk in self.process_stream(response):
-                if "tool_name" in chunk and "run_search" in chunk:
+                if "tool_name" in chunk and "internal_search" in chunk:
                     if first_doc_time is None:
                         first_doc_time = time.time() - start_time
 
@@ -150,7 +145,7 @@ class ChatLoadTester:
                     parent_message_id = metrics.total_tokens  # Simplified for example
 
             except Exception as e:
-                logger.error(f"Error in chat session: {e}")
+                logger.error("Error in chat session: %s", e)
 
     async def run_load_test(self) -> None:
         """Run multiple concurrent chat sessions"""
@@ -164,10 +159,10 @@ class ChatLoadTester:
     def print_results(self, total_time: float) -> None:
         """Print load test results and metrics"""
         logger.info("\n=== Load Test Results ===")
-        logger.info(f"Total Time: {total_time:.2f} seconds")
-        logger.info(f"Concurrent Sessions: {self.num_concurrent}")
-        logger.info(f"Messages per Session: {self.messages_per_session}")
-        logger.info(f"Total Messages: {len(self.metrics)}")
+        logger.info("Total Time: %s seconds", format(total_time, ".2f"))
+        logger.info("Concurrent Sessions: %s", self.num_concurrent)
+        logger.info("Messages per Session: %s", self.messages_per_session)
+        logger.info("Total Messages: %s", len(self.metrics))
 
         if self.metrics:
             avg_response_time = statistics.mean(m.total_time for m in self.metrics)
@@ -179,10 +174,17 @@ class ChatLoadTester:
                 m.tokens_per_second for m in self.metrics
             )
 
-            logger.info(f"\nAverage Response Time: {avg_response_time:.2f} seconds")
-            logger.info(f"Average Time to Documents: {avg_first_doc:.2f} seconds")
-            logger.info(f"Average Time to First Answer: {avg_first_answer:.2f} seconds")
-            logger.info(f"Average Tokens/Second: {avg_tokens_per_sec:.2f}")
+            logger.info(
+                "\nAverage Response Time: %s seconds", format(avg_response_time, ".2f")
+            )
+            logger.info(
+                "Average Time to Documents: %s seconds", format(avg_first_doc, ".2f")
+            )
+            logger.info(
+                "Average Time to First Answer: %s seconds",
+                format(avg_first_answer, ".2f"),
+            )
+            logger.info("Average Tokens/Second: %s", format(avg_tokens_per_sec, ".2f"))
 
 
 def main() -> None:

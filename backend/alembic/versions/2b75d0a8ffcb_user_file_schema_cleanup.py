@@ -14,6 +14,9 @@ from sqlalchemy import text
 import logging
 import fastapi_users_db_sqlalchemy
 
+from onyx.db.engine.migration_catalog import column_names
+from onyx.db.engine.migration_catalog import table_exists
+
 logger = logging.getLogger("alembic.runtime.migration")
 
 # revision identifiers, used by Alembic.
@@ -27,7 +30,6 @@ def upgrade() -> None:
     """Remove legacy columns and tables."""
 
     bind = op.get_bind()
-    inspector = sa.inspect(bind)
 
     logger.info("Starting schema cleanup...")
 
@@ -35,23 +37,19 @@ def upgrade() -> None:
     logger.info("Verifying data migration completion...")
 
     # Check if any chat sessions still have folder_id references
-    chat_session_columns = [
-        col["name"] for col in inspector.get_columns("chat_session")
-    ]
+    chat_session_columns = column_names(bind, "chat_session")
     if "folder_id" in chat_session_columns:
         orphaned_count = bind.execute(
-            text(
-                """
+            text("""
             SELECT COUNT(*) FROM chat_session
             WHERE folder_id IS NOT NULL AND project_id IS NULL
-        """
-            )
+        """)
         ).scalar_one()
 
         if orphaned_count > 0:
             logger.warning(
-                f"WARNING: {orphaned_count} chat_session records still have "
-                f"folder_id without project_id. Proceeding anyway."
+                "WARNING: %s chat_session records still have folder_id without project_id. Proceeding anyway.",
+                orphaned_count,
             )
 
     # === Step 2: Drop chat_session.folder_id ===
@@ -71,7 +69,7 @@ def upgrade() -> None:
         logger.info("Dropped chat_session.folder_id")
 
     # === Step 3: Drop persona__user_folder table ===
-    if "persona__user_folder" in inspector.get_table_names():
+    if table_exists(bind, "persona__user_folder"):
         logger.info("Dropping persona__user_folder table...")
 
         # Check for any remaining data
@@ -81,27 +79,27 @@ def upgrade() -> None:
 
         if remaining > 0:
             logger.warning(
-                f"WARNING: Dropping persona__user_folder with {remaining} records"
+                "WARNING: Dropping persona__user_folder with %s records", remaining
             )
 
         op.drop_table("persona__user_folder")
         logger.info("Dropped persona__user_folder table")
 
     # === Step 4: Drop chat_folder table ===
-    if "chat_folder" in inspector.get_table_names():
+    if table_exists(bind, "chat_folder"):
         logger.info("Dropping chat_folder table...")
 
         # Check for any remaining data
         remaining = bind.execute(text("SELECT COUNT(*) FROM chat_folder")).scalar_one()
 
         if remaining > 0:
-            logger.warning(f"WARNING: Dropping chat_folder with {remaining} records")
+            logger.warning("WARNING: Dropping chat_folder with %s records", remaining)
 
         op.drop_table("chat_folder")
         logger.info("Dropped chat_folder table")
 
     # === Step 5: Drop user_file legacy columns ===
-    user_file_columns = [col["name"] for col in inspector.get_columns("user_file")]
+    user_file_columns = column_names(bind, "user_file")
 
     # Drop folder_id
     if "folder_id" in user_file_columns:
@@ -115,28 +113,25 @@ def upgrade() -> None:
 
         # Drop any remaining foreign key constraints
         bind.execute(
-            text(
-                """
+            text("""
             DO $$
             DECLARE r RECORD;
             BEGIN
               FOR r IN (
                 SELECT conname
                 FROM pg_constraint c
-                JOIN pg_class t ON c.conrelid = t.oid
                 WHERE c.contype = 'f'
-                  AND t.relname = 'user_file'
+                  AND c.conrelid = to_regclass('user_file')
                   AND EXISTS (
                     SELECT 1 FROM pg_attribute a
-                    WHERE a.attrelid = t.oid
+                    WHERE a.attrelid = c.conrelid
                     AND a.attname = 'cc_pair_id'
                   )
               ) LOOP
                 EXECUTE format('ALTER TABLE user_file DROP CONSTRAINT IF EXISTS %I', r.conname);
               END LOOP;
             END$$;
-        """
-            )
+        """)
         )
 
         op.drop_column("user_file", "cc_pair_id")

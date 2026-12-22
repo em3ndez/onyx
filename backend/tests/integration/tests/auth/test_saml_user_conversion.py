@@ -1,97 +1,133 @@
+"""Integration tests for SAML login user-conversion behaviour.
+
+The SAML login path must convert users with non-web account types
+(``BOT`` / ``EXT_PERM_USER``) into fully authenticated STANDARD users and
+restore Basic default-group membership. We seed the non-web users directly
+via the internal DB helpers used by the Slack bot and external permissions
+sync pipelines — no admin API downgrades a user any more.
+"""
+
 import os
 
 import pytest
-import requests
 
-from onyx.auth.schemas import UserRole
+from onyx.db.engine.sql_engine import get_session_with_current_tenant
+from onyx.db.enums import AccountType, Permission
+from onyx.db.users import get_user_by_email
 from tests.integration.common_utils.constants import API_SERVER_URL
+from tests.integration.common_utils.http_client import client
 from tests.integration.common_utils.managers.user import UserManager
+from tests.integration.common_utils.managers.user_group import UserGroupManager
 from tests.integration.common_utils.test_models import DATestUser
 
 
-@pytest.mark.skipif(
-    os.environ.get("ENABLE_PAID_ENTERPRISE_EDITION_FEATURES", "").lower() != "true",
-    reason="SAML tests are enterprise only",
-)
-def test_saml_user_conversion(reset: None) -> None:
-    """
-    Test that SAML login correctly converts users with non-authenticated roles
-    (SLACK_USER or EXT_PERM_USER) to authenticated roles (BASIC).
-
-    This test:
-    1. Creates an admin and a regular user
-    2. Changes the regular user's role to EXT_PERM_USER
-    3. Simulates a SAML login by calling the test endpoint
-    4. Verifies the user's role is converted to BASIC
-
-    This tests the fix that ensures users with non-authenticated roles (SLACK_USER or EXT_PERM_USER)
-    are properly converted to authenticated roles during SAML login.
-    """
-    # Create an admin user (first user created is automatically an admin)
-    admin_user: DATestUser = UserManager.create(email="admin@onyx-test.com")
-
-    # Create a regular user that we'll convert to EXT_PERM_USER
-    test_user_email = "ext_perm_user@example.com"
-    test_user = UserManager.create(email=test_user_email)
-
-    # Verify the user was created with BASIC role initially
-    assert UserManager.is_role(test_user, UserRole.BASIC)
-
-    # Change the user's role to EXT_PERM_USER using the UserManager
-    UserManager.set_role(
-        user_to_set=test_user,
-        target_role=UserRole.EXT_PERM_USER,
-        user_performing_action=admin_user,
-        explicit_override=True,
-    )
-
-    # Verify the user has EXT_PERM_USER role now
-    assert UserManager.is_role(test_user, UserRole.EXT_PERM_USER)
-
-    # Simulate SAML login by calling the test endpoint
-    response = requests.post(
+def _simulate_saml_login(email: str, admin_user: DATestUser) -> dict:
+    """Simulate a SAML login by calling the test upsert endpoint."""
+    response = client.post(
         f"{API_SERVER_URL}/manage/users/test-upsert-user",
-        json={"email": test_user_email},
-        headers=admin_user.headers,  # Use admin headers for authorization
-    )
-    response.raise_for_status()
-
-    # Verify the response indicates the role changed to BASIC
-    user_data = response.json()
-    assert user_data["role"] == UserRole.BASIC.value
-
-    # Verify user role was changed in the database
-    assert UserManager.is_role(test_user, UserRole.BASIC)
-
-    # Do the same test with SLACK_USER
-    slack_user_email = "slack_user@example.com"
-    slack_user = UserManager.create(email=slack_user_email)
-
-    # Verify the user was created with BASIC role initially
-    assert UserManager.is_role(slack_user, UserRole.BASIC)
-
-    # Change the user's role to SLACK_USER
-    UserManager.set_role(
-        user_to_set=slack_user,
-        target_role=UserRole.SLACK_USER,
-        user_performing_action=admin_user,
-        explicit_override=True,
-    )
-
-    # Verify the user has SLACK_USER role
-    assert UserManager.is_role(slack_user, UserRole.SLACK_USER)
-
-    # Simulate SAML login again
-    response = requests.post(
-        f"{API_SERVER_URL}/manage/users/test-upsert-user",
-        json={"email": slack_user_email},
+        json={"email": email},
         headers=admin_user.headers,
     )
     response.raise_for_status()
+    return response.json()
 
-    # Verify the response indicates the role changed to BASIC
-    user_data = response.json()
-    assert user_data["role"] == UserRole.BASIC.value
 
-    # Verify the user's role was changed in the database
-    assert UserManager.is_role(slack_user, UserRole.BASIC)
+def _get_basic_group_member_emails(admin_user: DATestUser) -> set[str]:
+    """Get the set of emails of all members in the Basic default group."""
+    all_groups = UserGroupManager.get_all(admin_user, include_default=True)
+    basic_default = [g for g in all_groups if g.is_default and g.name == "Basic"]
+    assert basic_default, "Basic default group not found"
+    return {u.email for u in basic_default[0].users}
+
+
+def _get_effective_permissions(email: str) -> list[str]:
+    """Read a user's stored effective_permissions directly from the DB."""
+    with get_session_with_current_tenant() as db_session:
+        user = get_user_by_email(email, db_session)
+        assert user is not None, f"User '{email}' not found"
+        return list(user.effective_permissions or [])
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_EE_TESTS", "").lower() != "true",
+    reason="SAML tests are enterprise only",
+)
+@pytest.mark.parametrize(
+    "seeded_account_type",
+    [AccountType.EXT_PERM_USER, AccountType.BOT],
+    ids=["ext_perm_user", "slack_user"],
+)
+def test_saml_converts_non_web_user(
+    reset: None,  # noqa: ARG001
+    seeded_account_type: AccountType,
+) -> None:
+    """SAML login converts a non-web user (BOT or EXT_PERM_USER) to STANDARD."""
+    admin_user: DATestUser = UserManager.create(email="admin@example.com")
+
+    test_email = f"{seeded_account_type.value.lower()}_saml@example.com"
+    UserManager.seed_non_web_user(seeded_account_type, test_email)
+
+    assert test_email not in _get_basic_group_member_emails(admin_user)
+
+    user_data = _simulate_saml_login(test_email, admin_user)
+
+    # Verify account_type is set to standard after conversion
+    assert user_data["account_type"] == AccountType.STANDARD.value, (
+        f"Expected account_type='{AccountType.STANDARD.value}', got '{user_data['account_type']}'"
+    )
+
+    assert test_email in _get_basic_group_member_emails(admin_user), (
+        f"Converted user '{test_email}' not found in Basic default group"
+    )
+    assert user_data["account_type"] == AccountType.STANDARD.value
+    assert test_email in _get_basic_group_member_emails(admin_user), (
+        f"Converted user '{test_email}' not found in Basic default group"
+    )
+    assert Permission.BASIC_ACCESS.value in _get_effective_permissions(test_email)
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_EE_TESTS", "").lower() != "true",
+    reason="SAML tests are enterprise only",
+)
+def test_saml_normal_signin_assigns_group(
+    reset: None,  # noqa: ARG001
+) -> None:
+    """A brand-new SAML signin creates a STANDARD user in the Basic group."""
+    admin_user: DATestUser = UserManager.create(email="admin@example.com")
+
+    new_email = "new_saml_user@example.com"
+    user_data = _simulate_saml_login(new_email, admin_user)
+
+    assert user_data["account_type"] == AccountType.STANDARD.value
+
+    assert new_email in _get_basic_group_member_emails(admin_user), (
+        f"New SAML user '{new_email}' not found in Basic default group"
+    )
+
+    assert Permission.BASIC_ACCESS.value in _get_effective_permissions(new_email)
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_EE_TESTS", "").lower() != "true",
+    reason="SAML tests are enterprise only",
+)
+def test_saml_idempotent_for_converted_user(
+    reset: None,  # noqa: ARG001
+) -> None:
+    """Running SAML login twice on a converted user is idempotent — they stay
+    STANDARD and remain in the Basic default group."""
+    admin_user: DATestUser = UserManager.create(email="admin@example.com")
+
+    test_email = "saml_idempotent@example.com"
+    UserManager.seed_non_web_user(AccountType.EXT_PERM_USER, test_email)
+
+    first = _simulate_saml_login(test_email, admin_user)
+    assert first["account_type"] == AccountType.STANDARD.value
+    assert test_email in _get_basic_group_member_emails(admin_user)
+    assert Permission.BASIC_ACCESS.value in _get_effective_permissions(test_email)
+
+    second = _simulate_saml_login(test_email, admin_user)
+    assert second["account_type"] == AccountType.STANDARD.value
+    assert test_email in _get_basic_group_member_emails(admin_user)
+    assert Permission.BASIC_ACCESS.value in _get_effective_permissions(test_email)

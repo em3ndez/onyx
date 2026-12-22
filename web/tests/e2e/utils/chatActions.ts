@@ -1,43 +1,44 @@
+import { AppShellPage } from "@tests/e2e/pages/AppShellPage";
 import { Page } from "@playwright/test";
-import { expect } from "@chromatic-com/playwright";
+import { expect } from "@playwright/test";
+import { ChatPage } from "@tests/e2e/chat/ChatPage";
 
-export async function verifyAssistantIsChosen(
+export async function verifyDefaultAgentIsChosen(page: Page) {
+  await expect(page.getByTestId("onyx-logo")).toBeVisible({ timeout: 5000 });
+  await expect(page.getByTestId("agent-name-display")).toBeHidden();
+}
+
+/** Any agent but the default one. */
+export async function verifyCustomAgentIsChosen(page: Page) {
+  await expect(page.getByTestId("agent-name-display")).toBeVisible();
+  await expect(page.getByTestId("onyx-logo")).toBeHidden();
+}
+
+export async function verifyAgentIsChosen(
   page: Page,
-  assistantName: string,
+  agentName: string,
   timeout: number = 5000
 ) {
   await expect(
-    page.getByPlaceholder(`How can ${assistantName} help you today`)
+    page.getByTestId("agent-name-display").getByText(agentName)
   ).toBeVisible({ timeout });
-}
-
-export async function navigateToAssistantInHistorySidebar(
-  page: Page,
-  testId: string,
-  assistantName: string
-) {
-  await page.getByTestId(`assistant-${testId}`).click();
-  try {
-    await verifyAssistantIsChosen(page, assistantName);
-  } catch (error) {
-    console.error("Error in navigateToAssistantInHistorySidebar:", error);
-    const pageText = await page.textContent("body");
-    console.log("Page text:", pageText);
-    throw error;
-  }
+  await verifyCustomAgentIsChosen(page);
 }
 
 export async function sendMessage(page: Page, message: string) {
-  await page.locator("#onyx-chat-input-textarea").click();
-  await page.locator("#onyx-chat-input-textarea").fill(message);
-  await page.locator("#onyx-chat-input-send-button").click();
-  await page.waitForSelector('[data-testid="onyx-ai-message"]');
-  // Wait for the copy button to appear, which indicates the message is fully rendered
-  await page.waitForSelector('[data-testid="AIMessage/copy-button"]', {
+  const chat = new ChatPage(page);
+
+  await chat.inputBar.textbox.click();
+  await chat.inputBar.fill(message);
+  await chat.inputBar.sendButton.click();
+
+  // Wait on the latest turn, not on a count of AI messages: a long chat
+  // mounts only the messages near the viewport.
+  await expect(chat.humanMessages.last()).toContainText(message, {
     timeout: 30000,
   });
+  await chat.expectLatestReplyComplete();
 
-  // Wait for up to 10 seconds for the URL to contain 'chatId='
   await page.waitForFunction(
     () => window.location.href.includes("chatId="),
     null,
@@ -45,34 +46,30 @@ export async function sendMessage(page: Page, message: string) {
   );
 }
 
-export async function verifyCurrentModel(page: Page, modelName: string) {
-  const text = await page
-    .getByTestId("ChatInputBar/llm-popover-trigger")
-    .textContent();
-  expect(text).toContain(modelName);
-}
-
 export async function switchModel(page: Page, modelName: string) {
-  await page.getByTestId("ChatInputBar/llm-popover-trigger").click();
-
-  // Wait for the popover to open
-  await page.waitForSelector('[role="dialog"]', { state: "visible" });
-
-  // LineItem is a <button> element inside the popover
-  // Find the button that contains the model name
-  const modelButton = page
-    .locator('[role="dialog"]')
-    .locator("button")
-    .filter({ hasText: new RegExp(`${modelName}$`, "i") })
-    .first();
-
-  await modelButton.click();
-
-  // Wait for the popover to close
-  await page.waitForSelector('[role="dialog"]', { state: "hidden" });
+  await new ChatPage(page).switchModel(modelName);
 }
 
 export async function startNewChat(page: Page) {
+  // An agent's page is in the Agents window; the Chats tab brings back the
+  // Chat sidebar, where New Session starts over.
+  await new AppShellPage(page).clickRailTab("chat");
   await page.getByTestId("AppSidebar/new-session").click();
   await expect(page.getByTestId("chat-intro")).toBeVisible();
+}
+
+/**
+ * Mark onboarding as complete by setting a display name, so the onboarding
+ * prompt doesn't block subsequent chat interactions. Reloads so the cleared
+ * onboarding state takes effect.
+ */
+export async function ensureOnboardingComplete(page: Page): Promise<void> {
+  await page.request
+    .patch("/api/user/personalization", { data: { name: "Playwright User" } })
+    .catch((error) => {
+      // Best-effort, but surface the failure so a broken setup is visible.
+      console.warn(`Failed to set display name during onboarding: ${error}`);
+    });
+  await page.reload();
+  await page.waitForLoadState("networkidle");
 }

@@ -1,496 +1,312 @@
 from collections import defaultdict
-from collections.abc import Callable
-from collections.abc import Iterator
-from typing import cast
+from datetime import datetime
 
 from sqlalchemy.orm import Session
 
-from onyx.chat.models import ContextualPruningConfig
-from onyx.chat.models import PromptConfig
-from onyx.chat.models import SectionRelevancePiece
-from onyx.chat.prune_and_merge import _merge_sections
-from onyx.chat.prune_and_merge import ChunkRange
-from onyx.chat.prune_and_merge import merge_chunk_intervals
-from onyx.chat.prune_and_merge import prune_and_merge_sections
-from onyx.configs.chat_configs import DISABLE_LLM_DOC_RELEVANCE
-from onyx.context.search.enums import LLMEvaluationType
-from onyx.context.search.enums import QueryFlow
-from onyx.context.search.enums import SearchType
-from onyx.context.search.models import IndexFilters
-from onyx.context.search.models import InferenceChunk
-from onyx.context.search.models import InferenceSection
-from onyx.context.search.models import RerankMetricsContainer
-from onyx.context.search.models import RetrievalMetricsContainer
-from onyx.context.search.models import SearchQuery
-from onyx.context.search.models import SearchRequest
-from onyx.context.search.postprocessing.postprocessing import cleanup_chunks
-from onyx.context.search.postprocessing.postprocessing import search_postprocessing
-from onyx.context.search.preprocessing.preprocessing import retrieval_preprocessing
-from onyx.context.search.retrieval.search_runner import (
-    retrieve_chunks,
+from onyx.access.access import censor_chunks_for_user
+from onyx.context.search.models import (
+    BaseFilters,
+    ChunkIndexRequest,
+    ChunkSearchRequest,
+    IndexFilters,
+    InferenceChunk,
+    InferenceSection,
+    PersonaSearchInfo,
+    TimeRange,
+    UserAccessFilters,
 )
+from onyx.context.search.preprocessing.access_filters import (
+    build_access_filters_for_user,
+)
+from onyx.context.search.retrieval.search_runner import search_chunks
 from onyx.context.search.utils import inference_section_from_chunks
-from onyx.context.search.utils import relevant_sections_to_indices
+from onyx.db.document_set import require_document_set_access
 from onyx.db.models import User
-from onyx.db.search_settings import get_current_search_settings
-from onyx.document_index.factory import get_default_document_index
-from onyx.document_index.interfaces import VespaChunkRequest
-from onyx.llm.interfaces import LLM
-from onyx.onyxbot.slack.models import SlackContext
-from onyx.secondary_llm_flows.agentic_evaluation import evaluate_inference_section
+from onyx.document_index.interfaces import DocumentIndex
+from onyx.federated_connectors.federated_retrieval import FederatedRetrievalInfo
+from onyx.natural_language_processing.english_stopwords import strip_stopwords
+from onyx.natural_language_processing.search_nlp_models import EmbeddingModel
 from onyx.utils.logger import setup_logger
-from onyx.utils.threadpool_concurrency import FunctionCall
-from onyx.utils.threadpool_concurrency import run_functions_in_parallel
 from onyx.utils.timing import log_function_time
-from onyx.utils.variable_functionality import fetch_ee_implementation_or_noop
+from shared_configs.configs import MULTI_TENANT
+from shared_configs.contextvars import get_current_tenant_id
 
 logger = setup_logger()
 
 
-class SearchPipeline:
-    def __init__(
-        self,
-        search_request: SearchRequest,
-        user: User | None,
-        llm: LLM,
-        fast_llm: LLM,
-        skip_query_analysis: bool,
-        db_session: Session,
-        bypass_acl: bool = False,  # NOTE: VERY DANGEROUS, USE WITH CAUTION
-        retrieval_metrics_callback: (
-            Callable[[RetrievalMetricsContainer], None] | None
-        ) = None,
-        retrieved_sections_callback: (
-            Callable[[list[InferenceSection]], None] | None
-        ) = None,
-        rerank_metrics_callback: Callable[[RerankMetricsContainer], None] | None = None,
-        prompt_config: PromptConfig | None = None,
-        contextual_pruning_config: ContextualPruningConfig | None = None,
-        slack_context: SlackContext | None = None,
-    ):
-        # NOTE: The Search Request contains a lot of fields that are overrides, many of them can be None
-        # and typically are None. The preprocessing will fetch default values to replace these empty overrides.
-        self.search_request = search_request
-        self.user = user
-        self.llm = llm
-        self.fast_llm = fast_llm
-        self.skip_query_analysis = skip_query_analysis
-        self.db_session = db_session
-        self.bypass_acl = bypass_acl
-        self.retrieval_metrics_callback = retrieval_metrics_callback
-        self.rerank_metrics_callback = rerank_metrics_callback
-
-        self.search_settings = get_current_search_settings(db_session)
-        self.document_index = get_default_document_index(self.search_settings, None)
-        self.prompt_config: PromptConfig | None = prompt_config
-        self.contextual_pruning_config: ContextualPruningConfig | None = (
-            contextual_pruning_config
+def apply_search_start_floor(
+    updated_at_range: TimeRange | None, search_start_date: datetime | None
+) -> TimeRange | None:
+    """The persona's search_start_date is a floor on the updated-at range that a
+    request can raise but never loosen."""
+    floor_starts = [
+        bound
+        for bound in (
+            updated_at_range.start if updated_at_range else None,
+            search_start_date,
         )
-        self.slack_context: SlackContext | None = slack_context
-
-        # Preprocessing steps generate this
-        self._search_query: SearchQuery | None = None
-        self._predicted_search_type: SearchType | None = None
-
-        # Initial document index retrieval chunks
-        self._retrieved_chunks: list[InferenceChunk] | None = None
-        # Another call made to the document index to get surrounding sections
-        self._retrieved_sections: list[InferenceSection] | None = None
-
-        self.retrieved_sections_callback = retrieved_sections_callback
-        # Reranking and LLM section selection can be run together
-        # If only LLM selection is on, the reranked chunks are yielded immediatly
-        self._reranked_sections: list[InferenceSection] | None = None
-        self._final_context_sections: list[InferenceSection] | None = None
-
-        self._section_relevance: list[SectionRelevancePiece] | None = None
-
-        # Generates reranked chunks and LLM selections
-        self._postprocessing_generator: (
-            Iterator[list[InferenceSection] | list[SectionRelevancePiece]] | None
-        ) = None
-
-        # No longer computed but keeping around in case it's reintroduced later
-        self._predicted_flow: QueryFlow | None = QueryFlow.QUESTION_ANSWER
-
-    """Pre-processing"""
-
-    def _run_preprocessing(self) -> None:
-        final_search_query = retrieval_preprocessing(
-            search_request=self.search_request,
-            user=self.user,
-            llm=self.llm,
-            skip_query_analysis=self.skip_query_analysis,
-            db_session=self.db_session,
-            bypass_acl=self.bypass_acl,
-        )
-        self._search_query = final_search_query
-        self._predicted_search_type = final_search_query.search_type
-
-    @property
-    def search_query(self) -> SearchQuery:
-        if self._search_query is not None:
-            return self._search_query
-
-        self._run_preprocessing()
-
-        return cast(SearchQuery, self._search_query)
-
-    @property
-    def predicted_search_type(self) -> SearchType:
-        if self._predicted_search_type is not None:
-            return self._predicted_search_type
-
-        self._run_preprocessing()
-        return cast(SearchType, self._predicted_search_type)
-
-    @property
-    def predicted_flow(self) -> QueryFlow:
-        if self._predicted_flow is not None:
-            return self._predicted_flow
-
-        self._run_preprocessing()
-        return cast(QueryFlow, self._predicted_flow)
-
-    """Retrieval and Postprocessing"""
-
-    def _get_chunks(self) -> list[InferenceChunk]:
-        if self._retrieved_chunks is not None:
-            return self._retrieved_chunks
-
-        # These chunks do not include large chunks and have been deduped
-        self._retrieved_chunks = retrieve_chunks(
-            query=self.search_query,
-            user_id=self.user.id if self.user else None,
-            document_index=self.document_index,
-            db_session=self.db_session,
-            retrieval_metrics_callback=self.retrieval_metrics_callback,
-            slack_context=self.slack_context,  # Pass Slack context
-        )
-
-        return cast(list[InferenceChunk], self._retrieved_chunks)
-
-    @log_function_time(print_only=True)
-    def _get_sections(self) -> list[InferenceSection]:
-        """Returns an expanded section from each of the chunks.
-        If whole docs (instead of above/below context) is specified then it will give back all of the whole docs
-        that have a corresponding chunk.
-
-        This step should be fast for any document index implementation.
-
-        Current implementation timing is approximately broken down in timing as:
-        - 200 ms to get the embedding of the query
-        - 15 ms to get chunks from the document index
-        - possibly more to get additional surrounding chunks
-        - possibly more for query expansion (multilingual)
-        """
-        if self._retrieved_sections is not None:
-            return self._retrieved_sections
-
-        # These chunks are ordered, deduped, and contain no large chunks
-        retrieved_chunks = self._get_chunks()
-
-        # If ee is enabled, censor the chunk sections based on user access
-        # Otherwise, return the retrieved chunks
-        censored_chunks: list[InferenceChunk] = fetch_ee_implementation_or_noop(
-            "onyx.external_permissions.post_query_censoring",
-            "_post_query_chunk_censoring",
-            retrieved_chunks,
-        )(
-            chunks=retrieved_chunks,
-            user=self.user,
-        )
-
-        above = self.search_query.chunks_above
-        below = self.search_query.chunks_below
-
-        expanded_inference_sections = []
-        inference_chunks: list[InferenceChunk] = []
-        chunk_requests: list[VespaChunkRequest] = []
-
-        # Full doc setting takes priority
-        if self.search_query.full_doc:
-            seen_document_ids = set()
-
-            # This preserves the ordering since the chunks are retrieved in score order
-            for chunk in censored_chunks:
-                if chunk.document_id not in seen_document_ids:
-                    seen_document_ids.add(chunk.document_id)
-                    chunk_requests.append(
-                        VespaChunkRequest(
-                            document_id=chunk.document_id,
-                        )
-                    )
-
-            inference_chunks.extend(
-                cleanup_chunks(
-                    self.document_index.id_based_retrieval(
-                        chunk_requests=chunk_requests,
-                        filters=IndexFilters(access_control_list=None),
-                    )
-                )
-            )
-
-            # Create a dictionary to group chunks by document_id
-            grouped_inference_chunks: dict[str, list[InferenceChunk]] = {}
-            for chunk in inference_chunks:
-                if chunk.document_id not in grouped_inference_chunks:
-                    grouped_inference_chunks[chunk.document_id] = []
-                grouped_inference_chunks[chunk.document_id].append(chunk)
-
-            for chunk_group in grouped_inference_chunks.values():
-                inference_section = inference_section_from_chunks(
-                    center_chunk=chunk_group[0],
-                    chunks=chunk_group,
-                )
-
-                if inference_section is not None:
-                    expanded_inference_sections.append(inference_section)
-                else:
-                    logger.warning(
-                        "Skipped creation of section for full docs, no chunks found"
-                    )
-
-            self._retrieved_sections = expanded_inference_sections
-            return expanded_inference_sections
-
-        # General flow:
-        # - Combine chunks into lists by document_id
-        # - For each document, run merge-intervals to get combined ranges
-        #   - This allows for less queries to the document index
-        # - Fetch all of the new chunks with contents for the combined ranges
-        # - Reiterate the chunks again and map to the results above based on the chunk.
-        #   This maintains the original chunks ordering. Note, we cannot simply sort by score here
-        #   as reranking flow may wipe the scores for a lot of the chunks.
-        doc_chunk_ranges_map = defaultdict(list)
-        for chunk in censored_chunks:
-            # The list of ranges for each document is ordered by score
-            doc_chunk_ranges_map[chunk.document_id].append(
-                ChunkRange(
-                    chunks=[chunk],
-                    start=max(0, chunk.chunk_id - above),
-                    # No max known ahead of time, filter will handle this anyway
-                    end=chunk.chunk_id + below,
-                )
-            )
-
-        # List of ranges, outside list represents documents, inner list represents ranges
-        merged_ranges = [
-            merge_chunk_intervals(ranges) for ranges in doc_chunk_ranges_map.values()
-        ]
-
-        flat_ranges: list[ChunkRange] = [r for ranges in merged_ranges for r in ranges]
-
-        for chunk_range in flat_ranges:
-            # Don't need to fetch chunks within range for merging if chunk_above / below are 0.
-            if above == below == 0:
-                inference_chunks.extend(chunk_range.chunks)
-
-            else:
-                chunk_requests.append(
-                    VespaChunkRequest(
-                        document_id=chunk_range.chunks[0].document_id,
-                        min_chunk_ind=chunk_range.start,
-                        max_chunk_ind=chunk_range.end,
-                    )
-                )
-
-        if chunk_requests:
-            inference_chunks.extend(
-                cleanup_chunks(
-                    self.document_index.id_based_retrieval(
-                        chunk_requests=chunk_requests,
-                        filters=IndexFilters(access_control_list=None),
-                        batch_retrieval=True,
-                    )
-                )
-            )
-
-        doc_chunk_ind_to_chunk = {
-            (chunk.document_id, chunk.chunk_id): chunk for chunk in inference_chunks
-        }
-
-        # In case of failed parallel calls to Vespa, at least we should have the initial retrieved chunks
-        doc_chunk_ind_to_chunk.update(
-            {(chunk.document_id, chunk.chunk_id): chunk for chunk in censored_chunks}
-        )
-
-        # Build the surroundings for all of the initial retrieved chunks
-        for chunk in censored_chunks:
-            start_ind = max(0, chunk.chunk_id - above)
-            end_ind = chunk.chunk_id + below
-
-            # Since the index of the max_chunk is unknown, just allow it to be None and filter after
-            surrounding_chunks_or_none = [
-                doc_chunk_ind_to_chunk.get((chunk.document_id, chunk_ind))
-                for chunk_ind in range(start_ind, end_ind + 1)  # end_ind is inclusive
-            ]
-            # The None will apply to the would be "chunks" that are larger than the index of the last chunk
-            # of the document
-            surrounding_chunks = [
-                chunk for chunk in surrounding_chunks_or_none if chunk is not None
-            ]
-
-            inference_section = inference_section_from_chunks(
-                center_chunk=chunk,
-                chunks=surrounding_chunks,
-            )
-            if inference_section is not None:
-                expanded_inference_sections.append(inference_section)
-            else:
-                logger.warning("Skipped creation of section, no chunks found")
-
-        self._retrieved_sections = expanded_inference_sections
-        return expanded_inference_sections
-
-    @property
-    def retrieved_sections(self) -> list[InferenceSection]:
-        if self._retrieved_sections is not None:
-            return self._retrieved_sections
-
-        self._retrieved_sections = self._get_sections()
-        return self._retrieved_sections
-
-    @property
-    def merged_retrieved_sections(self) -> list[InferenceSection]:
-        """Should be used to display in the UI in order to prevent displaying
-        multiple sections for the same document as separate "documents"."""
-        return _merge_sections(sections=self.retrieved_sections)
-
-    @property
-    def reranked_sections(self) -> list[InferenceSection]:
-        """Reranking is always done at the chunk level since section merging could create arbitrarily
-        long sections which could be:
-        1. Longer than the maximum context limit of even large rerankers
-        2. Slow to calculate due to the quadratic scaling laws of Transformers
-
-        See implementation in search_postprocessing for details
-        """
-        if self._reranked_sections is not None:
-            return self._reranked_sections
-
-        retrieved_sections = self.retrieved_sections
-        if self.retrieved_sections_callback is not None:
-            self.retrieved_sections_callback(retrieved_sections)
-
-        self._postprocessing_generator = search_postprocessing(
-            search_query=self.search_query,
-            retrieved_sections=retrieved_sections,
-            llm=self.fast_llm,
-            rerank_metrics_callback=self.rerank_metrics_callback,
-        )
-
-        self._reranked_sections = cast(
-            list[InferenceSection], next(self._postprocessing_generator)
-        )
-
-        return self._reranked_sections
-
-    @property
-    def final_context_sections(self) -> list[InferenceSection]:
-        if self._final_context_sections is not None:
-            return self._final_context_sections
-
-        if (
-            self.contextual_pruning_config is not None
-            and self.prompt_config is not None
-        ):
-            from onyx.llm.utils import check_number_of_tokens
-
-            # For backwards compatibility with non-v2 flows, use query token count
-            # and pass prompt_config for proper token calculation
-            query_token_count = check_number_of_tokens(self.search_query.query)
-
-            self._final_context_sections = prune_and_merge_sections(
-                sections=self.reranked_sections,
-                section_relevance_list=None,
-                llm_config=self.llm.config,
-                existing_input_tokens=query_token_count,
-                contextual_pruning_config=self.contextual_pruning_config,
-                prompt_config=self.prompt_config,
-            )
-
-        else:
-            logger.error(
-                "Contextual pruning or prompt config not set, using default merge"
-            )
-            self._final_context_sections = _merge_sections(
-                sections=self.reranked_sections
-            )
-        return self._final_context_sections
-
-    @property
-    def section_relevance(self) -> list[SectionRelevancePiece] | None:
-        if self._section_relevance is not None:
-            return self._section_relevance
-
-        if (
-            self.search_query.evaluation_type == LLMEvaluationType.SKIP
-            or DISABLE_LLM_DOC_RELEVANCE
-        ):
-            return None
-
-        if self.search_query.evaluation_type == LLMEvaluationType.UNSPECIFIED:
-            raise ValueError(
-                "Attempted to access section relevance scores on search query with evaluation type `UNSPECIFIED`."
-                + "The search query evaluation type should have been specified."
-            )
-
-        if self.search_query.evaluation_type == LLMEvaluationType.AGENTIC:
-            sections = self.final_context_sections
-            functions = [
-                FunctionCall(
-                    evaluate_inference_section,
-                    (section, self.search_query.query, self.llm),
-                )
-                for section in sections
-            ]
-            try:
-                results = run_functions_in_parallel(function_calls=functions)
-                self._section_relevance = list(results.values())
-            except Exception as e:
-                raise ValueError(
-                    "An issue occured during the agentic evaluation process."
-                ) from e
-
-        elif self.search_query.evaluation_type == LLMEvaluationType.BASIC:
-            if DISABLE_LLM_DOC_RELEVANCE:
-                raise ValueError(
-                    "Basic search evaluation operation called while DISABLE_LLM_DOC_RELEVANCE is enabled."
-                )
-            # NOTE: final_context_sections must be accessed before accessing self._postprocessing_generator
-            # since the property sets the generator. DO NOT REMOVE.
-            _ = self.final_context_sections
-
-            self._section_relevance = next(
-                cast(
-                    Iterator[list[SectionRelevancePiece]],
-                    self._postprocessing_generator,
-                )
-            )
-
-        else:
-            # All other cases should have been handled above
-            raise ValueError(
-                f"Unexpected evaluation type: {self.search_query.evaluation_type}"
-            )
-
-        return self._section_relevance
-
-    @property
-    def section_relevance_list(self) -> list[bool]:
-        return section_relevance_list_impl(
-            section_relevance=self.section_relevance,
-            final_context_sections=self.final_context_sections,
-        )
-
-
-def section_relevance_list_impl(
-    section_relevance: list[SectionRelevancePiece] | None,
-    final_context_sections: list[InferenceSection],
-) -> list[bool]:
-    llm_indices = relevant_sections_to_indices(
-        relevance_sections=section_relevance,
-        items=final_context_sections,
+        if bound is not None
+    ]
+    if not floor_starts:
+        return updated_at_range
+    return TimeRange(
+        start=max(floor_starts),
+        end=updated_at_range.end if updated_at_range else None,
     )
-    return [ind in llm_indices for ind in range(len(final_context_sections))]
+
+
+@log_function_time()
+def _build_index_filters(
+    user_provided_filters: BaseFilters | None,
+    user: User,  # Used for ACLs, anonymous users only see public docs
+    project_id_filter: int | None,
+    persona_id_filter: int | None,
+    persona_document_sets: list[str] | None,
+    persona_time_cutoff: datetime | None,
+    db_session: Session | None = None,
+    attached_document_ids: list[str] | None = None,
+    hierarchy_node_ids: list[int] | None = None,
+    acl_filters: UserAccessFilters | None = None,
+    # Search UI only: the operator-forced document-set scope
+    # (get_forced_document_set_names), applied as a hard AND restriction.
+    forced_document_set: list[str] | None = None,
+) -> IndexFilters:
+    base_filters = user_provided_filters or BaseFilters()
+
+    # When the caller supplies document set names, enforce that the user has view
+    # access to each one. This closes the API-layer bypass where a user could
+    # override the persona's configured document sets with arbitrary names.
+    # Skipped when no db_session is available for the lookup.
+    if db_session is not None:
+        require_document_set_access(db_session, base_filters.document_set, user)
+
+    # The request's document sets only narrow an agent that has its own
+    # knowledge. The index ORs the knowledge elements, so the request's sets
+    # cannot join them: they go into the AND clause.
+    requested_document_sets = base_filters.document_set or None
+    agent_has_knowledge = bool(
+        persona_document_sets
+        or attached_document_ids
+        or hierarchy_node_ids
+        or persona_id_filter is not None
+    )
+    document_set_filter = persona_document_sets
+    if requested_document_sets is not None and not agent_has_knowledge:
+        document_set_filter = requested_document_sets
+    elif requested_document_sets is not None:
+        if forced_document_set is not None:
+            raise RuntimeError(
+                "Bug: only the Search UI forces document sets, and it has no agent"
+            )
+        forced_document_set = requested_document_sets
+
+    updated_at_range = apply_search_start_floor(
+        base_filters.updated_at_range, persona_time_cutoff
+    )
+
+    source_filter = base_filters.source_type
+
+    if acl_filters is not None:
+        user_access_filters = acl_filters
+    else:
+        if db_session is None:
+            raise ValueError("Either db_session or acl_filters must be provided")
+        user_access_filters = build_access_filters_for_user(user, db_session)
+
+    final_filters = IndexFilters(
+        project_id_filter=project_id_filter,
+        persona_id_filter=persona_id_filter,
+        source_type=source_filter,
+        document_set=document_set_filter,
+        created_at_range=base_filters.created_at_range,
+        updated_at_range=updated_at_range,
+        tags=base_filters.tags,
+        access_control_list=user_access_filters.access_control_list,
+        cc_pair_access=user_access_filters.cc_pair_access,
+        tenant_id=get_current_tenant_id() if MULTI_TENANT else None,
+        attached_document_ids=attached_document_ids,
+        hierarchy_node_ids=hierarchy_node_ids,
+        forced_document_set=forced_document_set,
+    )
+
+    return final_filters
+
+
+def merge_individual_chunks(
+    chunks: list[InferenceChunk],
+) -> list[InferenceSection]:
+    """Merge adjacent chunks from the same document into sections.
+
+    Chunks are considered adjacent if their chunk_ids differ by 1 and they
+    are from the same document. The section maintains the position of the
+    first chunk in the original list.
+    """
+    if not chunks:
+        return []
+
+    # Create a mapping from (document_id, chunk_id) to original index
+    # This helps us find the chunk that appears first in the original list
+    chunk_to_original_index: dict[tuple[str, int], int] = {}
+    for idx, chunk in enumerate(chunks):
+        chunk_to_original_index[(chunk.document_id, chunk.chunk_id)] = idx
+
+    doc_chunks: dict[str, list[InferenceChunk]] = defaultdict(list)
+    for chunk in chunks:
+        doc_chunks[chunk.document_id].append(chunk)
+
+    for doc_id in doc_chunks:
+        doc_chunks[doc_id].sort(key=lambda c: c.chunk_id)
+
+    # Create a mapping from (document_id, chunk_id) to the section it belongs to
+    # This helps us maintain the original order
+    chunk_to_section: dict[tuple[str, int], InferenceSection] = {}
+
+    for doc_chunk_list in doc_chunks.values():
+        if not doc_chunk_list:
+            continue
+
+        current_section_chunks = [doc_chunk_list[0]]
+
+        for i in range(1, len(doc_chunk_list)):
+            prev_chunk = doc_chunk_list[i - 1]
+            curr_chunk = doc_chunk_list[i]
+
+            if curr_chunk.chunk_id == prev_chunk.chunk_id + 1:
+                current_section_chunks.append(curr_chunk)
+            else:
+                # Create section from previous chunks
+                # Find the chunk that appears first in the original list
+                center_chunk = min(
+                    current_section_chunks,
+                    key=lambda c: chunk_to_original_index.get(
+                        (c.document_id, c.chunk_id), float("inf")
+                    ),
+                )
+                section = inference_section_from_chunks(
+                    center_chunk=center_chunk,
+                    chunks=current_section_chunks.copy(),
+                )
+                if section:
+                    for chunk in current_section_chunks:
+                        chunk_to_section[(chunk.document_id, chunk.chunk_id)] = section
+
+                current_section_chunks = [curr_chunk]
+
+        if current_section_chunks:
+            # Find the chunk that appears first in the original list
+            center_chunk = min(
+                current_section_chunks,
+                key=lambda c: chunk_to_original_index.get(
+                    (c.document_id, c.chunk_id), float("inf")
+                ),
+            )
+            section = inference_section_from_chunks(
+                center_chunk=center_chunk,
+                chunks=current_section_chunks.copy(),
+            )
+            if section:
+                for chunk in current_section_chunks:
+                    chunk_to_section[(chunk.document_id, chunk.chunk_id)] = section
+
+    # Build result list maintaining original order
+    # Use (document_id, chunk_id) of center_chunk as unique identifier for sections
+    seen_section_ids: set[tuple[str, int]] = set()
+    result: list[InferenceSection] = []
+
+    for chunk in chunks:
+        section = chunk_to_section.get((chunk.document_id, chunk.chunk_id))
+        if section:
+            section_id = (
+                section.center_chunk.document_id,
+                section.center_chunk.chunk_id,
+            )
+            if section_id not in seen_section_ids:
+                seen_section_ids.add(section_id)
+                result.append(section)
+        else:
+            single_section = inference_section_from_chunks(
+                center_chunk=chunk,
+                chunks=[chunk],
+            )
+            if single_section:
+                single_section_id = (
+                    single_section.center_chunk.document_id,
+                    single_section.center_chunk.chunk_id,
+                )
+                if single_section_id not in seen_section_ids:
+                    seen_section_ids.add(single_section_id)
+                    result.append(single_section)
+
+    return result
+
+
+@log_function_time(debug_only=True)
+def search_pipeline(
+    chunk_search_request: ChunkSearchRequest,
+    document_index: DocumentIndex,
+    # Used for ACLs and federated search, anonymous users only see public docs
+    user: User,
+    persona_search_info: PersonaSearchInfo | None,
+    db_session: Session | None = None,
+    # Document index metadata filters for overflowing user files.  NOT the raw IDs
+    # of the current project/persona — only set when user files couldn't fit
+    # in the LLM context and need to be searched via vector DB.
+    project_id_filter: int | None = None,
+    persona_id_filter: int | None = None,
+    acl_filters: UserAccessFilters | None = None,
+    embedding_model: EmbeddingModel | None = None,
+    prefetched_federated_retrieval_infos: list[FederatedRetrievalInfo] | None = None,
+    # Search UI only: the operator-forced document-set scope
+    # (get_forced_document_set_names). Chat and other callers leave this None.
+    forced_document_set: list[str] | None = None,
+) -> list[InferenceChunk]:
+    persona_document_sets: list[str] | None = (
+        persona_search_info.document_set_names if persona_search_info else None
+    )
+    persona_time_cutoff: datetime | None = (
+        persona_search_info.search_start_date if persona_search_info else None
+    )
+    attached_document_ids: list[str] | None = (
+        persona_search_info.attached_document_ids or None
+        if persona_search_info
+        else None
+    )
+    hierarchy_node_ids: list[int] | None = (
+        persona_search_info.hierarchy_node_ids or None if persona_search_info else None
+    )
+
+    filters = _build_index_filters(
+        user_provided_filters=chunk_search_request.user_selected_filters,
+        user=user,
+        project_id_filter=project_id_filter,
+        persona_id_filter=persona_id_filter,
+        persona_document_sets=persona_document_sets,
+        persona_time_cutoff=persona_time_cutoff,
+        db_session=db_session,
+        attached_document_ids=attached_document_ids,
+        hierarchy_node_ids=hierarchy_node_ids,
+        acl_filters=acl_filters,
+        forced_document_set=forced_document_set,
+    )
+
+    query_keywords = strip_stopwords(chunk_search_request.query)
+
+    query_request = ChunkIndexRequest(
+        query=chunk_search_request.query,
+        hybrid_alpha=chunk_search_request.hybrid_alpha,
+        recency_bias_multiplier=chunk_search_request.recency_bias_multiplier,
+        query_keywords=query_keywords,
+        filters=filters,
+        limit=chunk_search_request.limit,
+    )
+
+    retrieved_chunks = search_chunks(
+        query_request=query_request,
+        user_id=user.id if user else None,
+        document_index=document_index,
+        db_session=db_session,
+        embedding_model=embedding_model,
+        prefetched_federated_retrieval_infos=prefetched_federated_retrieval_infos,
+    )
+
+    return censor_chunks_for_user(retrieved_chunks, user)

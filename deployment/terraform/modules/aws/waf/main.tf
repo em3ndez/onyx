@@ -1,9 +1,55 @@
 locals {
-  name = var.name
-  tags = var.tags
+  name                      = var.name
+  tags                      = var.tags
+  ip_allowlist_enabled      = length(var.allowed_ip_cidrs) > 0
+  ip_blocklist_enabled      = length(var.blocked_ip_cidrs) > 0
+  rate_limit_exempt_enabled = length(var.rate_limit_exempt_ip_cidrs) > 0
+  managed_rule_priority     = local.ip_allowlist_enabled ? 1 : 0
+
+  # The managed 2 KB query string limit only counts and labels. BlockOversizedQueryStrings
+  # enforces it on every path except the OAuth callback, where providers such as Google
+  # return every granted scope. A deployment that already counts the subrule keeps it counted.
+  oversized_query_string_rule_enabled = !contains(var.common_rule_set_count_rules, "SizeRestrictions_QUERYSTRING")
+  common_rule_set_count_rules         = distinct(concat(var.common_rule_set_count_rules, ["SizeRestrictions_QUERYSTRING"]))
+  post_common_rule_set_priority       = local.managed_rule_priority + (local.oversized_query_string_rule_enabled ? 1 : 0)
 }
 
-# AWS WAFv2 Web ACL
+resource "aws_wafv2_ip_set" "allowed_ips" {
+  count = local.ip_allowlist_enabled ? 1 : 0
+
+  name               = "${local.name}-allowed-ips"
+  description        = "IP allowlist for ${local.name}"
+  scope              = "REGIONAL"
+  ip_address_version = "IPV4"
+  addresses          = var.allowed_ip_cidrs
+
+  tags = local.tags
+}
+
+resource "aws_wafv2_ip_set" "blocked_ips" {
+  count = local.ip_blocklist_enabled ? 1 : 0
+
+  name               = "${local.name}-blocked-ips"
+  description        = "IP blocklist for ${local.name}"
+  scope              = "REGIONAL"
+  ip_address_version = "IPV4"
+  addresses          = var.blocked_ip_cidrs
+
+  tags = local.tags
+}
+
+resource "aws_wafv2_ip_set" "rate_limit_exempt_ips" {
+  count = local.rate_limit_exempt_enabled ? 1 : 0
+
+  name               = "${local.name}-rate-limit-exempt-ips"
+  description        = "IPs exempt from rate limiting for ${local.name}"
+  scope              = "REGIONAL"
+  ip_address_version = "IPV4"
+  addresses          = var.rate_limit_exempt_ip_cidrs
+
+  tags = local.tags
+}
+
 resource "aws_wafv2_web_acl" "main" {
   name        = "${local.name}-web-acl"
   description = "WAF Web ACL for ${local.name}"
@@ -13,10 +59,63 @@ resource "aws_wafv2_web_acl" "main" {
     allow {}
   }
 
-  # AWS Managed Rules - Core Rule Set
+  # Priority 0 is free in every configuration, so the blocklist runs first,
+  # before the allowlist, and adding it does not renumber the other rules.
+  dynamic "rule" {
+    for_each = local.ip_blocklist_enabled ? [1] : []
+    content {
+      name     = "BlockRequestsFromBlockedIPs"
+      priority = 0
+
+      action {
+        block {}
+      }
+
+      statement {
+        ip_set_reference_statement {
+          arn = aws_wafv2_ip_set.blocked_ips[0].arn
+        }
+      }
+
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "BlockRequestsFromBlockedIPsMetric"
+        sampled_requests_enabled   = true
+      }
+    }
+  }
+
+  dynamic "rule" {
+    for_each = local.ip_allowlist_enabled ? [1] : []
+    content {
+      name     = "BlockRequestsOutsideAllowedIPs"
+      priority = 1
+
+      action {
+        block {}
+      }
+
+      statement {
+        not_statement {
+          statement {
+            ip_set_reference_statement {
+              arn = aws_wafv2_ip_set.allowed_ips[0].arn
+            }
+          }
+        }
+      }
+
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "BlockRequestsOutsideAllowedIPsMetric"
+        sampled_requests_enabled   = true
+      }
+    }
+  }
+
   rule {
     name     = "AWSManagedRulesCommonRuleSet"
-    priority = 1
+    priority = 1 + local.managed_rule_priority
 
     override_action {
       none {}
@@ -26,6 +125,16 @@ resource "aws_wafv2_web_acl" "main" {
       managed_rule_group_statement {
         name        = "AWSManagedRulesCommonRuleSet"
         vendor_name = "AWS"
+
+        dynamic "rule_action_override" {
+          for_each = local.common_rule_set_count_rules
+          content {
+            name = rule_action_override.value
+            action_to_use {
+              count {}
+            }
+          }
+        }
       }
     }
 
@@ -36,10 +145,58 @@ resource "aws_wafv2_web_acl" "main" {
     }
   }
 
-  # AWS Managed Rules - Known Bad Inputs
+  dynamic "rule" {
+    for_each = local.oversized_query_string_rule_enabled ? [1] : []
+    content {
+      name     = "BlockOversizedQueryStrings"
+      priority = 2 + local.managed_rule_priority
+
+      action {
+        block {}
+      }
+
+      statement {
+        and_statement {
+          statement {
+            label_match_statement {
+              scope = "LABEL"
+              key   = "awswaf:managed:aws:core-rule-set:SizeRestrictions_QueryString"
+            }
+          }
+
+          statement {
+            not_statement {
+              statement {
+                byte_match_statement {
+                  search_string         = "/mcp/oauth/callback"
+                  positional_constraint = "EXACTLY"
+
+                  field_to_match {
+                    uri_path {}
+                  }
+
+                  text_transformation {
+                    priority = 0
+                    type     = "NONE"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "BlockOversizedQueryStringsMetric"
+        sampled_requests_enabled   = true
+      }
+    }
+  }
+
   rule {
     name     = "AWSManagedRulesKnownBadInputsRuleSet"
-    priority = 2
+    priority = 2 + local.post_common_rule_set_priority
 
     override_action {
       none {}
@@ -62,7 +219,7 @@ resource "aws_wafv2_web_acl" "main" {
   # Rate Limiting Rule
   rule {
     name     = "RateLimitRule"
-    priority = 3
+    priority = 3 + local.post_common_rule_set_priority
 
     action {
       block {}
@@ -72,6 +229,19 @@ resource "aws_wafv2_web_acl" "main" {
       rate_based_statement {
         limit              = var.rate_limit_requests_per_5_minutes
         aggregate_key_type = "IP"
+
+        dynamic "scope_down_statement" {
+          for_each = local.rate_limit_exempt_enabled ? [1] : []
+          content {
+            not_statement {
+              statement {
+                ip_set_reference_statement {
+                  arn = aws_wafv2_ip_set.rate_limit_exempt_ips[0].arn
+                }
+              }
+            }
+          }
+        }
       }
     }
 
@@ -82,12 +252,11 @@ resource "aws_wafv2_web_acl" "main" {
     }
   }
 
-  # Geo Restriction (if enabled)
   dynamic "rule" {
     for_each = length(var.geo_restriction_countries) > 0 ? [1] : []
     content {
       name     = "GeoRestrictionRule"
-      priority = 4
+      priority = 4 + local.post_common_rule_set_priority
 
       action {
         block {}
@@ -110,7 +279,7 @@ resource "aws_wafv2_web_acl" "main" {
   # IP Rate Limiting
   rule {
     name     = "APIRateLimitRule"
-    priority = 5
+    priority = 5 + local.post_common_rule_set_priority
 
     action {
       block {}
@@ -120,6 +289,19 @@ resource "aws_wafv2_web_acl" "main" {
       rate_based_statement {
         limit              = var.api_rate_limit_requests_per_5_minutes
         aggregate_key_type = "IP"
+
+        dynamic "scope_down_statement" {
+          for_each = local.rate_limit_exempt_enabled ? [1] : []
+          content {
+            not_statement {
+              statement {
+                ip_set_reference_statement {
+                  arn = aws_wafv2_ip_set.rate_limit_exempt_ips[0].arn
+                }
+              }
+            }
+          }
+        }
       }
     }
 
@@ -133,7 +315,7 @@ resource "aws_wafv2_web_acl" "main" {
   # SQL Injection Protection
   rule {
     name     = "AWSManagedRulesSQLiRuleSet"
-    priority = 6
+    priority = 6 + local.post_common_rule_set_priority
 
     override_action {
       none {}
@@ -153,13 +335,22 @@ resource "aws_wafv2_web_acl" "main" {
     }
   }
 
-  # Anonymous IP Protection
   rule {
     name     = "AWSManagedRulesAnonymousIpList"
-    priority = 7
+    priority = 7 + local.post_common_rule_set_priority
 
-    override_action {
-      none {}
+    dynamic "override_action" {
+      for_each = var.anonymous_ip_list_count_only ? [1] : []
+      content {
+        count {}
+      }
+    }
+
+    dynamic "override_action" {
+      for_each = var.anonymous_ip_list_count_only ? [] : [1]
+      content {
+        none {}
+      }
     }
 
     statement {
@@ -185,7 +376,6 @@ resource "aws_wafv2_web_acl" "main" {
   tags = local.tags
 }
 
-# WAF Logging Configuration (simplified - just CloudWatch)
 resource "aws_cloudwatch_log_group" "waf_logs" {
   count             = var.enable_logging ? 1 : 0
   name              = "/aws/waf/${local.name}"

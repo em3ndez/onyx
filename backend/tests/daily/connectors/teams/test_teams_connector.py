@@ -1,82 +1,61 @@
-import os
 import time
 
 import pytest
 
-from onyx.access.models import ExternalAccess
+from onyx.connectors.models import HierarchyNode
 from onyx.connectors.teams.connector import TeamsConnector
-from tests.daily.connectors.teams.models import TeamsThread
-from tests.daily.connectors.utils import load_everything_from_checkpoint_connector
-from tests.daily.connectors.utils import to_documents
+from tests.daily.connectors.teams.models import TeamsThread, readers_of
+from tests.daily.connectors.utils import load_all_from_connector
+from tests.utils.secret_names import TestSecret
 
+pytestmark = pytest.mark.secrets(
+    TestSecret.TEAMS_APPLICATION_ID,
+    TestSecret.TEAMS_DIRECTORY_ID,
+    TestSecret.TEAMS_SECRET,
+)
+
+# A thread names its channel's group and the group sync names the people in it,
+# so the readers below are the members of that group. A standard channel is
+# visible to its team, not the tenant: the team has two members.
+TEAM_READERS = {"test@danswerai.onmicrosoft.com", "raunak@onyx.app"}
 
 TEAMS_THREAD = [
-    # Posted in "Public Channel"
     TeamsThread(
         thread="This is the first message in Onyx-Testing ...This is a reply!This is a second reply.Third.4th.5",
-        external_access=ExternalAccess(
-            external_user_emails=set(),
-            external_user_group_ids=set(),
-            is_public=True,
-        ),
+        readers=TEAM_READERS,
     ),
     TeamsThread(
         thread="Testing body.",
-        external_access=ExternalAccess(
-            external_user_emails=set(),
-            external_user_group_ids=set(),
-            is_public=True,
-        ),
+        readers=TEAM_READERS,
     ),
     TeamsThread(
         thread="Hello, world! Nice to meet you all.",
-        external_access=ExternalAccess(
-            external_user_emails=set(),
-            external_user_group_ids=set(),
-            is_public=True,
-        ),
+        readers=TEAM_READERS,
     ),
-    # Posted in "Private Channel (Raunak is excluded)"
     TeamsThread(
         thread="This is a test post. Raunak should not be able to see this!",
-        external_access=ExternalAccess(
-            external_user_emails=set(["test@danswerai.onmicrosoft.com"]),
-            external_user_group_ids=set(),
-            is_public=False,
-        ),
+        readers={"test@danswerai.onmicrosoft.com"},
     ),
-    # Posted in "Private Channel (Raunak is a member)"
     TeamsThread(
         thread="This is a test post in a private channel that Raunak does have access to! Hello, Raunak!"
         "Hello, world! I am just a member in this chat, but not an owner.",
-        external_access=ExternalAccess(
-            external_user_emails=set(
-                ["test@danswerai.onmicrosoft.com", "raunak@onyx.app"]
-            ),
-            external_user_group_ids=set(),
-            is_public=False,
-        ),
+        readers={"test@danswerai.onmicrosoft.com", "raunak@onyx.app"},
     ),
-    # Posted in "Private Channel (Raunak owns)"
     TeamsThread(
         thread="This is a test post in a private channel that Raunak is an owner of! Whoa!"
         "Hello, world! I am an owner of this chat. The power!",
-        external_access=ExternalAccess(
-            external_user_emails=set(
-                ["test@danswerai.onmicrosoft.com", "raunak@onyx.app"]
-            ),
-            external_user_group_ids=set(),
-            is_public=False,
-        ),
+        readers={"test@danswerai.onmicrosoft.com", "raunak@onyx.app"},
     ),
 ]
 
 
 @pytest.fixture
-def teams_credentials() -> dict[str, str]:
-    app_id = os.environ["TEAMS_APPLICATION_ID"]
-    dir_id = os.environ["TEAMS_DIRECTORY_ID"]
-    secret = os.environ["TEAMS_SECRET"]
+def teams_credentials(
+    test_secrets: dict[TestSecret, str],
+) -> dict[str, str]:
+    app_id = test_secrets[TestSecret.TEAMS_APPLICATION_ID]
+    dir_id = test_secrets[TestSecret.TEAMS_DIRECTORY_ID]
+    secret = test_secrets[TestSecret.TEAMS_SECRET]
 
     return {
         "teams_client_id": app_id,
@@ -104,21 +83,12 @@ def _build_map(threads: list[TeamsThread]) -> dict[str, TeamsThread]:
     return map
 
 
-def _assert_is_valid_external_access(
-    external_access: ExternalAccess,
-) -> None:
-    assert (
-        not external_access.external_user_group_ids
-    ), f"{external_access.external_user_group_ids=} should be empty for MS Teams"
-
-    if external_access.is_public:
-        assert (
-            not external_access.external_user_emails
-        ), f"{external_access.external_user_emails=} should be empty for public channels"
-    else:
-        assert (
-            external_access.external_user_emails
-        ), f"{external_access.external_user_emails=} should contains at least one user for private channels"
+def _readers_by_group(connector: TeamsConnector) -> dict[str, set[str]]:
+    """The people the group sync puts in each group, under the id a document
+    names it by. Storage adds the source prefix to both."""
+    return {
+        group_id: set(emails) for group_id, emails in connector.channel_member_groups()
+    }
 
 
 @pytest.mark.parametrize(
@@ -130,26 +100,19 @@ def test_loading_all_docs_from_teams_connector(
     expected_teams_threads: list[TeamsThread],
 ) -> None:
     docs = list(
-        to_documents(
-            iterator=iter(
-                load_everything_from_checkpoint_connector(
-                    connector=teams_connector,
-                    start=0.0,
-                    end=time.time(),
-                )
-            )
-        )
+        load_all_from_connector(
+            connector=teams_connector,
+            start=0.0,
+            end=time.time(),
+        ).documents
     )
-    actual_teams_threads = [TeamsThread.from_doc(doc) for doc in docs]
+    readers_by_group = _readers_by_group(teams_connector)
+    actual_teams_threads = [TeamsThread.from_doc(doc, readers_by_group) for doc in docs]
     actual_teams_threads_map = _build_map(threads=actual_teams_threads)
     expected_teams_threads_map = _build_map(threads=expected_teams_threads)
 
-    # Assert that each thread document matches what we expect.
+    # Each thread matches, and its one group holds the readers we expect.
     assert actual_teams_threads_map == expected_teams_threads_map
-
-    # Assert that all the `ExternalAccess` instances are well-formed.
-    for thread in actual_teams_threads:
-        _assert_is_valid_external_access(external_access=thread.external_access)
 
 
 def test_slim_docs_retrieval_from_teams_connector(
@@ -160,9 +123,37 @@ def test_slim_docs_retrieval_from_teams_connector(
         for slim_doc_batch in teams_connector.retrieve_all_slim_docs_perm_sync()
         for slim_doc in slim_doc_batch
     ]
+    readers_by_group = _readers_by_group(teams_connector)
 
     for slim_doc in slim_docs:
-        assert (
-            slim_doc.external_access
-        ), f"ExternalAccess should always be available, instead got {slim_doc=}"
-        _assert_is_valid_external_access(external_access=slim_doc.external_access)
+        if isinstance(slim_doc, HierarchyNode):
+            continue
+        assert slim_doc.external_access, (
+            f"ExternalAccess should always be available, instead got {slim_doc=}"
+        )
+        readers_of(slim_doc.external_access, readers_by_group)
+
+
+def test_load_from_checkpoint_with_perm_sync(
+    teams_connector: TeamsConnector,
+    enable_ee: None,  # noqa: ARG001
+) -> None:
+    """Test that load_from_checkpoint_with_perm_sync returns documents with external_access.
+
+    This verifies the CheckpointedConnectorWithPermSync interface is properly implemented.
+    """
+    docs = load_all_from_connector(
+        connector=teams_connector,
+        start=0.0,
+        end=time.time(),
+        include_permissions=True,  # Uses load_from_checkpoint_with_perm_sync
+    ).documents
+
+    assert len(docs) > 0, "Expected to find at least one document"
+    readers_by_group = _readers_by_group(teams_connector)
+
+    for doc in docs:
+        assert doc.external_access is not None, (
+            f"Document {doc.id} should have external_access when using perm sync"
+        )
+        readers_of(doc.external_access, readers_by_group)

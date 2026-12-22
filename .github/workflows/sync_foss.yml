@@ -2,18 +2,19 @@ name: Sync FOSS Repo
 
 on:
   schedule:
-    # Run daily at 3am PT (11am UTC during PST)
     - cron: '0 11 * * *'
   workflow_dispatch:
 
 jobs:
   sync-foss:
     runs-on: ubuntu-latest
+    environment: ci-protected
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
       - name: Checkout main Onyx repo
-        uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3 # ratchet:actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
         with:
           fetch-depth: 0
           persist-credentials: false

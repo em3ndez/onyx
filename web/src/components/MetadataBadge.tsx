@@ -27,9 +27,9 @@ export function MetadataBadge({
       {icon &&
         icon({
           size: 12,
-          className: flexNone ? "flex-none" : "mr-0.5 my-auto",
+          className: flexNone ? "flex-none" : "me-0.5 my-auto",
         })}
-      <p className="max-w-[6rem] text-ellipsis overflow-hidden truncate whitespace-nowrap">
+      <p className="max-w-24 text-ellipsis overflow-hidden truncate whitespace-nowrap">
         {value}
       </p>
     </div>

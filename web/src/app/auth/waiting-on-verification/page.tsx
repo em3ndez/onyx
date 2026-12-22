@@ -1,16 +1,16 @@
-import {
-  AuthTypeMetadata,
-  getAuthTypeMetadataSS,
-  getCurrentUserSS,
-} from "@/lib/userSS";
-import { redirect } from "next/navigation";
-import { HealthCheckBanner } from "@/components/health/healthcheck";
+import { redirect } from "@opal/navigation";
+import { getCurrentUserSS } from "@/lib/users/svcSS";
+import { getAuthTypeMetadataSS } from "@/lib/auth/svcSS";
+import { AuthTypeMetadata } from "@/lib/auth/types";
 import { User } from "@/lib/types";
-import Text from "@/components/ui/text";
 import { RequestNewVerificationEmail } from "./RequestNewVerificationEmail";
-import { Logo } from "@/components/logo/Logo";
+import { FoldableLogo } from "@/lib/app/components";
+import { Text } from "@opal/components";
+import { markdown, richNodes } from "@opal/utils";
+import { getTranslations } from "next-intl/server";
 
 export default async function Page() {
+  const t = await getTranslations("auth");
   // catch cases where the backend is completely unreachable here
   // without try / catch, will just raise an exception and the page
   // will not render
@@ -26,40 +26,36 @@ export default async function Page() {
   }
 
   if (!currentUser) {
-    if (authTypeMetadata?.authType === "disabled") {
-      return redirect("/chat");
-    }
     return redirect("/auth/login");
   }
 
   if (!authTypeMetadata?.requiresVerification || currentUser.is_verified) {
-    return redirect("/chat");
+    return redirect("/app");
   }
 
   return (
     <main>
-      <div className="absolute top-10x w-full">
-        <HealthCheckBanner />
-      </div>
-      <div className="min-h-screen flex items-center justify-center py-12 px-4 sm:px-6 lg:px-8">
-        <div>
-          <Logo height={64} width={64} className="mx-auto w-fit" />
-
-          <div className="flex">
-            <Text className="text-center font-medium text-lg mt-6 w-108">
-              Hey <i>{currentUser.email}</i> - it looks like you haven&apos;t
-              verified your email yet.
-              <br />
-              Check your inbox for an email from us to get started!
-              <br />
-              <br />
-              If you don&apos;t see anything, click{" "}
-              <RequestNewVerificationEmail email={currentUser.email}>
-                here
-              </RequestNewVerificationEmail>{" "}
-              to request a new email.
-            </Text>
-          </div>
+      <div className="min-h-screen flex flex-col items-center justify-center py-12 px-4 sm:px-6 lg:px-8 gap-4">
+        <FoldableLogo folded size={64} className="mx-auto w-fit" />
+        <div className="flex flex-col gap-2">
+          <Text as="span">
+            {markdown(
+              t("waitingOnVerification.greeting.text", {
+                email: currentUser.email,
+              })
+            )}
+          </Text>
+          <Text as="span">
+            {richNodes(
+              t.rich("waitingOnVerification.helpPrompt.text", {
+                link: (chunks) => (
+                  <RequestNewVerificationEmail email={currentUser.email}>
+                    {chunks}
+                  </RequestNewVerificationEmail>
+                ),
+              })
+            )}
+          </Text>
         </div>
       </div>
     </main>

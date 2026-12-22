@@ -1,43 +1,29 @@
 import re
-from collections.abc import Callable
-from collections.abc import Iterator
-from datetime import datetime
-from datetime import timezone
-from typing import Any
-from typing import TypeVar
-from urllib.parse import urljoin
-from urllib.parse import urlparse
+from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from typing import Any, TypeVar
+from urllib.parse import urljoin, urlparse
 
 import requests
 from dateutil.parser import parse
-from dateutil.parser import ParserError
 
 from onyx.configs.app_configs import CONNECTOR_LOCALHOST_OVERRIDE
-from onyx.configs.constants import DocumentSource
-from onyx.configs.constants import IGNORE_FOR_QA
-from onyx.connectors.models import BasicExpertInfo
-from onyx.connectors.models import OnyxMetadata
+from onyx.configs.constants import IGNORE_FOR_QA, DocumentSource
+from onyx.connectors.models import BasicExpertInfo, OnyxMetadata
+from onyx.utils.datetime import datetime_to_utc
 from onyx.utils.logger import setup_logger
 from onyx.utils.text_processing import is_valid_email
-
 
 T = TypeVar("T")
 U = TypeVar("U")
 logger = setup_logger()
 
 
-def datetime_to_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-
-    return dt.astimezone(timezone.utc)
-
-
 def time_str_to_utc(datetime_str: str) -> datetime:
     # Remove all timezone abbreviations in parentheses
     normalized = re.sub(r"\([A-Z]+\)", "", datetime_str).strip()
 
-    # Remove any remaining parentheses and their contents
     normalized = re.sub(r"\(.*?\)", "", normalized).strip()
 
     candidates: list[str] = [normalized]
@@ -49,31 +35,35 @@ def time_str_to_utc(datetime_str: str) -> datetime:
     if label_stripped and label_stripped != normalized:
         candidates.append(label_stripped)
 
-    # Fix common format issues (e.g. "0000" => "+0000")
     for candidate in list(candidates):
         if " 0000" in candidate:
             fixed = candidate.replace(" 0000", " +0000")
             if fixed not in candidates:
                 candidates.append(fixed)
 
-    last_exception: Exception | None = None
-    for candidate in candidates:
-        try:
-            dt = parse(candidate)
-            return datetime_to_utc(dt)
-        except (ValueError, ParserError) as exc:
-            last_exception = exc
+    # dateutil is the primary; the stdlib RFC 2822 parser is a fallback for
+    # inputs dateutil rejects (e.g. headers concatenated without a CRLF —
+    # TZ may be dropped, datetime_to_utc then assumes UTC).
+    for parser in (parse, parsedate_to_datetime):
+        for candidate in candidates:
+            try:
+                return datetime_to_utc(parser(candidate))
+            except (TypeError, ValueError, OverflowError):
+                continue
 
-    if last_exception is not None:
-        raise last_exception
-
-    # Fallback in case parsing failed without raising (should not happen)
     raise ValueError(f"Unable to parse datetime string: {datetime_str}")
+
+
+def datetime_from_utc_timestamp(timestamp: int) -> datetime:
+    """Convert a Unix timestamp to a datetime object in UTC"""
+
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc)
 
 
 def basic_expert_info_representation(info: BasicExpertInfo) -> str | None:
     if info.first_name and info.last_name:
-        return f"{info.first_name} {info.middle_initial} {info.last_name}"
+        name_parts = [info.first_name, info.middle_initial, info.last_name]
+        return " ".join(part for part in name_parts if part)
 
     if info.display_name:
         return info.display_name
@@ -87,13 +77,28 @@ def basic_expert_info_representation(info: BasicExpertInfo) -> str | None:
     return None
 
 
+def experts_from_stores_representations(
+    names: list[str] | None,
+) -> list[BasicExpertInfo] | None:
+    """Inverse of `get_experts_stores_representations`, which returns
+    `display_name` when it is the only field set."""
+    return [BasicExpertInfo(display_name=name) for name in names] if names else None
+
+
 def get_experts_stores_representations(
     experts: list[BasicExpertInfo] | None,
 ) -> list[str] | None:
+    """Gets string representations of experts supplied.
+
+    If an expert cannot be represented as a string, it is omitted from the
+    result.
+    """
     if not experts:
         return None
 
-    reps = [basic_expert_info_representation(owner) for owner in experts]
+    reps: list[str | None] = [
+        basic_expert_info_representation(owner) for owner in experts
+    ]
     return [owner for owner in reps if owner is not None]
 
 
@@ -116,7 +121,7 @@ def _parse_document_source(connector_type: Any) -> DocumentSource | None:
         return connector_type
 
     if not isinstance(connector_type, str):
-        logger.warning(f"Invalid connector_type type: {type(connector_type).__name__}")
+        logger.warning("Invalid connector_type type: %s", type(connector_type).__name__)
         return None
 
     normalized = re.sub(r"[\s\-]+", "_", connector_type.strip().lower())
@@ -124,8 +129,9 @@ def _parse_document_source(connector_type: Any) -> DocumentSource | None:
         return DocumentSource(normalized)
     except ValueError:
         logger.warning(
-            f"Invalid connector_type value: '{connector_type}' "
-            f"(normalized: '{normalized}')"
+            "Invalid connector_type value: '%s' (normalized: '%s')",
+            connector_type,
+            normalized,
         )
         return None
 
@@ -134,22 +140,11 @@ def process_onyx_metadata(
     metadata: dict[str, Any],
 ) -> tuple[OnyxMetadata, dict[str, Any]]:
     """
-    Users may set Onyx metadata and custom tags in text files. https://docs.onyx.app/admin/connectors/official/file
+    Users may set Onyx metadata and custom tags in text files. https://docs.onyx.app/admins/connectors/official/file
     Any unrecognized fields are treated as custom tags.
     """
-    p_owner_names = metadata.get("primary_owners")
-    p_owners = (
-        [BasicExpertInfo(display_name=name) for name in p_owner_names]
-        if p_owner_names
-        else None
-    )
-
-    s_owner_names = metadata.get("secondary_owners")
-    s_owners = (
-        [BasicExpertInfo(display_name=name) for name in s_owner_names]
-        if s_owner_names
-        else None
-    )
+    p_owners = experts_from_stores_representations(metadata.get("primary_owners"))
+    s_owners = experts_from_stores_representations(metadata.get("secondary_owners"))
     source_type = _parse_document_source(metadata.get("connector_type"))
 
     dt_str = metadata.get("doc_updated_at")
@@ -157,6 +152,7 @@ def process_onyx_metadata(
 
     return (
         OnyxMetadata(
+            document_id=metadata.get("id"),
             source_type=source_type,
             link=metadata.get("link"),
             file_display_name=metadata.get("file_display_name"),
@@ -189,7 +185,6 @@ def process_onyx_metadata(
 
 def get_oauth_callback_uri(base_domain: str, connector_id: str) -> str:
     if CONNECTOR_LOCALHOST_OVERRIDE:
-        # Used for development
         base_domain = CONNECTOR_LOCALHOST_OVERRIDE
     return f"{base_domain.strip('/')}/connector/oauth/callback/{connector_id}"
 
@@ -198,15 +193,17 @@ def is_atlassian_date_error(e: Exception) -> bool:
     return "field 'updated' is invalid" in str(e)
 
 
-def get_cloudId(base_url: str) -> str:
+def get_cloudId(base_url: str, session: requests.Session) -> str:
     tenant_info_url = urljoin(base_url, "/_edge/tenant_info")
-    response = requests.get(tenant_info_url, timeout=10)
+    response = session.get(tenant_info_url, timeout=10)
     response.raise_for_status()
     return response.json()["cloudId"]
 
 
-def scoped_url(url: str, product: str) -> str:
+def scoped_url(url: str, product: str, session: requests.Session) -> str:
+    """The api.atlassian.com URL of the site at ``url``. ``session`` sends the
+    site's cloud id lookup."""
     parsed = urlparse(url)
     base_url = parsed.scheme + "://" + parsed.netloc
-    cloud_id = get_cloudId(base_url)
+    cloud_id = get_cloudId(base_url, session)
     return f"https://api.atlassian.com/ex/{product}/{cloud_id}{parsed.path}"

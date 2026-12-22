@@ -11,17 +11,49 @@ import sqlalchemy as sa
 from urllib.parse import urlparse, urlunparse
 from httpx import HTTPStatusError
 import httpx
-from onyx.document_index.factory import get_default_document_index
 from onyx.db.search_settings import SearchSettings
-from onyx.document_index.vespa.shared_utils.utils import get_vespa_http_client
-from onyx.document_index.vespa.shared_utils.utils import (
-    replace_invalid_doc_id_characters,
-)
-from onyx.document_index.vespa_constants import DOCUMENT_ID_ENDPOINT
 from onyx.utils.logger import setup_logger
 import os
+from typing import cast
 
 logger = setup_logger()
+
+# Onyx no longer uses Vespa. These helpers were inlined from the removed Vespa
+# document index module so this migration stays importable.
+_VESPA_APP_CONTAINER_URL = os.environ.get("VESPA_CLOUD_URL") or (
+    f"http://{os.environ.get('VESPA_HOST') or 'localhost'}"
+    f":{os.environ.get('VESPA_PORT') or '8081'}"
+)
+DOCUMENT_ID_ENDPOINT = (
+    f"{_VESPA_APP_CONTAINER_URL}/document/v1/default/{{index_name}}/docid"
+)
+
+
+# Managed Vespa (Vespa Cloud) used mutual TLS. Self-hosted Vespa served a
+# self-signed certificate.
+_MANAGED_VESPA = os.environ.get("MANAGED_VESPA", "").lower() == "true"
+_VESPA_CLOUD_CERT_PATH = os.environ.get("VESPA_CLOUD_CERT_PATH")
+_VESPA_CLOUD_KEY_PATH = os.environ.get("VESPA_CLOUD_KEY_PATH")
+_VESPA_REQUEST_TIMEOUT = int(os.environ.get("VESPA_REQUEST_TIMEOUT") or "15")
+
+
+def get_vespa_http_client() -> httpx.Client:
+    return httpx.Client(
+        cert=(
+            cast(tuple[str, str], (_VESPA_CLOUD_CERT_PATH, _VESPA_CLOUD_KEY_PATH))
+            if _MANAGED_VESPA
+            else None
+        ),
+        verify=_MANAGED_VESPA,
+        timeout=_VESPA_REQUEST_TIMEOUT,
+        http2=True,
+    )
+
+
+def replace_invalid_doc_id_characters(text: str) -> str:
+    """Replaces the document ID characters that Vespa did not accept."""
+    return text.replace("'", "_")
+
 
 # revision identifiers, used by Alembic.
 revision = "12635f6655b7"
@@ -34,11 +66,9 @@ SKIP_CANON_DRIVE_IDS = os.environ.get("SKIP_CANON_DRIVE_IDS", "true").lower() ==
 
 def active_search_settings() -> tuple[SearchSettings, SearchSettings | None]:
     result = op.get_bind().execute(
-        sa.text(
-            """
+        sa.text("""
         SELECT * FROM search_settings WHERE status = 'PRESENT' ORDER BY id DESC LIMIT 1
-        """
-        )
+        """)
     )
     search_settings_fetch = result.fetchall()
     search_settings = (
@@ -48,11 +78,9 @@ def active_search_settings() -> tuple[SearchSettings, SearchSettings | None]:
     )
 
     result2 = op.get_bind().execute(
-        sa.text(
-            """
+        sa.text("""
         SELECT * FROM search_settings WHERE status = 'FUTURE' ORDER BY id DESC LIMIT 1
-        """
-        )
+        """)
     )
     search_settings_future_fetch = result2.fetchall()
     search_settings_future = (
@@ -94,8 +122,7 @@ def get_google_drive_documents_from_database() -> list[dict]:
     """Get all Google Drive documents from the database."""
     bind = op.get_bind()
     result = bind.execute(
-        sa.text(
-            """
+        sa.text("""
             SELECT d.id
             FROM document d
             JOIN document_by_connector_credential_pair dcc ON d.id = dcc.id
@@ -103,13 +130,10 @@ def get_google_drive_documents_from_database() -> list[dict]:
                 AND dcc.credential_id = cc.credential_id
             JOIN connector c ON cc.connector_id = c.id
             WHERE c.source = 'GOOGLE_DRIVE'
-        """
-        )
+        """)
     )
 
-    documents = []
-    for row in result:
-        documents.append({"document_id": row.id})
+    documents = [{"document_id": row.id} for row in result]
 
     return documents
 
@@ -137,8 +161,7 @@ def update_document_id_in_database(
     # Use a conservative approach to handle columns that might not exist in all installations
     try:
         bind.execute(
-            sa.text(
-                """
+            sa.text("""
                 INSERT INTO document (id, from_ingestion_api, boost, hidden, semantic_id,
                                     link, doc_updated_at, primary_owners, secondary_owners,
                                     external_user_emails, external_user_group_ids, is_public,
@@ -149,25 +172,22 @@ def update_document_id_in_database(
                        chunk_count, last_modified, last_synced, kg_stage, kg_processing_time
                 FROM document
                 WHERE id = :old_id
-            """
-            ),
+            """),
             {"new_id": new_doc_id, "old_id": old_doc_id},
         )
         # print(f"Successfully updated database tables for document {old_doc_id} -> {new_doc_id}")
     except Exception as e:
         # If the full INSERT fails, try a more basic version with only core columns
-        logger.warning(f"Full INSERT failed, trying basic version: {e}")
+        logger.warning("Full INSERT failed, trying basic version: %s", e)
         bind.execute(
-            sa.text(
-                """
+            sa.text("""
                 INSERT INTO document (id, from_ingestion_api, boost, hidden, semantic_id,
                                     link, doc_updated_at, primary_owners, secondary_owners)
                 SELECT :new_id, from_ingestion_api, boost, hidden, semantic_id,
                        link, doc_updated_at, primary_owners, secondary_owners
                 FROM document
                 WHERE id = :old_id
-            """
-            ),
+            """),
             {"new_id": new_doc_id, "old_id": old_doc_id},
         )
 
@@ -259,13 +279,11 @@ def update_document_id_in_database(
         # print(f"Successfully updated chunk_stats table for document {old_doc_id} -> {new_doc_id}")
         # Update chunk_stats ID field which includes document_id
         bind.execute(
-            sa.text(
-                """
+            sa.text("""
                 UPDATE chunk_stats
                 SET id = REPLACE(id, :old_id, :new_id)
                 WHERE id LIKE :old_id_pattern
-            """
-            ),
+            """),
             {
                 "new_id": new_doc_id,
                 "old_id": old_doc_id,
@@ -274,7 +292,7 @@ def update_document_id_in_database(
         )
         # print(f"Successfully updated chunk_stats ID field for document {old_doc_id} -> {new_doc_id}")
     except Exception as e:
-        logger.warning(f"Some KG/chunk tables may not exist or failed to update: {e}")
+        logger.warning("Some KG/chunk tables may not exist or failed to update: %s", e)
 
     # Step 3: Delete the old document row (this should now be safe since all FKs point to new row)
     bind.execute(
@@ -405,27 +423,23 @@ def delete_document_from_db(current_doc_id: str, index_name: str) -> None:
         # Delete from agent-related tables first (order matters due to foreign keys)
         # Delete from agent__sub_query__search_doc first since it references search_doc
         bind.execute(
-            sa.text(
-                """
+            sa.text("""
                 DELETE FROM agent__sub_query__search_doc
                 WHERE search_doc_id IN (
                     SELECT id FROM search_doc WHERE document_id = :doc_id
                 )
-                """
-            ),
+                """),
             {"doc_id": current_doc_id},
         )
 
         # Delete from chat_message__search_doc
         bind.execute(
-            sa.text(
-                """
+            sa.text("""
                 DELETE FROM chat_message__search_doc
                 WHERE search_doc_id IN (
                     SELECT id FROM search_doc WHERE document_id = :doc_id
                 )
-                """
-            ),
+                """),
             {"doc_id": current_doc_id},
         )
 
@@ -499,7 +513,7 @@ def delete_document_from_db(current_doc_id: str, index_name: str) -> None:
 
         except Exception as e:
             logger.warning(
-                f"Some KG/chunk tables may not exist or failed to delete from: {e}"
+                "Some KG/chunk tables may not exist or failed to delete from: %s", e
             )
 
         # Finally delete the document itself
@@ -519,15 +533,11 @@ def delete_document_from_db(current_doc_id: str, index_name: str) -> None:
 def upgrade() -> None:
     if SKIP_CANON_DRIVE_IDS:
         return
-    current_search_settings, future_search_settings = active_search_settings()
-    document_index = get_default_document_index(
-        current_search_settings,
-        future_search_settings,
-    )
+    current_search_settings, _ = active_search_settings()
 
     # Get the index name
-    if hasattr(document_index, "index_name"):
-        index_name = document_index.index_name
+    if hasattr(current_search_settings, "index_name"):
+        index_name = current_search_settings.index_name
     else:
         # Default index name if we can't get it from the document_index
         index_name = "danswer_index"
@@ -586,7 +596,7 @@ def upgrade() -> None:
             # Continue with other documents instead of failing the entire migration
             continue
 
-    logger.info(f"Migration complete. Updated {updated_count} Google Drive documents")
+    logger.info("Migration complete. Updated %s Google Drive documents", updated_count)
 
 
 def downgrade() -> None:

@@ -1,23 +1,24 @@
 import contextlib
-from collections.abc import Generator
-from typing import Optional
-from typing import Protocol
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager
+from datetime import datetime
+from typing import TYPE_CHECKING, Optional, Protocol
+from uuid import UUID
 
-from pydantic import BaseModel
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from onyx.access.models import DocumentAccess
-from onyx.connectors.models import Document
-from onyx.db.enums import EmbeddingPrecision
-from onyx.db.enums import SwitchoverType
+from onyx.configs.constants import DocumentSource
+from onyx.connectors.models import Document, IndexAttemptMetadata
+from onyx.db.enums import SwitchoverType, VectorQuantization
 from onyx.utils.logger import setup_logger
+from onyx.utils.pydantic_util import shallow_model_dump
 from shared_configs.enums import EmbeddingProvider
 from shared_configs.model_server_models import Embedding
 
 if TYPE_CHECKING:
     from onyx.indexing.indexing_pipeline import DocumentBatchPrepareContext
-from sqlalchemy.engine.util import TransactionalContext
+from sqlalchemy.orm import Session
 
 if TYPE_CHECKING:
     from onyx.db.models import SearchSettings
@@ -36,10 +37,11 @@ class BaseChunk(BaseModel):
     # The first sentence(s) of the first Section of the chunk
     blurb: str
     content: str
-    # Holds the link and the offsets into the raw Chunk text
     source_links: dict[int, str] | None
     image_file_id: str | None
     # True if this Chunk's start is not at the start of a Section
+    # TODO(andrei): This is deprecated as of the OpenSearch migration. Remove.
+    # Do not use.
     section_continuation: bool
 
 
@@ -58,13 +60,8 @@ class DocAwareChunk(BaseChunk):
     metadata_suffix_semantic: str
     metadata_suffix_keyword: str
 
-    # This is the number of tokens reserved for contextual RAG
-    # in the chunk. doc_summary and chunk_context conbined should
-    # contain at most this many tokens.
     contextual_rag_reserved_tokens: int
-    # This is the summary for the document generated for contextual RAG
     doc_summary: str
-    # This is the context for this chunk generated for contextual RAG
     chunk_context: str
 
     mini_chunk_texts: list[str] | None
@@ -87,7 +84,6 @@ class DocAwareChunk(BaseChunk):
 
 class IndexChunk(DocAwareChunk):
     embeddings: ChunkEmbedding
-    title_embedding: Embedding | None
 
 
 # TODO(rkuo): currently, this extra metadata sent during indexing is just for speed,
@@ -110,8 +106,17 @@ class DocMetadataAwareIndexChunk(IndexChunk):
     access: "DocumentAccess"
     document_sets: set[str]
     user_project: list[int]
+    personas: list[int]
     boost: int
     aggregated_chunk_boost_factor: float
+    source_types: tuple[DocumentSource, ...] = ()
+    # Full ancestor path from root hierarchy node to document's parent.
+    # Stored as an integer array in OpenSearch for hierarchy-based filtering.
+    # Empty list means no hierarchy info (document excluded from hierarchy searches).
+    ancestor_hierarchy_node_ids: list[int]
+    # IDs of the cc-pairs the source document belongs to. Empty for chunks with
+    # no cc-pair (user files).
+    cc_pair_ids: list[int] = []
 
     @classmethod
     def from_index_chunk(
@@ -120,19 +125,26 @@ class DocMetadataAwareIndexChunk(IndexChunk):
         access: "DocumentAccess",
         document_sets: set[str],
         user_project: list[int],
+        personas: list[int],
         boost: int,
         aggregated_chunk_boost_factor: float,
         tenant_id: str,
+        ancestor_hierarchy_node_ids: list[int] | None = None,
+        source_types: tuple[DocumentSource, ...] | None = None,
+        cc_pair_ids: list[int] | None = None,
     ) -> "DocMetadataAwareIndexChunk":
-        index_chunk_data = index_chunk.model_dump()
-        return cls(
-            **index_chunk_data,
+        return cls.model_construct(
+            **shallow_model_dump(index_chunk),
             access=access,
             document_sets=document_sets,
             user_project=user_project,
+            personas=personas,
             boost=boost,
             aggregated_chunk_boost_factor=aggregated_chunk_boost_factor,
             tenant_id=tenant_id,
+            ancestor_hierarchy_node_ids=ancestor_hierarchy_node_ids or [],
+            source_types=source_types or (index_chunk.source_document.source,),
+            cc_pair_ids=cc_pair_ids or [],
         )
 
 
@@ -140,13 +152,12 @@ class EmbeddingModelDetail(BaseModel):
     id: int | None = None
     model_name: str
     normalize: bool
-    query_prefix: str | None
-    passage_prefix: str | None
+    query_prefix: str | None = ""
+    passage_prefix: str | None = ""
     api_url: str | None = None
     provider_type: EmbeddingProvider | None = None
     api_key: str | None = None
 
-    # This disables the "model_" protected namespace for pydantic
     model_config = {"protected_namespaces": ()}
 
     @classmethod
@@ -154,6 +165,13 @@ class EmbeddingModelDetail(BaseModel):
         cls,
         search_settings: "SearchSettings",
     ) -> "EmbeddingModelDetail":
+        api_key = None
+        if (
+            search_settings.cloud_provider is not None
+            and search_settings.cloud_provider.api_key is not None
+        ):
+            api_key = search_settings.cloud_provider.api_key.get_value(apply_mask=True)
+
         return cls(
             id=search_settings.id,
             model_name=search_settings.model_name,
@@ -161,25 +179,27 @@ class EmbeddingModelDetail(BaseModel):
             query_prefix=search_settings.query_prefix,
             passage_prefix=search_settings.passage_prefix,
             provider_type=search_settings.provider_type,
-            api_key=search_settings.api_key,
+            api_key=api_key,
             api_url=search_settings.api_url,
         )
 
 
-# Additional info needed for indexing time
 class IndexingSetting(EmbeddingModelDetail):
     model_dim: int
     index_name: str | None
     multipass_indexing: bool
-    embedding_precision: EmbeddingPrecision
     reduced_dimension: int | None = None
+    vector_quantization: VectorQuantization = VectorQuantization.NONE
 
     switchover_type: SwitchoverType = SwitchoverType.REINDEX
     enable_contextual_rag: bool
+    contextual_rag_model_configuration_id: int | None = None
+    # Deprecated: accepted for backward compat but silently ignored on write.
+    # Callers must send contextual_rag_model_configuration_id instead;
+    # these fields are no longer resolved or persisted.
     contextual_rag_llm_name: str | None = None
     contextual_rag_llm_provider: str | None = None
 
-    # This disables the "model_" protected namespace for pydantic
     model_config = {"protected_namespaces": ()}
 
     @property
@@ -199,10 +219,11 @@ class IndexingSetting(EmbeddingModelDetail):
             provider_type=search_settings.provider_type,
             index_name=search_settings.index_name,
             multipass_indexing=search_settings.multipass_indexing,
-            embedding_precision=search_settings.embedding_precision,
             reduced_dimension=search_settings.reduced_dimension,
+            vector_quantization=search_settings.vector_quantization,
             switchover_type=search_settings.switchover_type,
             enable_contextual_rag=search_settings.enable_contextual_rag,
+            contextual_rag_model_configuration_id=search_settings.contextual_rag_model_configuration_id,
         )
 
 
@@ -217,37 +238,103 @@ class UpdatableChunkData(BaseModel):
     boost_score: float
 
 
-class BuildMetadataAwareChunksResult(BaseModel):
-    chunks: list[DocMetadataAwareIndexChunk]
+class ChunkEnrichmentContext(Protocol):
+    """Returned by prepare_enrichment. Holds pre-computed metadata lookups
+    and provides per-chunk enrichment."""
+
     doc_id_to_previous_chunk_cnt: dict[str, int]
     doc_id_to_new_chunk_cnt: dict[str, int]
-    user_file_id_to_raw_text: dict[str, str]
-    user_file_id_to_token_count: dict[str, int | None]
+
+    def enrich_chunk(
+        self, chunk: IndexChunk, score: float
+    ) -> DocMetadataAwareIndexChunk: ...
+
+
+BatchTransactionOpener = Callable[[], AbstractContextManager[Session]]
 
 
 class IndexingBatchAdapter(Protocol):
+    connector_id: int | None
+    credential_id: int | None
+
+    @property
+    def index_attempt_metadata(self) -> IndexAttemptMetadata | None: ...
+
     def prepare(
-        self, documents: list[Document], ignore_time_skip: bool
+        self,
+        documents: list[Document],
+        ignore_time_skip: bool,
+        index_to_secondary: bool,
+        force_update: bool = False,
+        skip_document_row_writes: bool = False,
     ) -> Optional["DocumentBatchPrepareContext"]: ...
 
     @contextlib.contextmanager
     def lock_context(
         self, documents: list[Document]
-    ) -> Generator[TransactionalContext, None, None]:
-        """Provide a transaction/row-lock context for critical updates."""
+    ) -> Generator[BatchTransactionOpener, None, None]:
+        """Keep other writers of these documents out while the batch writes
+        them, and yield the opener of each step's database transaction. The
+        pipeline opens one for the reads before the document-index write and
+        one for the writes after it, and calls after_index_write between
+        them. An adapter may instead return the same session from each, in
+        one transaction that spans the write."""
 
-    def build_metadata_aware_chunks(
+    def prepare_enrichment(
         self,
-        chunks_with_embeddings: list[IndexChunk],
-        chunk_content_scores: list[float],
-        tenant_id: str,
         context: "DocumentBatchPrepareContext",
-    ) -> BuildMetadataAwareChunksResult: ...
+        tenant_id: str,
+        chunks: list[DocAwareChunk],
+        db_session: Session,
+    ) -> ChunkEnrichmentContext:
+        """Prepare per-chunk enrichment data (access, document sets, boost, etc.).
+
+        Precondition: ``chunks`` have already been through the embedding step
+        (i.e. they are ``IndexChunk`` instances with populated embeddings,
+        passed here as the base ``DocAwareChunk`` type).
+        """
+        ...
+
+    def after_index_write(
+        self,
+        context: "DocumentBatchPrepareContext",  # noqa: ARG002
+        enrichment: ChunkEnrichmentContext,  # noqa: ARG002
+        index_to_secondary: bool,  # noqa: ARG002
+        failed_document_ids: set[str],  # noqa: ARG002
+    ) -> None:
+        """Work outside Postgres (for example file-store writes) after the
+        index write and before post_index."""
+        return None
 
     def post_index(
         self,
         context: "DocumentBatchPrepareContext",
         updatable_chunk_data: list[UpdatableChunkData],
         filtered_documents: list[Document],
-        result: BuildMetadataAwareChunksResult,
+        enrichment: ChunkEnrichmentContext,
+        db_session: Session,
+        index_to_secondary: bool,
+        failed_document_ids: set[str],
     ) -> None: ...
+
+
+class ChatArtifactIndexInput(BaseModel):
+    """What the indexing task of a published file reads when it picks the
+    artifact up (db/chat.py:start_chat_artifact_indexing): its newest
+    available version and its owner."""
+
+    artifact_id: UUID
+    # The artifact's latest change (publish or rename) and its pickups, when
+    # it was picked up. Its row becomes INDEXED only if both are unchanged
+    # when the write lands. The latest change is also the document's update
+    # time.
+    updated_at: datetime
+    index_attempts: int
+    created_at: datetime
+    # The owner's current email, the document's only ACL entry.
+    owner_email: str
+    link: str
+    file_id: str
+    file_name: str
+    file_size: int
+    title: str | None

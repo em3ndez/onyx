@@ -1,5 +1,4 @@
 import json
-import os
 import time
 from pathlib import Path
 from typing import cast
@@ -7,9 +6,18 @@ from typing import cast
 import pytest
 
 from onyx.configs.constants import DocumentSource
-from onyx.connectors.models import Document
+from onyx.connectors.models import Document, HierarchyNode
 from onyx.connectors.zendesk.connector import ZendeskConnector
-from tests.daily.connectors.utils import load_all_docs_from_checkpoint_connector
+from tests.daily.connectors.utils import load_all_from_connector
+from tests.utils.secret_names import TestSecret
+
+pytestmark = pytest.mark.secrets(
+    TestSecret.ZENDESK_SUBDOMAIN,
+    TestSecret.ZENDESK_EMAIL,
+    TestSecret.ZENDESK_TOKEN,
+    TestSecret.ZENDESK_CLIENT_ID,
+    TestSecret.ZENDESK_CLIENT_SECRET,
+)
 
 
 def load_test_data(file_name: str = "test_zendesk_data.json") -> dict[str, dict]:
@@ -18,41 +26,44 @@ def load_test_data(file_name: str = "test_zendesk_data.json") -> dict[str, dict]
         return json.load(f)
 
 
+@pytest.fixture(params=["oauth_client", "api_token"])
+def auth_method(request: pytest.FixtureRequest) -> str:
+    return cast(str, request.param)
+
+
 @pytest.fixture
-def zendesk_article_connector() -> ZendeskConnector:
+def zendesk_article_connector(
+    test_secrets: dict[TestSecret, str], auth_method: str
+) -> ZendeskConnector:
     connector = ZendeskConnector(content_type="articles")
-    connector.load_credentials(get_credentials())
+    connector.load_credentials(get_credentials(test_secrets, auth_method))
     return connector
 
 
-@pytest.fixture
-def zendesk_ticket_connector() -> ZendeskConnector:
-    connector = ZendeskConnector(content_type="tickets")
-    connector.load_credentials(get_credentials())
-    return connector
-
-
-def get_credentials() -> dict[str, str]:
+def get_credentials(
+    test_secrets: dict[TestSecret, str], auth_method: str
+) -> dict[str, str]:
+    if auth_method == "oauth_client":
+        return {
+            "authentication_method": auth_method,
+            "zendesk_subdomain": test_secrets[TestSecret.ZENDESK_SUBDOMAIN],
+            "zendesk_client_id": test_secrets[TestSecret.ZENDESK_CLIENT_ID],
+            "zendesk_client_secret": test_secrets[TestSecret.ZENDESK_CLIENT_SECRET],
+        }
     return {
-        "zendesk_subdomain": os.environ["ZENDESK_SUBDOMAIN"],
-        "zendesk_email": os.environ["ZENDESK_EMAIL"],
-        "zendesk_token": os.environ["ZENDESK_TOKEN"],
+        "authentication_method": auth_method,
+        "zendesk_subdomain": test_secrets[TestSecret.ZENDESK_SUBDOMAIN],
+        "zendesk_email": test_secrets[TestSecret.ZENDESK_EMAIL],
+        "zendesk_token": test_secrets[TestSecret.ZENDESK_TOKEN],
     }
 
 
-@pytest.mark.xfail(
-    reason=(
-        "Cannot get Zendesk developer account to ensure zendesk account does not "
-        "expire after 2 weeks"
-    )
-)
-@pytest.mark.parametrize(
-    "connector_fixture", ["zendesk_article_connector", "zendesk_ticket_connector"]
-)
+@pytest.mark.parametrize("content_type", ["articles", "tickets"])
 def test_zendesk_connector_basic(
-    request: pytest.FixtureRequest, connector_fixture: str
+    test_secrets: dict[TestSecret, str], auth_method: str, content_type: str
 ) -> None:
-    connector = cast(ZendeskConnector, request.getfixturevalue(connector_fixture))
+    connector = ZendeskConnector(content_type=content_type)
+    connector.load_credentials(get_credentials(test_secrets, auth_method))
     test_data = load_test_data()
     all_docs: list[Document] = []
     target_test_doc_id: str
@@ -63,16 +74,16 @@ def test_zendesk_connector_basic(
 
     target_doc: Document | None = None
 
-    for doc in load_all_docs_from_checkpoint_connector(connector, 0, time.time()):
+    for doc in load_all_from_connector(connector, 0, time.time()).documents:
         all_docs.append(doc)
         if doc.id == target_test_doc_id:
             target_doc = doc
             print(f"target_doc {target_doc}")
 
     assert len(all_docs) > 0, "No documents were retrieved from the connector"
-    assert (
-        target_doc is not None
-    ), "Target document was not found in the retrieved documents"
+    assert target_doc is not None, (
+        "Target document was not found in the retrieved documents"
+    )
     assert target_doc.source == DocumentSource.ZENDESK, "Document source is not ZENDESK"
 
     if connector.content_type == "articles":
@@ -103,26 +114,19 @@ def test_zendesk_connector_basic(
         )
 
 
-@pytest.mark.xfail(
-    reason=(
-        "Cannot get Zendesk developer account to ensure zendesk account does not "
-        "expire after 2 weeks"
-    )
-)
 def test_zendesk_connector_slim(zendesk_article_connector: ZendeskConnector) -> None:
-    # Get full doc IDs
     all_full_doc_ids = set()
-    for doc in load_all_docs_from_checkpoint_connector(
+    for doc in load_all_from_connector(
         zendesk_article_connector, 0, time.time()
-    ):
+    ).documents:
         all_full_doc_ids.add(doc.id)
 
-    # Get slim doc IDs
     all_slim_doc_ids = set()
     for slim_doc_batch in zendesk_article_connector.retrieve_all_slim_docs_perm_sync():
-        all_slim_doc_ids.update([doc.id for doc in slim_doc_batch])
+        all_slim_doc_ids.update(
+            [doc.id for doc in slim_doc_batch if not isinstance(doc, HierarchyNode)]
+        )
 
-    # Full docs should be subset of slim docs
-    assert all_full_doc_ids.issubset(
-        all_slim_doc_ids
-    ), f"Full doc IDs {all_full_doc_ids} not subset of slim doc IDs {all_slim_doc_ids}"
+    assert all_full_doc_ids.issubset(all_slim_doc_ids), (
+        f"Full doc IDs {all_full_doc_ids} not subset of slim doc IDs {all_slim_doc_ids}"
+    )

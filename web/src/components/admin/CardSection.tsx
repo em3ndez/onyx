@@ -1,11 +1,10 @@
-import { cn } from "@/lib/utils";
+import { cn } from "@opal/utils";
 
 export interface CardSectionProps {
   className?: string;
   children?: React.ReactNode;
 }
 
-// Used for all admin page sections
 export default function CardSection({ children, className }: CardSectionProps) {
   return (
     <div

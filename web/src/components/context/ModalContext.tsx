@@ -1,10 +1,11 @@
 "use client";
 
-import React, { createContext, useContext, useState } from "react";
-import NewTeamModal from "@/components/modals/NewTeamModal";
-import NewTenantModal from "@/components/modals/NewTenantModal";
-import { User, NewTenantInfo } from "@/lib/types";
+import React, { createContext, useContext, useEffect, useState } from "react";
+import NewTeamModal from "@/sections/modals/NewTeamModal";
+import NewTenantModal from "@/sections/modals/NewTenantModal";
+import { NewTenantInfo } from "@/lib/types";
 import { NEXT_PUBLIC_CLOUD_ENABLED } from "@/lib/constants";
+import { useUser } from "@/providers/UserProvider";
 
 type ModalContextType = {
   showNewTeamModal: boolean;
@@ -27,50 +28,47 @@ export const useModalContext = () => {
 
 export const ModalProvider: React.FC<{
   children: React.ReactNode;
-  user: User | null;
-}> = ({ children, user }) => {
+}> = ({ children }) => {
+  const { user } = useUser();
   const [showNewTeamModal, setShowNewTeamModal] = useState(false);
   const [newTenantInfo, setNewTenantInfo] = useState<NewTenantInfo | null>(
-    user?.tenant_info?.new_tenant || null
+    null
   );
   const [invitationInfo, setInvitationInfo] = useState<NewTenantInfo | null>(
-    user?.tenant_info?.invitation || null
+    null
   );
 
-  // Initialize modal states based on user info
-  React.useEffect(() => {
+  useEffect(() => {
     if (user?.tenant_info?.new_tenant) {
       setNewTenantInfo(user.tenant_info.new_tenant);
+    } else {
+      setNewTenantInfo(null);
     }
     if (user?.tenant_info?.invitation) {
       setInvitationInfo(user.tenant_info.invitation);
+    } else {
+      setInvitationInfo(null);
     }
   }, [user?.tenant_info]);
 
-  // Render all application-wide modals
   const renderModals = () => {
     if (!user || !NEXT_PUBLIC_CLOUD_ENABLED) return <></>;
 
     return (
       <>
-        {/* Modal for users to request to join an existing team */}
         <NewTeamModal />
 
-        {/* Modal for users who've been accepted to a new team */}
         {newTenantInfo && (
           <NewTenantModal
             tenantInfo={newTenantInfo}
-            // Close function to clear the modal state
             onClose={() => setNewTenantInfo(null)}
           />
         )}
 
-        {/* Modal for users who've been invited to join a team */}
         {invitationInfo && (
           <NewTenantModal
             isInvite={true}
             tenantInfo={invitationInfo}
-            // Close function to clear the modal state
             onClose={() => setInvitationInfo(null)}
           />
         )}

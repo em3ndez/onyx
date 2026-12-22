@@ -1,9 +1,9 @@
+from collections.abc import ItemsView
 from datetime import timedelta
 from typing import Any
 
-from celery import Celery
-from celery import signals
-from celery.beat import PersistentScheduler  # type: ignore
+from celery import Celery, signals
+from celery.beat import PersistentScheduler
 from celery.signals import beat_init
 from celery.utils.log import get_task_logger
 
@@ -15,8 +15,7 @@ from onyx.db.engine.sql_engine import SqlEngine
 from onyx.db.engine.tenant_utils import get_all_tenant_ids
 from onyx.server.runtime.onyx_runtime import OnyxRuntime
 from onyx.utils.variable_functionality import fetch_versioned_implementation
-from shared_configs.configs import IGNORED_SYNCING_TENANT_LIST
-from shared_configs.configs import MULTI_TENANT
+from shared_configs.configs import IGNORED_SYNCING_TENANT_LIST, MULTI_TENANT
 
 task_logger = get_task_logger(__name__)
 
@@ -40,10 +39,10 @@ class DynamicTenantScheduler(PersistentScheduler):
         )
         self._last_reload = self.app.now() - self._reload_interval
 
-        # Let the parent class handle store initialization
         self.setup_schedule()
         task_logger.info(
-            f"DynamicTenantScheduler initialized: reload_interval={self._reload_interval}"
+            "DynamicTenantScheduler initialized: reload_interval=%s",
+            self._reload_interval,
         )
 
         self._liveness_probe_path = make_probe_path("liveness", "beat@hostname")
@@ -57,7 +56,7 @@ class DynamicTenantScheduler(PersistentScheduler):
     def setup_schedule(self) -> None:
         super().setup_schedule()
 
-    def tick(self) -> float:
+    def tick(self) -> float:  # ty: ignore[invalid-method-override]
         retval = super().tick()
         now = self.app.now()
         if (
@@ -97,13 +96,15 @@ class DynamicTenantScheduler(PersistentScheduler):
             )
             for task in cloud_tasks_to_schedule:
                 task_name = task["name"]
-                cloud_task = {
+                cloud_task = {  # celery-expires: allow (copies an entry, options follow below)
                     "task": task["task"],
                     "schedule": task["schedule"],
                     "kwargs": task.get("kwargs", {}),
                 }
                 if options := task.get("options"):
-                    task_logger.debug(f"Adding options to task {task_name}: {options}")
+                    task_logger.debug(
+                        "Adding options to task %s: %s", task_name, options
+                    )
                     cloud_task["options"] = options
                 new_schedule[task_name] = cloud_task
 
@@ -120,7 +121,8 @@ class DynamicTenantScheduler(PersistentScheduler):
         for tenant_id in tenant_ids:
             if IGNORED_SYNCING_TENANT_LIST and tenant_id in IGNORED_SYNCING_TENANT_LIST:
                 task_logger.debug(
-                    f"Skipping tenant {tenant_id} as it is in the ignored syncing list"
+                    "Skipping tenant %s as it is in the ignored syncing list",
+                    tenant_id,
                 )
                 continue
 
@@ -128,15 +130,19 @@ class DynamicTenantScheduler(PersistentScheduler):
                 task_name = task["name"]
                 tenant_task_name = f"{task['name']}-{tenant_id}"
 
-                task_logger.debug(f"Creating task configuration for {tenant_task_name}")
-                tenant_task = {
+                task_logger.debug(
+                    "Creating task configuration for %s", tenant_task_name
+                )
+                tenant_task = {  # celery-expires: allow (copies an entry, options follow below)
                     "task": task["task"],
                     "schedule": task["schedule"],
                     "kwargs": {"tenant_id": tenant_id},
                 }
                 if options := task.get("options"):
                     task_logger.debug(
-                        f"Adding options to task {tenant_task_name}: {options}"
+                        "Adding options to task %s: %s",
+                        tenant_task_name,
+                        options,
                     )
                     tenant_task["options"] = options
 
@@ -151,12 +157,10 @@ class DynamicTenantScheduler(PersistentScheduler):
         task_logger.debug("_try_updating_schedule starting")
 
         tenant_ids = get_all_tenant_ids()
-        task_logger.debug(f"Found {len(tenant_ids)} IDs")
+        task_logger.debug("Found %s IDs", len(tenant_ids))
 
-        # get current schedule and extract current tenants
         current_schedule = self.schedule.items()
 
-        # get potential new state
         try:
             beat_multiplier = OnyxRuntime.get_beat_multiplier()
         except Exception:
@@ -164,7 +168,6 @@ class DynamicTenantScheduler(PersistentScheduler):
 
         new_schedule = self._generate_schedule(tenant_ids, beat_multiplier)
 
-        # if the schedule or beat multiplier has changed, update
         while True:
             if beat_multiplier != self.last_beat_multiplier:
                 do_update = True
@@ -179,11 +182,10 @@ class DynamicTenantScheduler(PersistentScheduler):
             break
 
         if not do_update:
-            # exit early if nothing changed
             task_logger.info(
-                f"_try_updating_schedule - Schedule unchanged: "
-                f"tasks={len(new_schedule)} "
-                f"beat_multiplier={beat_multiplier}"
+                "_try_updating_schedule - Schedule unchanged: tasks=%s beat_multiplier=%s",
+                len(new_schedule),
+                beat_multiplier,
             )
             return
 
@@ -196,7 +198,6 @@ class DynamicTenantScheduler(PersistentScheduler):
             },
         )
 
-        # Create schedule entries
         entries = {}
         for name, entry in new_schedule.items():
             entries[name] = self.Entry(
@@ -208,7 +209,6 @@ class DynamicTenantScheduler(PersistentScheduler):
                 kwargs=entry.get("kwargs", {}),
             )
 
-        # Update the schedule using the scheduler's methods
         self.schedule.clear()
         self.schedule.update(entries)
 
@@ -216,20 +216,26 @@ class DynamicTenantScheduler(PersistentScheduler):
         self.sync()
 
         task_logger.info(
-            f"_try_updating_schedule - Schedule updated: "
-            f"prev_num_tasks={len(current_schedule)} "
-            f"prev_beat_multiplier={self.last_beat_multiplier} "
-            f"tasks={len(new_schedule)} "
-            f"beat_multiplier={beat_multiplier}"
+            "_try_updating_schedule - Schedule updated: "
+            "prev_num_tasks=%s "
+            "prev_beat_multiplier=%s "
+            "tasks=%s "
+            "beat_multiplier=%s",
+            len(current_schedule),
+            self.last_beat_multiplier,
+            len(new_schedule),
+            beat_multiplier,
         )
 
         self.last_beat_multiplier = beat_multiplier
 
     @staticmethod
-    def _compare_schedules(schedule1: dict, schedule2: dict) -> bool:
+    def _compare_schedules(
+        schedule1: ItemsView[str, Any], schedule2: dict[str, Any]
+    ) -> bool:
         """Compare schedules by task name only to determine if an update is needed.
         True if equivalent, False if not."""
-        current_tasks = set(name for name, _ in schedule1)
+        current_tasks = {name for name, _ in schedule1}
         new_tasks = set(schedule2.keys())
         return current_tasks == new_tasks
 
@@ -238,14 +244,15 @@ class DynamicTenantScheduler(PersistentScheduler):
 def on_beat_init(sender: Any, **kwargs: Any) -> None:
     task_logger.info("beat_init signal received.")
 
-    # Celery beat shouldn't touch the db at all. But just setting a low minimum here.
+    app_base.validate_encryption_configuration_or_exit()
+
     SqlEngine.set_app_name(POSTGRES_CELERY_BEAT_APP_NAME)
     SqlEngine.init_engine(pool_size=2, max_overflow=0)
 
     app_base.wait_for_redis(sender, **kwargs)
     path = make_probe_path("readiness", "beat@hostname")
     path.touch()
-    task_logger.info(f"Readiness signal touched at {path}.")
+    task_logger.info("Readiness signal touched at %s.", path)
 
     # first time init of the scheduler after db has been init'ed
     scheduler: DynamicTenantScheduler = sender.scheduler

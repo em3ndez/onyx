@@ -2,30 +2,32 @@ import os
 import tempfile
 import urllib.parse
 from collections.abc import Generator
-from datetime import datetime
-from datetime import timezone
-from typing import Any
-from typing import Dict
-from typing import List
-from typing import Tuple
-from typing import Union
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Tuple, Union
 
 from zulip import Client
 
 from onyx.configs.app_configs import INDEX_BATCH_SIZE
 from onyx.configs.constants import DocumentSource
-from onyx.connectors.interfaces import GenerateDocumentsOutput
-from onyx.connectors.interfaces import LoadConnector
-from onyx.connectors.interfaces import PollConnector
-from onyx.connectors.interfaces import SecondsSinceUnixEpoch
-from onyx.connectors.models import ConnectorMissingCredentialError
-from onyx.connectors.models import Document
-from onyx.connectors.models import TextSection
-from onyx.connectors.zulip.schemas import GetMessagesResponse
-from onyx.connectors.zulip.schemas import Message
-from onyx.connectors.zulip.utils import build_search_narrow
-from onyx.connectors.zulip.utils import call_api
-from onyx.connectors.zulip.utils import encode_zulip_narrow_operand
+from onyx.connectors.interfaces import (
+    GenerateDocumentsOutput,
+    LoadConnector,
+    PollConnector,
+    SecondsSinceUnixEpoch,
+)
+from onyx.connectors.models import (
+    ConnectorMissingCredentialError,
+    Document,
+    HierarchyNode,
+    TextSection,
+)
+from onyx.connectors.outbound_http import connector_http_session
+from onyx.connectors.zulip.schemas import GetMessagesResponse, Message
+from onyx.connectors.zulip.utils import (
+    build_search_narrow,
+    call_api,
+    encode_zulip_narrow_operand,
+)
 from onyx.utils.logger import setup_logger
 
 # Potential improvements
@@ -35,6 +37,17 @@ from onyx.utils.logger import setup_logger
 logger = setup_logger()
 
 
+class _GuardedZulipClient(Client):
+    """A Zulip client whose requests, the server-settings read during
+    construction included, are held to the connector SSRF policy."""
+
+    def ensure_session(self) -> None:
+        if self.session is not None:
+            return
+        super().ensure_session()
+        self.session = connector_http_session(self.session)
+
+
 class ZulipConnector(LoadConnector, PollConnector):
     def __init__(
         self, realm_name: str, realm_url: str, batch_size: int = INDEX_BATCH_SIZE
@@ -42,10 +55,8 @@ class ZulipConnector(LoadConnector, PollConnector):
         self.batch_size = batch_size
         self.realm_name = realm_name
 
-        # Clean and normalize the URL
         realm_url = realm_url.strip().lower()
 
-        # Remove any trailing slashes
         realm_url = realm_url.rstrip("/")
 
         # Ensure the URL has a scheme
@@ -60,11 +71,9 @@ class ZulipConnector(LoadConnector, PollConnector):
 
             if not netloc:
                 raise ValueError(
-                    f"Invalid realm URL format: {realm_url}. "
-                    f"URL must include a valid domain name."
+                    f"Invalid realm URL format: {realm_url}. URL must include a valid domain name."
                 )
 
-            # Always use HTTPS for security
             self.base_url = f"https://{netloc}"
             self.client: Client | None = None
 
@@ -77,17 +86,16 @@ class ZulipConnector(LoadConnector, PollConnector):
 
     def load_credentials(self, credentials: dict[str, Any]) -> dict[str, Any] | None:
         contents = credentials["zuliprc_content"]
-        # The input field converts newlines to spaces in the provided
-        # zuliprc file. This reverts them back to newlines.
         contents_spaces_to_newlines = contents.replace(" ", "\n")
-        # create a temporary zuliprc file
-        tempdir = tempfile.tempdir
-        if tempdir is None:
-            raise Exception("Could not determine tempfile directory")
-        config_file = os.path.join(tempdir, f"zuliprc-{self.realm_name}")
-        with open(config_file, "w") as f:
-            f.write(contents_spaces_to_newlines)
-        self.client = Client(config_file=config_file)
+        fd: int
+        config_file: str
+        fd, config_file = tempfile.mkstemp(prefix="zuliprc-")
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(contents_spaces_to_newlines)
+            self.client = _GuardedZulipClient(config_file=config_file)
+        finally:
+            os.unlink(config_file)
         return None
 
     def _message_to_narrow_link(self, m: Message) -> str:
@@ -99,15 +107,14 @@ class ZulipConnector(LoadConnector, PollConnector):
             narrow_link = f"{self.base_url}#narrow/stream/{stream_operand}/topic/{topic_operand}/near/{m.id}"
             return narrow_link
         except Exception as e:
-            logger.error(f"Error generating Zulip message link: {e}")
-            # Fallback to a basic link that at least includes the base URL
+            logger.error("Error generating Zulip message link: %s", e)
             return f"{self.base_url}#narrow/id/{m.id}"
 
     def _get_message_batch(self, anchor: str) -> Tuple[bool, List[Message]]:
         if self.client is None:
             raise ConnectorMissingCredentialError("Zulip")
 
-        logger.info(f"Fetching messages starting with anchor={anchor}")
+        logger.info("Fetching messages starting with anchor=%s", anchor)
         request = build_search_narrow(
             limit=INDEX_BATCH_SIZE, anchor=anchor, apply_md=False
         )
@@ -125,7 +132,6 @@ class ZulipConnector(LoadConnector, PollConnector):
         text = f"{message.sender_full_name}: {message.content}"
 
         try:
-            # Convert timestamps to UTC datetime objects
             post_time = datetime.fromtimestamp(message.timestamp, tz=timezone.utc)
             edit_time = (
                 datetime.fromtimestamp(message.last_edit_timestamp, tz=timezone.utc)
@@ -137,7 +143,9 @@ class ZulipConnector(LoadConnector, PollConnector):
             doc_time = edit_time if edit_time is not None else post_time
 
         except (ValueError, TypeError) as e:
-            logger.warning(f"Failed to parse timestamp for message {message.id}: {e}")
+            logger.warning(
+                "Failed to parse timestamp for message %s: %s", message.id, e
+            )
             post_time = None
             edit_time = None
             doc_time = None
@@ -154,7 +162,6 @@ class ZulipConnector(LoadConnector, PollConnector):
             "content_type": str(message.content_type or "text"),
         }
 
-        # Always include edit timestamp in metadata when available
         if edit_time is not None:
             metadata["edit_timestamp"] = str(message.last_edit_timestamp)
 
@@ -170,6 +177,7 @@ class ZulipConnector(LoadConnector, PollConnector):
             semantic_identifier=f"{message.display_recipient} > {message.subject}",
             metadata=metadata,
             doc_updated_at=doc_time,  # Use most recent edit time or post time
+            doc_created_at=post_time,
         )
 
     def _get_docs(
@@ -187,18 +195,19 @@ class ZulipConnector(LoadConnector, PollConnector):
             if end or message is None:
                 return
 
-            # Last message is oldest, use as next anchor
             anchor = str(message.id)
 
     def _poll_source(
-        self, start: SecondsSinceUnixEpoch | None, end: SecondsSinceUnixEpoch | None
+        self,
+        start: SecondsSinceUnixEpoch | None,
+        end: SecondsSinceUnixEpoch | None,  # noqa: ARG002
     ) -> GenerateDocumentsOutput:
         # Since Zulip doesn't support searching by timestamp,
         # we have to always start from the newest message
         # and go backwards.
         anchor = "newest"
 
-        docs = []
+        docs: list[Document | HierarchyNode] = []
         for doc in self._get_docs(anchor=anchor, start=start):
             docs.append(doc)
             if len(docs) == self.batch_size:

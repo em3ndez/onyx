@@ -1,544 +1,459 @@
-import re
-from typing import cast
-from uuid import UUID
+"""Chat session policy and conversion of saved history into model input."""
 
-from fastapi import HTTPException
-from fastapi.datastructures import Headers
+import json
+from collections.abc import Callable, Mapping
+from itertools import groupby
+
+from pydantic import JsonValue
 from sqlalchemy.orm import Session
 
-from onyx.auth.users import is_user_admin
-from onyx.background.celery.tasks.kg_processing.kg_indexing import (
-    try_creating_kg_processing_task,
+from onyx.agents.execution_records import messages_for_model
+from onyx.agents.models import CompactionCheckpoint, messages_from_steps
+from onyx.chat.files import build_file_context
+from onyx.chat.incognito import (
+    incognito_allowed_for_user,
+    resolve_incognito_record_mode,
 )
-from onyx.background.celery.tasks.kg_processing.kg_indexing import (
-    try_creating_kg_source_reset_task,
+from onyx.chat.incognito_context import incognito_context_available
+from onyx.chat.models import (
+    ChatHistoryMessage,
+    ChatHistoryResult,
+    PromptMetadata,
+    mention_messages,
+    read_message_rendering,
 )
-from onyx.chat.models import LlmDoc
-from onyx.chat.models import PersonaOverrideConfig
-from onyx.chat.models import ThreadMessage
-from onyx.chat.turn.models import FetchedDocumentCacheEntry
-from onyx.configs.constants import DEFAULT_PERSONA_ID
-from onyx.configs.constants import MessageType
-from onyx.configs.constants import TMP_DRALPHA_PERSONA_NAME
-from onyx.context.search.models import InferenceSection
-from onyx.context.search.models import RerankingDetails
-from onyx.context.search.models import RetrievalDetails
-from onyx.context.search.models import SavedSearchDoc
-from onyx.context.search.models import SearchDoc
-from onyx.db.chat import create_chat_session
-from onyx.db.chat import get_chat_messages_by_session
-from onyx.db.kg_config import get_kg_config_settings
-from onyx.db.kg_config import is_kg_config_settings_enabled_valid
-from onyx.db.llm import fetch_existing_doc_sets
-from onyx.db.llm import fetch_existing_tools
-from onyx.db.models import ChatMessage
-from onyx.db.models import Persona
-from onyx.db.models import SearchDoc as DbSearchDoc
-from onyx.db.models import Tool
-from onyx.db.models import User
-from onyx.db.search_settings import get_current_search_settings
-from onyx.kg.models import KGException
-from onyx.kg.setup.kg_default_entity_definitions import (
-    populate_missing_default_entity_types__commit,
+from onyx.chat.prompt_formatting import count_message_tokens
+from onyx.chat.response import restore_response_sources
+from onyx.configs.constants import DEFAULT_PERSONA_ID, MessageType
+from onyx.db.api_key import require_api_key_session
+from onyx.db.chat import (
+    create_chat_session,
+    translate_db_search_doc_to_saved_search_doc,
 )
-from onyx.llm.models import PreviousMessage
-from onyx.llm.override_models import LLMOverride
-from onyx.natural_language_processing.utils import BaseTokenizer
-from onyx.onyxbot.slack.models import SlackContext
-from onyx.server.query_and_chat.models import CreateChatMessageRequest
-from onyx.server.query_and_chat.streaming_models import CitationInfo
-from onyx.tools.tool_implementations.custom.custom_tool import (
-    build_custom_tools_from_openapi_schema_and_headers,
+from onyx.db.chat_response import read_response_steps
+from onyx.db.enums import IncognitoRecordMode, record_mode_persists_content
+from onyx.db.models import ChatMessage, ChatSession, User
+from onyx.db.persona import user_can_access_persona
+from onyx.db.projects import check_project_ownership
+from onyx.error_handling.error_codes import OnyxErrorCode
+from onyx.error_handling.exceptions import OnyxError
+from onyx.file_store.models import (
+    ChatFileType,
+    ChatLoadedFile,
+    FileDescriptor,
+    FileToolMetadata,
 )
+from onyx.llm.constants import APPROX_CHARS_PER_TOKEN
+from onyx.llm.models import (
+    AssistantMessage,
+    Message,
+    TextContent,
+    ToolResultMessage,
+    UserMessage,
+)
+from onyx.llm.models import ToolCall as AgentToolCall
+from onyx.prompts.chat_prompts import (
+    TOOL_CALL_RESPONSE_CROSS_MESSAGE,
+)
+from onyx.server.query_and_chat.models import (
+    ChatSessionCreationRequest,
+)
+from onyx.tools.tool_implementations.images.models import ImageResult
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
 
+IMAGE_GENERATION_TOOL_NAME = "generate_image"
 
-def prepare_chat_message_request(
-    message_text: str,
-    user: User | None,
-    persona_id: int | None,
-    # Does the question need to have a persona override
-    persona_override_config: PersonaOverrideConfig | None,
-    message_ts_to_respond_to: str | None,
-    retrieval_details: RetrievalDetails | None,
-    rerank_settings: RerankingDetails | None,
+
+def create_chat_session_from_request(
+    chat_session_request: ChatSessionCreationRequest,
+    user: User,
     db_session: Session,
-    use_agentic_search: bool = False,
-    skip_gen_ai_answer_generation: bool = False,
-    llm_override: LLMOverride | None = None,
-    allowed_tool_ids: list[int] | None = None,
-    slack_context: SlackContext | None = None,
-) -> CreateChatMessageRequest:
-    # Typically used for one shot flows like SlackBot or non-chat API endpoint use cases
-    new_chat_session = create_chat_session(
-        db_session=db_session,
-        description=None,
-        user_id=user.id if user else None,
-        # If using an override, this id will be ignored later on
-        persona_id=persona_id or DEFAULT_PERSONA_ID,
-        onyxbot_flow=True,
-        slack_thread_id=message_ts_to_respond_to,
-    )
+) -> ChatSession:
+    """Create a chat session from a ChatSessionCreationRequest.
 
-    return CreateChatMessageRequest(
-        chat_session_id=new_chat_session.id,
-        parent_message_id=None,  # It's a standalone chat session each time
-        message=message_text,
-        file_descriptors=[],  # Currently SlackBot/answer api do not support files in the context
-        # Can always override the persona for the single query, if it's a normal persona
-        # then it will be treated the same
-        persona_override_config=persona_override_config,
-        search_doc_ids=None,
-        retrieval_options=retrieval_details,
-        rerank_settings=rerank_settings,
-        use_agentic_search=use_agentic_search,
-        skip_gen_ai_answer_generation=skip_gen_ai_answer_generation,
-        llm_override=llm_override,
-        allowed_tool_ids=allowed_tool_ids,
-        slack_context=slack_context,  # Pass Slack context
-    )
-
-
-def llm_doc_from_inference_section(inference_section: InferenceSection) -> LlmDoc:
-    return LlmDoc(
-        document_id=inference_section.center_chunk.document_id,
-        # This one is using the combined content of all the chunks of the section
-        # In default settings, this is the same as just the content of base chunk
-        content=inference_section.combined_content,
-        blurb=inference_section.center_chunk.blurb,
-        semantic_identifier=inference_section.center_chunk.semantic_identifier,
-        source_type=inference_section.center_chunk.source_type,
-        metadata=inference_section.center_chunk.metadata,
-        updated_at=inference_section.center_chunk.updated_at,
-        link=(
-            inference_section.center_chunk.source_links[0]
-            if inference_section.center_chunk.source_links
-            else None
-        ),
-        source_links=inference_section.center_chunk.source_links,
-        match_highlights=inference_section.center_chunk.match_highlights,
-    )
-
-
-def llm_docs_from_fetched_documents_cache(
-    fetched_documents_cache: dict[str, "FetchedDocumentCacheEntry"],
-) -> list[LlmDoc]:
-    """Convert FetchedDocumentCacheEntry objects to LlmDoc objects.
-
-    This ensures that citation numbers are properly transferred from the cache
-    entries to the LlmDoc objects, which is critical for proper citation rendering.
+    Includes project ownership and persona access validation.
 
     Args:
-        fetched_documents_cache: Dictionary mapping document IDs to FetchedDocumentCacheEntry
+        chat_session_request: The request containing persona_id, description, and project_id
+        user: The user creating the session. Anonymous users are represented as a
+            User with is_anonymous=True (never None); the access-check helpers
+            handle that case. A real User is required so the persona access check
+            always runs — do not introduce a None-tolerant caller.
+        db_session: The database session
 
     Returns:
-        List of LlmDoc objects with properly set document_citation_number
+        The newly created ChatSession
+
+    Raises:
+        ValueError: If user lacks access to the specified project or persona
+        Exception: If the persona is invalid
     """
-    llm_docs = []
-    for cache_value in fetched_documents_cache.values():
-        llm_doc = llm_doc_from_inference_section(cache_value.inference_section)
-        llm_doc.document_citation_number = cache_value.document_citation_number
-        llm_docs.append(llm_doc)
-    return llm_docs
+    project_id = chat_session_request.project_id
+    if project_id:
+        if not check_project_ownership(project_id, user.id, db_session):
+            raise ValueError("User does not have access to project")
+
+    persona_id = chat_session_request.persona_id
+    require_api_key_session(db_session, user, persona_id, project_id)
+    if persona_id != DEFAULT_PERSONA_ID:
+        if not user_can_access_persona(
+            db_session=db_session,
+            persona_id=persona_id,
+            user=user,
+            get_editable=False,
+        ):
+            raise ValueError("User does not have access to persona")
+
+    # Pinned at creation so a later setting change cannot alter a live session.
+    # Availability decides server-side, never the client flag. A refusal
+    # errors: degrading would silently persist a believed-incognito chat.
+    # The capability is checked first so a deployment that cannot hold the
+    # context says so, rather than reporting it as a permission the admin
+    # could grant.
+    incognito_mode: IncognitoRecordMode | None = None
+    if chat_session_request.incognito:
+        if not incognito_context_available():
+            raise OnyxError(
+                OnyxErrorCode.DEPLOYMENT_UNSUPPORTED,
+                "Incognito chat is not supported on this deployment.",
+            )
+        if not incognito_allowed_for_user(user, db_session, cached=False):
+            raise OnyxError(
+                OnyxErrorCode.UNAUTHORIZED,
+                "Incognito chat is not enabled for this user.",
+            )
+        incognito_mode = resolve_incognito_record_mode()
+
+    # A caller-supplied title is conversation-derived, so a content-free
+    # session stores none of it.
+    description = (
+        chat_session_request.description or ""
+        if record_mode_persists_content(incognito_mode)
+        else ""
+    )
+
+    chat_session = create_chat_session(
+        db_session=db_session,
+        description=description,
+        user_id=user.id,
+        persona_id=chat_session_request.persona_id,
+        project_id=chat_session_request.project_id,
+        incognito_record_mode=incognito_mode,
+        session_id=(
+            chat_session_request.incognito_session_id if incognito_mode else None
+        ),
+    )
+    return chat_session
 
 
-def saved_search_docs_from_llm_docs(
-    llm_docs: list[LlmDoc] | None,
-) -> list[SavedSearchDoc]:
-    """Convert LlmDoc objects to SavedSearchDoc format."""
-    if not llm_docs:
+def convert_chat_history_basic(
+    chat_history: list[ChatMessage],
+    token_counter: Callable[[str], int],
+    max_individual_message_tokens: int | None = None,
+    max_total_tokens: int | None = None,
+) -> list[Message]:
+    """Read user and assistant text, keeping the latest messages within the token budget."""
+    if max_total_tokens is not None and max_total_tokens <= 0:
         return []
 
-    search_docs = []
-    for i, llm_doc in enumerate(llm_docs):
-        # Convert LlmDoc to SearchDoc format
-        # Note: Some fields need default values as they're not in LlmDoc
-        search_doc = SearchDoc(
-            document_id=llm_doc.document_id,
-            chunk_ind=0,  # Default value as LlmDoc doesn't have chunk index
-            semantic_identifier=llm_doc.semantic_identifier,
-            link=llm_doc.link,
-            blurb=llm_doc.blurb,
-            source_type=llm_doc.source_type,
-            boost=0,  # Default value
-            hidden=False,  # Default value
-            metadata=llm_doc.metadata,
-            score=None,  # Will be set by SavedSearchDoc
-            match_highlights=llm_doc.match_highlights or [],
-            updated_at=llm_doc.updated_at,
-            primary_owners=None,  # Default value
-            secondary_owners=None,  # Default value
-            is_internet=False,  # Default value
-        )
+    # Convert only the core USER/ASSISTANT messages; omit files and tool calls.
+    converted: list[Message] = []
+    for chat_message in chat_history:
+        if chat_message.message_type not in (MessageType.USER, MessageType.ASSISTANT):
+            continue
 
-        # Convert SearchDoc to SavedSearchDoc
-        saved_search_doc = SavedSearchDoc.from_search_doc(search_doc, db_doc_id=0)
-        search_docs.append(saved_search_doc)
+        message = chat_message.message
+        token_count = chat_message.token_count
+        if token_count is None:
+            token_count = token_counter(message)
 
-    return search_docs
-
-
-def combine_message_thread(
-    messages: list[ThreadMessage],
-    max_tokens: int | None,
-    llm_tokenizer: BaseTokenizer,
-) -> str:
-    """Used to create a single combined message context from threads"""
-    if not messages:
-        return ""
-
-    message_strs: list[str] = []
-    total_token_count = 0
-
-    for message in reversed(messages):
-        if message.role == MessageType.USER:
-            role_str = message.role.value.upper()
-            if message.sender:
-                role_str += " " + message.sender
-            else:
-                # Since other messages might have the user identifying information
-                # better to use Unknown for symmetry
-                role_str += " Unknown"
-        else:
-            role_str = message.role.value.upper()
-
-        msg_str = f"{role_str}:\n{message.message}"
-        message_token_count = len(llm_tokenizer.encode(msg_str))
-
+        # Drop any single message that would dominate the context window.
         if (
-            max_tokens is not None
-            and total_token_count + message_token_count > max_tokens
+            max_individual_message_tokens is not None
+            and token_count > max_individual_message_tokens
         ):
-            break
+            continue
 
-        message_strs.insert(0, msg_str)
-        total_token_count += message_token_count
-
-    return "\n\n".join(message_strs)
-
-
-def create_chat_chain(
-    chat_session_id: UUID,
-    db_session: Session,
-    prefetch_tool_calls: bool = True,
-    # Optional id at which we finish processing
-    stop_at_message_id: int | None = None,
-) -> tuple[ChatMessage, list[ChatMessage]]:
-    """Build the linear chain of messages without including the root message"""
-    mainline_messages: list[ChatMessage] = []
-
-    all_chat_messages = get_chat_messages_by_session(
-        chat_session_id=chat_session_id,
-        user_id=None,
-        db_session=db_session,
-        skip_permission_check=True,
-        prefetch_tool_calls=prefetch_tool_calls,
-    )
-    id_to_msg = {msg.id: msg for msg in all_chat_messages}
-
-    if not all_chat_messages:
-        raise RuntimeError("No messages in Chat Session")
-
-    root_message = all_chat_messages[0]
-    if root_message.parent_message is not None:
-        raise RuntimeError(
-            "Invalid root message, unable to fetch valid chat message sequence"
-        )
-
-    current_message: ChatMessage | None = root_message
-    previous_message: ChatMessage | None = None
-    while current_message is not None:
-        child_msg = current_message.latest_child_message
-
-        # Break if at the end of the chain
-        # or have reached the `final_id` of the submitted message
-        if not child_msg or (
-            stop_at_message_id and current_message.id == stop_at_message_id
-        ):
-            break
-        current_message = id_to_msg.get(child_msg)
-
-        if current_message is None:
-            raise RuntimeError(
-                "Invalid message chain,"
-                "could not find next message in the same session"
+        converted.append(
+            UserMessage(
+                content=message, metadata=PromptMetadata(token_count=token_count)
             )
+            if chat_message.message_type == MessageType.USER
+            else AssistantMessage(
+                content=[TextContent(text=message)],
+                metadata=PromptMetadata(token_count=token_count),
+            )
+        )
 
-        if (
-            current_message.message_type == MessageType.ASSISTANT
-            and previous_message is not None
-            and previous_message.message_type == MessageType.ASSISTANT
-            and mainline_messages
-        ):
-            if current_message.refined_answer_improvement:
-                mainline_messages[-1] = current_message
-        else:
-            mainline_messages.append(current_message)
+    if max_total_tokens is None:
+        return converted
 
-        previous_message = current_message
-
-    if not mainline_messages:
-        raise RuntimeError("Could not trace chat message history")
-
-    return mainline_messages[-1], mainline_messages[:-1]
-
-
-def combine_message_chain(
-    messages: list[ChatMessage] | list[PreviousMessage],
-    token_limit: int,
-    msg_limit: int | None = None,
-) -> str:
-    """Used for secondary LLM flows that require the chat history,"""
-    message_strs: list[str] = []
-    total_token_count = 0
-
-    if msg_limit is not None:
-        messages = messages[-msg_limit:]
-
-    for message in cast(list[ChatMessage] | list[PreviousMessage], reversed(messages)):
-        message_token_count = message.token_count
-
-        if total_token_count + message_token_count > token_limit:
+    trimmed_reversed: list[Message] = []
+    total_tokens = 0
+    for msg in reversed(converted):
+        if total_tokens + count_message_tokens(msg, token_counter) > max_total_tokens:
             break
+        trimmed_reversed.append(msg)
+        total_tokens += count_message_tokens(msg, token_counter)
 
-        role = message.message_type.value.upper()
-        message_strs.insert(0, f"{role}:\n{message.message}")
-        total_token_count += message_token_count
-
-    return "\n\n".join(message_strs)
+    return list(reversed(trimmed_reversed))
 
 
-def reorganize_citations(
-    answer: str, citations: list[CitationInfo]
-) -> tuple[str, list[CitationInfo]]:
-    """For a complete, citation-aware response, we want to reorganize the citations so that
-    they are in the order of the documents that were used in the response. This just looks nicer / avoids
-    confusion ("Why is there [7] when only 2 documents are cited?")."""
-
-    # Regular expression to find all instances of [[x]](LINK)
-    pattern = r"\[\[(.*?)\]\]\((.*?)\)"
-
-    all_citation_matches = re.findall(pattern, answer)
-
-    new_citation_info: dict[int, CitationInfo] = {}
-    for citation_match in all_citation_matches:
-        try:
-            citation_num = int(citation_match[0])
-            if citation_num in new_citation_info:
+def _build_tool_call_response_history_message(
+    tool_name: str,
+    generated_images: list[dict[str, JsonValue]] | None,
+    tool_call_response: str | None,
+) -> str:
+    if tool_name == IMAGE_GENERATION_TOOL_NAME and generated_images:
+        llm_image_context: list[dict[str, str]] = []
+        for image in generated_images:
+            file_id = image.get("file_id")
+            revised_prompt = image.get("revised_prompt")
+            if not isinstance(file_id, str):
+                logger.warning("Skipping stored generated image without a file ID")
                 continue
 
-            matching_citation = next(
-                iter([c for c in citations if c.citation_num == int(citation_num)]),
-                None,
+            llm_image_context.append(
+                ImageResult(
+                    file_id=file_id,
+                    revised_prompt=(
+                        revised_prompt if isinstance(revised_prompt, str) else ""
+                    ),
+                ).model_dump()
             )
-            if matching_citation is None:
-                continue
 
-            new_citation_info[citation_num] = CitationInfo(
-                citation_num=len(new_citation_info) + 1,
-                document_id=matching_citation.document_id,
-            )
-        except Exception:
-            pass
+        if llm_image_context:
+            return json.dumps(llm_image_context)
 
-    # Function to replace citations with their new number
-    def slack_link_format(match: re.Match) -> str:
-        link_text = match.group(1)
-        try:
-            citation_num = int(link_text)
-            if citation_num in new_citation_info:
-                link_text = new_citation_info[citation_num].citation_num
-        except Exception:
-            pass
+    if tool_call_response:
+        return tool_call_response
 
-        link_url = match.group(2)
-        return f"[[{link_text}]]({link_url})"
-
-    # Substitute all matches in the input text
-    new_answer = re.sub(pattern, slack_link_format, answer)
-
-    # if any citations weren't parsable, just add them back to be safe
-    for citation in citations:
-        if citation.citation_num not in new_citation_info:
-            new_citation_info[citation.citation_num] = citation
-
-    return new_answer, list(new_citation_info.values())
+    return TOOL_CALL_RESPONSE_CROSS_MESSAGE
 
 
-def build_citation_map_from_infos(
-    citations_list: list[CitationInfo], db_docs: list[DbSearchDoc]
-) -> dict[int, int]:
-    """Translate a list of streaming CitationInfo objects into a mapping of
-    citation number -> saved search doc DB id.
-
-    Always cites the first instance of a document_id and assumes db_docs are
-    ordered as shown to the user (display order).
-    """
-    doc_id_to_saved_doc_id_map: dict[str, int] = {}
-    for db_doc in db_docs:
-        if db_doc.document_id not in doc_id_to_saved_doc_id_map:
-            doc_id_to_saved_doc_id_map[db_doc.document_id] = db_doc.id
-
-    citation_to_saved_doc_id_map: dict[int, int] = {}
-    for citation in citations_list:
-        if citation.citation_num not in citation_to_saved_doc_id_map:
-            saved_id = doc_id_to_saved_doc_id_map.get(citation.document_id)
-            if saved_id is not None:
-                citation_to_saved_doc_id_map[citation.citation_num] = saved_id
-
-    return citation_to_saved_doc_id_map
-
-
-def build_citation_map_from_numbers(
-    cited_numbers: list[int] | set[int], db_docs: list[DbSearchDoc]
-) -> dict[int, int]:
-    """Translate parsed citation numbers (e.g., from [[n]]) into a mapping of
-    citation number -> saved search doc DB id by positional index.
-    """
-    citation_to_saved_doc_id_map: dict[int, int] = {}
-    for num in sorted(set(cited_numbers)):
-        idx = num - 1
-        if 0 <= idx < len(db_docs):
-            citation_to_saved_doc_id_map[num] = db_docs[idx].id
-
-    return citation_to_saved_doc_id_map
-
-
-def extract_headers(
-    headers: dict[str, str] | Headers, pass_through_headers: list[str] | None
-) -> dict[str, str]:
-    """
-    Extract headers specified in pass_through_headers from input headers.
-    Handles both dict and FastAPI Headers objects, accounting for lowercase keys.
-
-    Args:
-        headers: Input headers as dict or Headers object.
-
-    Returns:
-        dict: Filtered headers based on pass_through_headers.
-    """
-    if not pass_through_headers:
-        return {}
-
-    extracted_headers: dict[str, str] = {}
-    for key in pass_through_headers:
-        if key in headers:
-            extracted_headers[key] = headers[key]
-        else:
-            # fastapi makes all header keys lowercase, handling that here
-            lowercase_key = key.lower()
-            if lowercase_key in headers:
-                extracted_headers[lowercase_key] = headers[lowercase_key]
-    return extracted_headers
-
-
-def create_temporary_persona(
-    persona_config: PersonaOverrideConfig, db_session: Session, user: User | None = None
-) -> Persona:
-    if not is_user_admin(user):
-        raise HTTPException(
-            status_code=403,
-            detail="User is not authorized to create a persona in one shot queries",
-        )
-
-    """Create a temporary Persona object from the provided configuration."""
-    persona = Persona(
-        name=persona_config.name,
-        description=persona_config.description,
-        num_chunks=persona_config.num_chunks,
-        llm_relevance_filter=persona_config.llm_relevance_filter,
-        llm_filter_extraction=persona_config.llm_filter_extraction,
-        recency_bias=persona_config.recency_bias,
-        llm_model_provider_override=persona_config.llm_model_provider_override,
-        llm_model_version_override=persona_config.llm_model_version_override,
+def _legacy_tool_messages(
+    message: ChatMessage,
+    tool_names: dict[int, str],
+    token_counter: Callable[[str], int],
+) -> list[Message]:
+    """Reconstruct tool steps for responses saved without response items."""
+    messages: list[Message] = []
+    # Saved call order; a call that no tool row ran has no tool_id.
+    calls = sorted(
+        message.tool_calls or [],
+        key=lambda call: (call.turn_number, call.tab_index, call.id),
     )
-
-    if persona_config.prompts:
-        # Use the first prompt from the override config for embedded prompt fields
-        first_prompt = persona_config.prompts[0]
-        persona.system_prompt = first_prompt.system_prompt
-        persona.task_prompt = first_prompt.task_prompt
-        persona.datetime_aware = first_prompt.datetime_aware
-
-    persona.tools = []
-    if persona_config.custom_tools_openapi:
-        for schema in persona_config.custom_tools_openapi:
-            tools = cast(
-                list[Tool],
-                build_custom_tools_from_openapi_schema_and_headers(
-                    tool_id=0,  # dummy tool id
-                    openapi_schema=schema,
+    for turn_number, turn in groupby(calls, key=lambda call: call.turn_number):
+        records = list(turn)
+        tool_calls = [
+            AgentToolCall(
+                id=call.tool_call_id,
+                name=tool_names.get(call.tool_id, "unknown"),
+                arguments=call.tool_call_arguments or {},
+            )
+            for call in records
+        ]
+        messages.append(
+            AssistantMessage(
+                id=f"chat:{message.id}:step:{turn_number}",
+                content=[TextContent(text=""), *tool_calls],
+                metadata=PromptMetadata(
+                    token_count=sum(
+                        token_counter(json.dumps(call.arguments)) for call in tool_calls
+                    )
                 ),
             )
-            persona.tools.extend(tools)
-
-    if persona_config.tools:
-        tool_ids = [tool.id for tool in persona_config.tools]
-        persona.tools.extend(
-            fetch_existing_tools(db_session=db_session, tool_ids=tool_ids)
         )
+        for call in records:
+            text = _build_tool_call_response_history_message(
+                tool_name=tool_names.get(call.tool_id, "unknown"),
+                generated_images=call.generated_images,
+                tool_call_response=call.tool_call_response,
+            )
+            messages.append(
+                ToolResultMessage(
+                    id=f"chat:{message.id}:step:{turn_number}:result:{call.tool_call_id}",
+                    content=text,
+                    tool_call_id=call.tool_call_id,
+                    tool_name=tool_names.get(call.tool_id, "unknown"),
+                    metadata=PromptMetadata(token_count=token_counter(text)),
+                )
+            )
+    return messages
 
-    if persona_config.tool_ids:
-        persona.tools.extend(
-            fetch_existing_tools(
-                db_session=db_session, tool_ids=persona_config.tool_ids
+
+def capture_chat_history(
+    messages: list[ChatMessage],
+    tool_names: dict[int, str],
+    token_counter: Callable[[str], int],
+    checkpoint: CompactionCheckpoint | None = None,
+) -> list[ChatHistoryMessage]:
+    """Copy replay data while ORM relationships are available; the caller owns the session.
+
+    A question's saved skill messages are read here; `load_message_branch`
+    loads them with the branch."""
+    history: list[ChatHistoryMessage] = []
+    for message in messages:
+        response_messages: list[Message] = []
+        if message.message_type == MessageType.ASSISTANT:
+            if message.response_status is not None and record_mode_persists_content(
+                message.chat_session.incognito_record_mode
+            ):
+                response_messages = messages_for_model(
+                    messages_from_steps(read_response_steps(message))
+                )
+                restore_response_sources(
+                    response_messages,
+                    {
+                        document.document_id: translate_db_search_doc_to_saved_search_doc(
+                            document
+                        )
+                        for document in message.search_docs
+                    },
+                    {
+                        item.id: read_message_rendering(item.rendering)
+                        for item in message.response_items
+                        if item.rendering is not None
+                    },
+                )
+            else:
+                response_messages = _legacy_tool_messages(
+                    message, tool_names, token_counter
+                )
+                response_messages.append(
+                    AssistantMessage(
+                        id=f"chat:{message.id}",
+                        content=[TextContent(text=message.message)],
+                        metadata=PromptMetadata(token_count=message.token_count),
+                    )
+                )
+        history.append(
+            ChatHistoryMessage(
+                id=message.id,
+                message_type=message.message_type,
+                message=message.message,
+                token_count=message.token_count,
+                files=message.files or [],
+                is_clarification=message.is_clarification,
+                # A row that keeps no conversation content keeps no skill
+                # messages; temporary history holds them.
+                skill_messages=mention_messages(
+                    f"chat:{message.id}", message.mentions, message.skill_messages
+                )
+                if message.mentions
+                and record_mode_persists_content(
+                    message.chat_session.incognito_record_mode
+                )
+                else [],
+                response_messages=response_messages,
             )
         )
+    if checkpoint is not None:
+        for message in reversed(history):
+            if message.message_type == MessageType.ASSISTANT:
+                message.checkpoint = checkpoint
+                break
+    return history
 
-    fetched_docs = fetch_existing_doc_sets(
-        db_session=db_session, doc_ids=persona_config.document_set_ids
+
+def convert_chat_history(
+    chat_history: list[ChatHistoryMessage],
+    files: list[ChatLoadedFile],
+    vm_paths: Mapping[str, str],
+) -> ChatHistoryResult:
+    """Load canonical assistant output and attach user files to message history.
+    `vm_paths`: the sandbox path of each attachment, by file ID, in a turn
+    with a sandbox; the file's message names it, and images get a message
+    that names theirs."""
+    messages: list[Message] = []
+    all_injected_file_metadata: dict[str, FileToolMetadata] = {}
+    input_start = 0
+
+    file_map = {str(f.file_id): f for f in files}
+
+    for chat_message in chat_history:
+        if chat_message.message_type == MessageType.USER:
+            input_start = len(messages)
+            text_files: list[tuple[ChatLoadedFile, FileDescriptor]] = []
+            image_files: list[ChatLoadedFile] = []
+
+            if chat_message.files:
+                for file_descriptor in chat_message.files:
+                    file_id = file_descriptor["id"]
+                    loaded_file = file_map.get(file_id)
+                    if loaded_file:
+                        if loaded_file.file_type == ChatFileType.IMAGE:
+                            image_files.append(loaded_file)
+                        else:
+                            text_files.append((loaded_file, file_descriptor))
+
+            # Add text files as separate messages before the user message.
+            # Each message is tagged with ``file_id`` so that forgotten files
+            # can be detected after context-window truncation.
+            for text_file, fd in text_files:
+                tool_id = fd.get("user_file_id") or text_file.file_id
+                filename = text_file.filename or "unknown"
+                ctx = build_file_context(
+                    tool_file_id=tool_id,
+                    filename=filename,
+                    file_type=text_file.file_type,
+                    content_text=text_file.content_text,
+                    token_count=text_file.token_count,
+                    content_pending=text_file.content_pending,
+                    indexed=text_file.indexed,
+                    vm_path=vm_paths.get(fd["id"]),
+                )
+                ctx.message.id = f"chat:{chat_message.id}:file:{fd['id']}"
+                messages.append(ctx.message)
+                all_injected_file_metadata[tool_id] = ctx.tool_metadata
+
+            image_paths = [
+                f"Image: {image.filename or 'unknown'}\nIn the VM: {vm_paths[image.file_id]}"
+                for image in image_files
+                if image.file_id in vm_paths
+            ]
+            if image_paths:
+                text = "\n\n".join(image_paths)
+                messages.append(
+                    UserMessage(
+                        id=f"chat:{chat_message.id}:images",
+                        content=text,
+                        metadata=PromptMetadata(
+                            token_count=max(1, len(text) // APPROX_CHARS_PER_TOKEN)
+                        ),
+                    )
+                )
+
+            image_token_count = (
+                sum(img.token_count for img in image_files) if image_files else 0
+            )
+
+            messages.append(
+                UserMessage(
+                    id=f"chat:{chat_message.id}",
+                    content=chat_message.message,
+                    metadata=PromptMetadata(
+                        token_count=chat_message.token_count + image_token_count,
+                        image_files=image_files or None,
+                        image_token_count=image_token_count,
+                    ),
+                )
+            )
+            messages.extend(chat_message.skill_messages)
+
+        elif chat_message.message_type == MessageType.ASSISTANT:
+            messages.extend(chat_message.response_messages)
+        elif chat_message.message_type == MessageType.AGENT_RESULTS:
+            input_start = len(messages)
+        else:
+            raise ValueError(
+                f"Invalid message type when constructing simple history: {chat_message.message_type}"
+            )
+
+    return ChatHistoryResult(
+        messages=messages,
+        input_start=input_start,
+        all_injected_file_metadata=all_injected_file_metadata,
     )
-    persona.document_sets = fetched_docs
-
-    return persona
-
-
-def process_kg_commands(
-    message: str, persona_name: str, tenant_id: str, db_session: Session
-) -> None:
-    # Temporarily, until we have a draft UI for the KG Operations/Management
-    # TODO: move to api endpoint once we get frontend
-    if not persona_name.startswith(TMP_DRALPHA_PERSONA_NAME):
-        return
-
-    kg_config_settings = get_kg_config_settings()
-    if not is_kg_config_settings_enabled_valid(kg_config_settings):
-        return
-
-    # get Vespa index
-    search_settings = get_current_search_settings(db_session)
-    index_str = search_settings.index_name
-
-    if message == "kg_p":
-        success = try_creating_kg_processing_task(tenant_id)
-        if success:
-            raise KGException("KG processing scheduled")
-        else:
-            raise KGException(
-                "Cannot schedule another KG processing if one is already running "
-                "or there are no documents to process"
-            )
-
-    elif message.startswith("kg_rs_source"):
-        msg_split = [x for x in message.split(":")]
-        if len(msg_split) > 2:
-            raise KGException("Invalid format for a source reset command")
-        elif len(msg_split) == 2:
-            source_name = msg_split[1].strip()
-        elif len(msg_split) == 1:
-            source_name = None
-        else:
-            raise KGException("Invalid format for a source reset command")
-
-        success = try_creating_kg_source_reset_task(tenant_id, source_name, index_str)
-        if success:
-            source_name = source_name or "all"
-            raise KGException(f"KG index reset for source '{source_name}' scheduled")
-        else:
-            raise KGException("Cannot reset index while KG processing is running")
-
-    elif message == "kg_setup":
-        populate_missing_default_entity_types__commit(db_session=db_session)
-        raise KGException("KG setup done")

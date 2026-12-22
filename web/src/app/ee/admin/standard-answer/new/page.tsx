@@ -1,40 +1,49 @@
-import { AdminPageTitle } from "@/components/admin/Title";
+"use client";
+
+import { useTranslations } from "next-intl";
 import { StandardAnswerCreationForm } from "@/app/ee/admin/standard-answer/StandardAnswerCreationForm";
-import { fetchSS } from "@/lib/utilsSS";
+import { useStandardAnswerCategories } from "@/app/ee/admin/standard-answer/hooks";
 import { ErrorCallout } from "@/components/ErrorCallout";
-import { BackButton } from "@/components/BackButton";
-import { ClipboardIcon } from "@/components/icons/icons";
-import { StandardAnswerCategory } from "@/lib/types";
+import { SettingsLayouts } from "@opal/layouts";
+import { ADMIN_ROUTES } from "@/lib/admin-routes";
 
-async function Page() {
-  const standardAnswerCategoriesResponse = await fetchSS(
-    "/manage/admin/standard-answer/category"
-  );
+const route = ADMIN_ROUTES.STANDARD_ANSWERS;
 
-  if (!standardAnswerCategoriesResponse.ok) {
+function Body() {
+  const t = useTranslations("admin.standardAnswers");
+  const { data: standardAnswerCategories, error } =
+    useStandardAnswerCategories();
+
+  if (error || !standardAnswerCategories) {
     return (
       <ErrorCallout
-        errorTitle="Something went wrong :("
-        errorMsg={`Failed to fetch standard answer categories - ${await standardAnswerCategoriesResponse.text()}`}
+        errorTitle={t("errors.genericTitle.title")}
+        errorMsg={t("errors.fetchCategoriesFailed.message")}
       />
     );
   }
-  const standardAnswerCategories =
-    (await standardAnswerCategoriesResponse.json()) as StandardAnswerCategory[];
 
   return (
-    <div className="container mx-auto">
-      <BackButton />
-      <AdminPageTitle
-        title="New Standard Answer"
-        icon={<ClipboardIcon size={32} />}
-      />
-
-      <StandardAnswerCreationForm
-        standardAnswerCategories={standardAnswerCategories}
-      />
-    </div>
+    <StandardAnswerCreationForm
+      standardAnswerCategories={standardAnswerCategories}
+    />
   );
 }
 
-export default Page;
+export default function Page() {
+  const t = useTranslations("admin.standardAnswers");
+  const { isLoading } = useStandardAnswerCategories();
+  return (
+    <SettingsLayouts.Root loading={isLoading}>
+      <SettingsLayouts.Header
+        icon={route.icon}
+        title={t("newStandardAnswer.label")}
+        cancel
+        divider
+      />
+      <SettingsLayouts.Body>
+        <Body />
+      </SettingsLayouts.Body>
+    </SettingsLayouts.Root>
+  );
+}

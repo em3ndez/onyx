@@ -2,27 +2,30 @@ import os
 import time
 import uuid
 from collections.abc import Generator
-from concurrent.futures import as_completed
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import AbstractContextManager
 from io import BytesIO
-from typing import Any
-from typing import cast
-from typing import Dict
-from typing import List
-from typing import Tuple
-from typing import TypedDict
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple, TypedDict, cast
 from unittest.mock import patch
 
 import pytest
 from botocore.exceptions import ClientError
+from sqlalchemy import event
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from onyx.configs.constants import FileOrigin
 from onyx.db.engine.sql_engine import get_session_with_current_tenant
-from onyx.file_store.file_store import S3BackedFileStore
+from onyx.file_store.file_store import S3BackedFileStore, record_uploaded_object
 from onyx.utils.logger import setup_logger
+from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
 from shared_configs.contextvars import CURRENT_TENANT_ID_CONTEXTVAR
-from tests.external_dependency_unit.constants import TEST_TENANT_ID
+from tests.external_dependency_unit.file_store.legacy_store_helpers import (
+    object_exists,
+)
+
+if TYPE_CHECKING:
+    from mypy_boto3_s3.type_defs import ObjectIdentifierTypeDef
 
 logger = setup_logger()
 
@@ -31,7 +34,6 @@ TEST_BUCKET_NAME: str = "onyx-file-store-tests"
 TEST_FILE_PREFIX: str = "test-files"
 
 
-# Type definitions for test data
 class BackendConfig(TypedDict):
     endpoint_url: str | None
     access_key: str
@@ -57,16 +59,13 @@ class WorkerResult(TypedDict):
 
 def _get_all_backend_configs() -> List[BackendConfig]:
     """Get configurations for all available backends"""
-    from onyx.configs.app_configs import (
-        S3_ENDPOINT_URL,
-        S3_AWS_ACCESS_KEY_ID,
-        S3_AWS_SECRET_ACCESS_KEY,
-        AWS_REGION_NAME,
-    )
+    from onyx.configs.app_configs import AWS_REGION_NAME, S3_ENDPOINT_URL
+
+    s3_aws_access_key_id = os.environ.get("S3_AWS_ACCESS_KEY_ID_FOR_TEST")
+    s3_aws_secret_access_key = os.environ.get("S3_AWS_SECRET_ACCESS_KEY_FOR_TEST")
 
     configs: List[BackendConfig] = []
 
-    # MinIO configuration (if endpoint is configured)
     if S3_ENDPOINT_URL:
         minio_access_key = "minioadmin"
         minio_secret_key = "minioadmin"
@@ -81,13 +80,12 @@ def _get_all_backend_configs() -> List[BackendConfig]:
             }
         )
 
-    # AWS S3 configuration (if credentials are available)
-    elif S3_AWS_ACCESS_KEY_ID and S3_AWS_SECRET_ACCESS_KEY:
+    if s3_aws_access_key_id and s3_aws_secret_access_key:
         configs.append(
             {
                 "endpoint_url": None,
-                "access_key": S3_AWS_ACCESS_KEY_ID,
-                "secret_key": S3_AWS_SECRET_ACCESS_KEY,
+                "access_key": s3_aws_access_key_id,
+                "secret_key": s3_aws_secret_access_key,
                 "region": AWS_REGION_NAME or "us-east-2",
                 "verify_ssl": True,
                 "backend_name": "AWS S3",
@@ -96,7 +94,8 @@ def _get_all_backend_configs() -> List[BackendConfig]:
 
     if not configs:
         pytest.skip(
-            "No backend configurations available - set MinIO or AWS S3 credentials"
+            "No backend configurations available - set MinIO or AWS S3 credentials",
+            allow_module_level=True,
         )
 
     return configs
@@ -108,12 +107,13 @@ def _get_all_backend_configs() -> List[BackendConfig]:
     ids=lambda config: config["backend_name"],
 )
 def file_store(
-    request: pytest.FixtureRequest, db_session: Session, tenant_context: None
+    request: pytest.FixtureRequest,
+    db_session: Session,  # noqa: ARG001
+    tenant_context: None,  # noqa: ARG001
 ) -> Generator[S3BackedFileStore, None, None]:
     """Create an S3BackedFileStore instance for testing with parametrized backend"""
     backend_config: BackendConfig = request.param
 
-    # Create S3BackedFileStore with backend-specific configuration
     store = S3BackedFileStore(
         bucket_name=TEST_BUCKET_NAME,
         aws_access_key_id=backend_config["access_key"],
@@ -127,12 +127,13 @@ def file_store(
     # Initialize the store and ensure bucket exists
     store.initialize()
     logger.info(
-        f"Successfully initialized {backend_config['backend_name']} file store with bucket {TEST_BUCKET_NAME}"
+        "Successfully initialized %s file store with bucket %s",
+        backend_config["backend_name"],
+        TEST_BUCKET_NAME,
     )
 
     yield store
 
-    # Cleanup: Remove all test files from the bucket (including tenant-prefixed files)
     try:
         s3_client = store._get_s3_client()
         actual_bucket_name = store._get_bucket_name()
@@ -143,15 +144,20 @@ def file_store(
         )
 
         if "Contents" in response:
-            objects_to_delete = [{"Key": obj["Key"]} for obj in response["Contents"]]
+            objects_to_delete: list["ObjectIdentifierTypeDef"] = [
+                {"Key": obj["Key"]} for obj in response["Contents"]
+            ]
             s3_client.delete_objects(
-                Bucket=actual_bucket_name, Delete={"Objects": objects_to_delete}  # type: ignore[typeddict-item]
+                Bucket=actual_bucket_name,
+                Delete={"Objects": objects_to_delete},
             )
             logger.info(
-                f"Cleaned up {len(objects_to_delete)} test objects from {backend_config['backend_name']}"
+                "Cleaned up %s test objects from %s",
+                len(objects_to_delete),
+                backend_config["backend_name"],
             )
     except Exception as e:
-        logger.warning(f"Failed to cleanup test objects: {e}")
+        logger.warning("Failed to cleanup test objects: %s", e)
 
 
 class TestS3BackedFileStore:
@@ -161,12 +167,10 @@ class TestS3BackedFileStore:
         """Test that the file store initializes properly"""
         # The fixture already calls initialize(), so we just verify it worked
         bucket_name = file_store._get_bucket_name()
-        assert bucket_name.startswith(TEST_BUCKET_NAME)  # Should be backend-specific
+        assert bucket_name.startswith(TEST_BUCKET_NAME)
 
-        # Verify bucket exists by trying to list objects
         s3_client = file_store._get_s3_client()
 
-        # This should not raise an exception
         s3_client.list_objects_v2(Bucket=bucket_name, MaxKeys=1)
 
     def test_save_and_read_text_file(self, file_store: S3BackedFileStore) -> None:
@@ -177,7 +181,6 @@ class TestS3BackedFileStore:
         file_type = "text/plain"
         file_origin = FileOrigin.OTHER
 
-        # Save the file
         content_io = BytesIO(content.encode("utf-8"))
         returned_file_id = file_store.save_file(
             content=content_io,
@@ -189,35 +192,67 @@ class TestS3BackedFileStore:
 
         assert returned_file_id == file_id
 
-        # Read the file back
         read_content_io = file_store.read_file(file_id)
         read_content = read_content_io.read().decode("utf-8")
 
         assert read_content == content
 
-        # Verify file record in database
         file_record = file_store.read_file_record(file_id)
         assert file_record.file_id == file_id
         assert file_record.display_name == display_name
         assert file_record.file_origin == file_origin
         assert file_record.file_type == file_type
-        assert (
-            file_record.bucket_name == file_store._get_bucket_name()
-        )  # Use actual bucket name
-        # The object key should include the tenant ID
-        expected_object_key = f"{file_store._s3_prefix}/{TEST_TENANT_ID}/{file_id}"
+        assert file_record.bucket_name == file_store._get_bucket_name()
+        expected_object_key = f"{file_store._s3_prefix}/{POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE}/{file_id}"
         assert file_record.object_key == expected_object_key
+
+    def test_change_file_id_is_metadata_only(
+        self, file_store: S3BackedFileStore
+    ) -> None:
+        """Renaming a file repoints the DB record without moving the S3 object."""
+        old_id = f"{uuid.uuid4()}.txt"
+        new_id = f"{uuid.uuid4()}.txt"
+        content = b"rename me without copying"
+
+        file_store.save_file(
+            content=BytesIO(content),
+            display_name="rename.txt",
+            file_origin=FileOrigin.OTHER,
+            file_type="text/plain",
+            file_id=old_id,
+        )
+        original_object_key = file_store.read_file_record(old_id).object_key
+
+        file_store.change_file_id(old_id, new_id)
+
+        # Old id is gone; new id resolves to the same content.
+        assert not file_store.has_file(old_id, FileOrigin.OTHER, "text/plain")
+        assert file_store.has_file(new_id, FileOrigin.OTHER, "text/plain")
+        assert file_store.read_file(new_id).read() == content
+
+        # The S3 object never moved: the new record still points at the
+        # original object key (derived from the OLD file_id), not a new one.
+        new_record = file_store.read_file_record(new_id)
+        assert new_record.object_key == original_object_key
+        assert new_record.object_key.endswith(old_id)
+
+        # And nothing was copied to the key the new file_id would derive —
+        # guards against a "copy AND repoint" regression that leaks an object.
+        with pytest.raises(ClientError) as exc_info:
+            file_store._get_s3_client().head_object(
+                Bucket=file_store._get_bucket_name(),
+                Key=file_store._get_s3_key(new_id),
+            )
+        assert exc_info.value.response["Error"]["Code"] in ("404", "NoSuchKey")
 
     def test_save_and_read_binary_file(self, file_store: S3BackedFileStore) -> None:
         """Test saving and reading a binary file"""
         file_id = f"{uuid.uuid4()}.bin"
         display_name = "Test Binary File"
-        # Create some binary content
-        content = bytes(range(256))  # 0-255 bytes
+        content = bytes(range(256))
         file_type = "application/octet-stream"
         file_origin = FileOrigin.CONNECTOR
 
-        # Save the file
         content_io = BytesIO(content)
         returned_file_id = file_store.save_file(
             content=content_io,
@@ -229,7 +264,6 @@ class TestS3BackedFileStore:
 
         assert returned_file_id == file_id
 
-        # Read the file back
         read_content_io = file_store.read_file(file_id)
         read_content = read_content_io.read()
 
@@ -249,7 +283,6 @@ class TestS3BackedFileStore:
             "size": len(content),
         }
 
-        # Save the file with metadata
         content_io = BytesIO(content.encode("utf-8"))
         returned_file_id = file_store.save_file(
             content=content_io,
@@ -262,7 +295,6 @@ class TestS3BackedFileStore:
 
         assert returned_file_id == file_id
 
-        # Verify metadata is stored in database
         file_record = file_store.read_file_record(file_id)
         assert file_record.file_metadata == metadata
 
@@ -274,14 +306,12 @@ class TestS3BackedFileStore:
         file_type = "text/plain"
         file_origin = FileOrigin.OTHER
 
-        # Initially, file should not exist
         assert not file_store.has_file(
             file_id=file_id,
             file_origin=file_origin,
             file_type=file_type,
         )
 
-        # Save the file
         content_io = BytesIO(content.encode("utf-8"))
         returned_file_id = file_store.save_file(
             content=content_io,
@@ -293,24 +323,22 @@ class TestS3BackedFileStore:
 
         assert returned_file_id == file_id
 
-        # Now file should exist
         assert file_store.has_file(
             file_id=file_id,
             file_origin=file_origin,
             file_type=file_type,
         )
 
-        # Test with wrong parameters
         assert not file_store.has_file(
             file_id=file_id,
-            file_origin=FileOrigin.CONNECTOR,  # Wrong origin
+            file_origin=FileOrigin.CONNECTOR,
             file_type=file_type,
         )
 
         assert not file_store.has_file(
             file_id=file_id,
             file_origin=file_origin,
-            file_type="application/pdf",  # Wrong type
+            file_type="application/pdf",
         )
 
     def test_read_file_with_tempfile(self, file_store: S3BackedFileStore) -> None:
@@ -321,7 +349,6 @@ class TestS3BackedFileStore:
         file_type = "text/plain"
         file_origin = FileOrigin.OTHER
 
-        # Save the file
         content_io = BytesIO(content.encode("utf-8"))
         returned_file_id = file_store.save_file(
             content=content_io,
@@ -333,10 +360,8 @@ class TestS3BackedFileStore:
 
         assert returned_file_id == file_id
 
-        # Read using temporary file
         temp_file = file_store.read_file(file_id, use_tempfile=True)
 
-        # Read content from temp file
         temp_file.seek(0)
         read_content_bytes = temp_file.read()
         if isinstance(read_content_bytes, bytes):
@@ -346,7 +371,6 @@ class TestS3BackedFileStore:
 
         assert read_content_str == content
 
-        # Clean up the temp file
         temp_file.close()
         if hasattr(temp_file, "name"):
             try:
@@ -362,7 +386,6 @@ class TestS3BackedFileStore:
         file_type = "text/plain"
         file_origin = FileOrigin.OTHER
 
-        # Save the file
         content_io = BytesIO(content.encode("utf-8"))
         returned_file_id = file_store.save_file(
             content=content_io,
@@ -374,7 +397,6 @@ class TestS3BackedFileStore:
 
         assert returned_file_id == file_id
 
-        # Verify file exists
         assert file_store.has_file(
             file_id=file_id,
             file_origin=file_origin,
@@ -384,14 +406,12 @@ class TestS3BackedFileStore:
         # Delete the file
         file_store.delete_file(file_id)
 
-        # Verify file no longer exists
         assert not file_store.has_file(
             file_id=file_id,
             file_origin=file_origin,
             file_type=file_type,
         )
 
-        # Verify trying to read deleted file raises exception
         with pytest.raises(RuntimeError, match="does not exist or was deleted"):
             file_store.read_file(file_id)
 
@@ -403,7 +423,6 @@ class TestS3BackedFileStore:
         file_type = "text/plain"
         file_origin = FileOrigin.OTHER
 
-        # Save the file
         content_io = BytesIO(content.encode("utf-8"))
         returned_file_id = file_store.save_file(
             content=content_io,
@@ -415,12 +434,10 @@ class TestS3BackedFileStore:
 
         assert returned_file_id == file_id
 
-        # Get file with mime type
         file_with_mime = file_store.get_file_with_mime_type(file_id)
 
         assert file_with_mime is not None
         assert file_with_mime.data.decode("utf-8") == content
-        # The detected mime type might be different from what we stored
         assert file_with_mime.mime_type is not None
 
     def test_file_overwrite(self, file_store: S3BackedFileStore) -> None:
@@ -432,7 +449,6 @@ class TestS3BackedFileStore:
         file_type = "text/plain"
         file_origin = FileOrigin.OTHER
 
-        # Save original file
         content_io = BytesIO(original_content.encode("utf-8"))
         returned_file_id = file_store.save_file(
             content=content_io,
@@ -444,11 +460,9 @@ class TestS3BackedFileStore:
 
         assert returned_file_id == file_id
 
-        # Verify original content
         read_content_io = file_store.read_file(file_id)
         assert read_content_io.read().decode("utf-8") == original_content
 
-        # Overwrite with new content
         new_content_io = BytesIO(new_content.encode("utf-8"))
         returned_file_id_2 = file_store.save_file(
             content=new_content_io,
@@ -460,7 +474,6 @@ class TestS3BackedFileStore:
 
         assert returned_file_id_2 == file_id
 
-        # Verify new content
         read_content_io = file_store.read_file(file_id)
         assert read_content_io.read().decode("utf-8") == new_content
 
@@ -468,13 +481,11 @@ class TestS3BackedFileStore:
         """Test handling of larger files"""
         file_id = f"{uuid.uuid4()}.bin"
         display_name = "Test Large File"
-        # Create a 1MB file
-        content_size = 1024 * 1024  # 1MB
+        content_size = 1024 * 1024
         content = b"A" * content_size
         file_type = "application/octet-stream"
         file_origin = FileOrigin.CONNECTOR
 
-        # Save the large file
         content_io = BytesIO(content)
         returned_file_id = file_store.save_file(
             content=content_io,
@@ -486,7 +497,6 @@ class TestS3BackedFileStore:
 
         assert returned_file_id == file_id
 
-        # Read the file back
         read_content_io = file_store.read_file(file_id)
         read_content = read_content_io.read()
 
@@ -505,7 +515,6 @@ class TestS3BackedFileStore:
         with pytest.raises(RuntimeError, match="does not exist or was deleted"):
             file_store.read_file_record(nonexistent_file_id)
 
-        # get_file_with_mime_type should return None for non-existent files
         result = file_store.get_file_with_mime_type(nonexistent_file_id)
         assert result is None
 
@@ -547,7 +556,6 @@ class TestS3BackedFileStore:
             },
         ]
 
-        # Save all files
         for file_data in files_data:
             content_io = BytesIO(file_data["content"].encode("utf-8"))
             returned_file_id = file_store.save_file(
@@ -559,7 +567,6 @@ class TestS3BackedFileStore:
             )
             assert returned_file_id == file_data["name"]
 
-        # Verify all files exist and have correct properties
         for file_data in files_data:
             assert file_store.has_file(
                 file_id=file_data["name"],
@@ -567,12 +574,10 @@ class TestS3BackedFileStore:
                 file_type=file_data["type"],
             )
 
-            # Read and verify content
             read_content_io = file_store.read_file(file_data["name"])
             read_content = read_content_io.read().decode("utf-8")
             assert read_content == file_data["content"]
 
-            # Verify record
             file_record = file_store.read_file_record(file_data["name"])
             assert file_record.file_origin == file_data["origin"]
             assert file_record.file_type == file_data["type"]
@@ -594,7 +599,6 @@ class TestS3BackedFileStore:
             content = f"Content for {file_id}"
             content_io = BytesIO(content.encode("utf-8"))
 
-            # Save the file
             returned_file_id = file_store.save_file(
                 content=content_io,
                 display_name=f"Display: {file_id}",
@@ -605,7 +609,6 @@ class TestS3BackedFileStore:
 
             assert returned_file_id == file_id
 
-            # Read and verify
             read_content_io = file_store.read_file(file_id)
             read_content = read_content_io.read().decode("utf-8")
             assert read_content == content
@@ -619,7 +622,6 @@ class TestS3BackedFileStore:
         # This test requires specific network configuration to simulate failures
         # It's marked as skip by default and only runs when explicitly enabled
 
-        # Mock a network error during file operations
         with patch.object(file_store, "_get_s3_client") as mock_client:
             mock_s3 = mock_client.return_value
             mock_s3.put_object.side_effect = ClientError(
@@ -663,7 +665,6 @@ class TestS3BackedFileStore:
 
             content_io = BytesIO(content.encode("utf-8"))
 
-            # This should fail and rollback the database transaction
             with pytest.raises(ClientError):
                 file_store.save_file(
                     content=content_io,
@@ -673,7 +674,6 @@ class TestS3BackedFileStore:
                     file_id=file_id,
                 )
 
-        # Verify that the database record was not created due to rollback
         with pytest.raises(RuntimeError, match="does not exist or was deleted"):
             file_store.read_file_record(file_id)
 
@@ -685,7 +685,6 @@ class TestS3BackedFileStore:
         file_type = "application/json"
         file_origin = FileOrigin.CONNECTOR
 
-        # Complex metadata that tests PostgreSQL JSONB capabilities
         complex_metadata: Dict[str, Any] = {
             "nested": {
                 "array": [1, 2, 3, {"inner": "value"}],
@@ -695,14 +694,13 @@ class TestS3BackedFileStore:
             },
             "unicode": "测试数据 🚀",
             "special_chars": "Line 1\nLine 2\t\r\nSpecial: !@#$%^&*()",
-            "large_text": "x" * 1000,  # Test large text in JSONB
+            "large_text": "x" * 1000,
             "timestamps": {
                 "created": "2024-01-01T00:00:00Z",
                 "updated": "2024-01-02T12:30:45Z",
             },
         }
 
-        # Save file with complex metadata
         content_io = BytesIO(content.encode("utf-8"))
         returned_file_id = file_store.save_file(
             content=content_io,
@@ -715,14 +713,11 @@ class TestS3BackedFileStore:
 
         assert returned_file_id == file_id
 
-        # Retrieve and verify the metadata was stored correctly
         file_record = file_store.read_file_record(file_id)
         stored_metadata = file_record.file_metadata
 
-        # Verify all metadata fields were preserved
         assert stored_metadata == complex_metadata
 
-        # Type casting for complex metadata access
         stored_metadata_dict = cast(Dict[str, Any], stored_metadata)
         nested_data = cast(Dict[str, Any], stored_metadata_dict["nested"])
         array_data = cast(List[Any], nested_data["array"])
@@ -756,11 +751,9 @@ class TestS3BackedFileStore:
 
         assert returned_file_id == file_id
 
-        # Verify initial state
         assert file_store.has_file(file_id, file_origin, file_type)
         initial_record = file_store.read_file_record(file_id)
 
-        # Now try to update but fail on S3 side
         with patch.object(file_store, "_get_s3_client") as mock_client:
             mock_s3 = mock_client.return_value
             # Let the first call (for reading/checking) succeed, but fail on put_object
@@ -777,7 +770,6 @@ class TestS3BackedFileStore:
             new_content = "Updated content that should fail"
             new_content_io = BytesIO(new_content.encode("utf-8"))
 
-            # This should fail and rollback
             with pytest.raises(ClientError):
                 file_store.save_file(
                     content=new_content_io,
@@ -787,17 +779,135 @@ class TestS3BackedFileStore:
                     file_id=file_id,
                 )
 
-        # Verify the database record is unchanged (not updated)
         current_record = file_store.read_file_record(file_id)
         assert current_record.file_id == initial_record.file_id
         assert current_record.display_name == initial_record.display_name
         assert current_record.bucket_name == initial_record.bucket_name
         assert current_record.object_key == initial_record.object_key
 
-        # Verify we can still read the original file content
         read_content_io = file_store.read_file(file_id)
         read_content = read_content_io.read().decode("utf-8")
-        assert read_content == content  # Original content, not the failed update
+        assert read_content == content
+
+    def test_failed_record_write_deletes_the_object(
+        self, file_store: S3BackedFileStore
+    ) -> None:
+        file_id = f"{uuid.uuid4()}.txt"
+        s3_key = file_store._get_s3_key(file_id)
+
+        # Postgres rejects NUL characters in text, so the record write fails.
+        with pytest.raises(ValueError, match="NUL"):
+            file_store.save_file(
+                content=BytesIO(b"never recorded"),
+                display_name="bad\x00name",
+                file_origin=FileOrigin.OTHER,
+                file_type="text/plain",
+                file_id=file_id,
+            )
+
+        with pytest.raises(RuntimeError, match="does not exist or was deleted"):
+            file_store.read_file_record(file_id)
+        assert not object_exists(
+            file_store._get_s3_client(), s3_key, file_store._get_bucket_name()
+        )
+
+    def test_failed_commit_deletes_the_object(
+        self, file_store: S3BackedFileStore, db_session: Session
+    ) -> None:
+        file_id = f"{uuid.uuid4()}.txt"
+        s3_key = file_store._get_s3_key(file_id)
+        commit_error = OperationalError("COMMIT", {}, Exception("connection lost"))
+
+        with patch.object(db_session, "commit", side_effect=commit_error):
+            with pytest.raises(OperationalError) as raised:
+                file_store.save_file(
+                    content=BytesIO(b"never committed"),
+                    display_name="commit-fails.txt",
+                    file_origin=FileOrigin.OTHER,
+                    file_type="text/plain",
+                    file_id=file_id,
+                    db_session=db_session,
+                )
+        db_session.rollback()
+
+        assert raised.value is commit_error
+        with pytest.raises(RuntimeError, match="does not exist or was deleted"):
+            file_store.read_file_record(file_id)
+        assert not object_exists(
+            file_store._get_s3_client(), s3_key, file_store._get_bucket_name()
+        )
+
+    def test_failed_cleanup_still_raises_the_record_error(
+        self, file_store: S3BackedFileStore
+    ) -> None:
+        s3_client = file_store._get_s3_client()
+        cleanup_error = ClientError({"Error": {"Code": "500"}}, "DeleteObject")
+
+        with patch.object(
+            s3_client, "delete_object", side_effect=cleanup_error
+        ) as delete_object:
+            with pytest.raises(ValueError, match="NUL"):
+                file_store.save_file(
+                    content=BytesIO(b"cleanup fails"),
+                    display_name="bad\x00name",
+                    file_origin=FileOrigin.OTHER,
+                    file_type="text/plain",
+                    file_id=f"{uuid.uuid4()}.txt",
+                )
+
+        delete_object.assert_called_once()
+
+    def test_failed_overwrite_keeps_the_recorded_object(
+        self, file_store: S3BackedFileStore
+    ) -> None:
+        """Guards against a cleanup that deletes the object unconditionally."""
+        file_id = f"{uuid.uuid4()}.txt"
+        file_store.save_file(
+            content=BytesIO(b"original"),
+            display_name="overwrite.txt",
+            file_origin=FileOrigin.OTHER,
+            file_type="text/plain",
+            file_id=file_id,
+        )
+
+        with pytest.raises(ValueError, match="NUL"):
+            file_store.save_file(
+                content=BytesIO(b"replacement"),
+                display_name="bad\x00name",
+                file_origin=FileOrigin.OTHER,
+                file_type="text/plain",
+                file_id=file_id,
+            )
+
+        file_store.read_file_record(file_id)
+        file_store.read_file(file_id)
+
+    def test_failed_save_keeps_the_object_of_a_renamed_record(
+        self, file_store: S3BackedFileStore
+    ) -> None:
+        """Guards against a cleanup that checks the file ID, not the object."""
+        old_file_id = f"{uuid.uuid4()}.txt"
+        new_file_id = f"{uuid.uuid4()}.txt"
+        file_store.save_file(
+            content=BytesIO(b"renamed"),
+            display_name="renamed.txt",
+            file_origin=FileOrigin.OTHER,
+            file_type="text/plain",
+            file_id=old_file_id,
+        )
+        assert file_store.change_file_id(old_file_id, new_file_id)
+
+        with pytest.raises(ValueError, match="NUL"):
+            file_store.save_file(
+                content=BytesIO(b"replacement"),
+                display_name="bad\x00name",
+                file_origin=FileOrigin.OTHER,
+                file_type="text/plain",
+                file_id=old_file_id,
+            )
+
+        file_store.read_file_record(new_file_id)
+        file_store.read_file(new_file_id)
 
     def test_concurrent_file_operations(self, file_store: S3BackedFileStore) -> None:
         """Test handling of concurrent file operations on the same file"""
@@ -805,7 +915,6 @@ class TestS3BackedFileStore:
         file_type: str = "text/plain"
         file_origin: FileOrigin = FileOrigin.OTHER
 
-        # Get current file store configuration to replicate in workers
         current_bucket_name = file_store._get_bucket_name()
         current_access_key = file_store._aws_access_key_id
         current_secret_key = file_store._aws_secret_access_key
@@ -819,8 +928,9 @@ class TestS3BackedFileStore:
         def save_file_worker(worker_id: int) -> bool:
             """Worker function to save a file with its own database session"""
             try:
-                # Set up tenant context for this worker
-                token = CURRENT_TENANT_ID_CONTEXTVAR.set(TEST_TENANT_ID)
+                token = CURRENT_TENANT_ID_CONTEXTVAR.set(
+                    POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
+                )
                 try:
                     # Create a new database session for each worker to avoid conflicts
                     with get_session_with_current_tenant() as worker_session:
@@ -857,29 +967,24 @@ class TestS3BackedFileStore:
                 errors.append((worker_id, str(e)))
                 return False
 
-        # Run multiple concurrent file save operations
         with ThreadPoolExecutor(max_workers=5) as executor:
             futures = [executor.submit(save_file_worker, i) for i in range(10)]
 
             for future in as_completed(futures):
-                future.result()  # Wait for completion
+                future.result()
 
-        # Verify all operations completed successfully
         assert len(errors) == 0, f"Concurrent operations had errors: {errors}"
-        assert (
-            len(results) == 10
-        ), f"Expected 10 successful operations, got {len(results)}"
+        assert len(results) == 10, (
+            f"Expected 10 successful operations, got {len(results)}"
+        )
 
-        # Verify all files were saved correctly
         for file_id, expected_content in results:
-            # Check file exists
             assert file_store.has_file(
                 file_id=file_id,
                 file_origin=file_origin,
                 file_type=file_type,
             )
 
-            # Check content is correct
             read_content_io = file_store.read_file(file_id)
             actual_content: str = read_content_io.read().decode("utf-8")
             assert actual_content == expected_content
@@ -888,7 +993,6 @@ class TestS3BackedFileStore:
         """Test listing files by prefix returns only correctly prefixed files"""
         test_prefix = "documents-batch-"
 
-        # Files that should be returned (start with the prefix)
         prefixed_files: List[str] = [
             f"{test_prefix}001.txt",
             f"{test_prefix}002.json",
@@ -898,17 +1002,16 @@ class TestS3BackedFileStore:
 
         # Files that should NOT be returned (don't start with prefix, even if they contain it)
         non_prefixed_files: List[str] = [
-            f"other-{test_prefix}001.txt",  # Contains prefix but doesn't start with it
-            f"backup-{test_prefix}data.txt",  # Contains prefix but doesn't start with it
-            f"{uuid.uuid4()}.txt",  # Random file without prefix
-            "reports-001.pdf",  # Different prefix
-            f"my-{test_prefix[:-1]}.txt",  # Similar but not exact prefix
+            f"other-{test_prefix}001.txt",
+            f"backup-{test_prefix}data.txt",
+            f"{uuid.uuid4()}.txt",
+            "reports-001.pdf",
+            f"my-{test_prefix[:-1]}.txt",
         ]
 
         all_files = prefixed_files + non_prefixed_files
         saved_file_ids: List[str] = []
 
-        # Save all test files
         for file_name in all_files:
             content = f"Content for {file_name}"
             content_io = BytesIO(content.encode("utf-8"))
@@ -922,36 +1025,27 @@ class TestS3BackedFileStore:
             )
             saved_file_ids.append(returned_file_id)
 
-            # Verify file was saved
             assert returned_file_id == file_name
 
-        # Test the list_files_by_prefix functionality
         prefix_results = file_store.list_files_by_prefix(test_prefix)
 
-        # Extract file IDs from results
         returned_file_ids = [record.file_id for record in prefix_results]
 
-        # Verify correct number of files returned
         assert len(returned_file_ids) == len(prefixed_files), (
             f"Expected {len(prefixed_files)} files with prefix '{test_prefix}', "
             f"but got {len(returned_file_ids)}: {returned_file_ids}"
         )
 
-        # Verify all prefixed files are returned
         for expected_file_id in prefixed_files:
             assert expected_file_id in returned_file_ids, (
-                f"File '{expected_file_id}' should be in results but was not found. "
-                f"Returned files: {returned_file_ids}"
+                f"File '{expected_file_id}' should be in results but was not found. Returned files: {returned_file_ids}"
             )
 
-        # Verify no non-prefixed files are returned
         for unexpected_file_id in non_prefixed_files:
             assert unexpected_file_id not in returned_file_ids, (
-                f"File '{unexpected_file_id}' should NOT be in results but was found. "
-                f"Returned files: {returned_file_ids}"
+                f"File '{unexpected_file_id}' should NOT be in results but was found. Returned files: {returned_file_ids}"
             )
 
-        # Verify the returned records have correct properties
         for record in prefix_results:
             assert record.file_id.startswith(test_prefix)
             assert record.display_name == f"Display: {record.file_id}"
@@ -963,14 +1057,85 @@ class TestS3BackedFileStore:
         all_results = file_store.list_files_by_prefix("")
         all_returned_ids = [record.file_id for record in all_results]
 
-        # Should include all our test files
         for file_id in saved_file_ids:
-            assert (
-                file_id in all_returned_ids
-            ), f"File '{file_id}' should be in results for empty prefix"
+            assert file_id in all_returned_ids, (
+                f"File '{file_id}' should be in results for empty prefix"
+            )
 
-        # Test with non-existent prefix
         nonexistent_results = file_store.list_files_by_prefix("nonexistent-prefix-")
-        assert (
-            len(nonexistent_results) == 0
-        ), "Should return empty list for non-existent prefix"
+        assert len(nonexistent_results) == 0, (
+            "Should return empty list for non-existent prefix"
+        )
+
+    def test_get_file_size(self, file_store: S3BackedFileStore) -> None:
+        """Test getting file size from S3"""
+        file_id = f"{uuid.uuid4()}.txt"
+        display_name = "Test File Size"
+        content = "This is test content for file size check."
+        expected_size = len(content.encode("utf-8"))
+        file_type = "text/plain"
+        file_origin = FileOrigin.OTHER
+
+        content_io = BytesIO(content.encode("utf-8"))
+        returned_file_id = file_store.save_file(
+            content=content_io,
+            display_name=display_name,
+            file_origin=file_origin,
+            file_type=file_type,
+            file_id=file_id,
+        )
+
+        assert returned_file_id == file_id
+
+        file_size = file_store.get_file_size(file_id)
+
+        assert file_size is not None
+        assert file_size == expected_size
+
+    def test_get_file_size_nonexistent_file(
+        self, file_store: S3BackedFileStore
+    ) -> None:
+        """Test getting file size for a non-existent file returns None"""
+        nonexistent_file_id = f"{uuid.uuid4()}.txt"
+
+        file_size = file_store.get_file_size(nonexistent_file_id)
+
+        assert file_size is None
+
+
+@pytest.mark.usefixtures("db_session", "tenant_context")
+def test_a_failed_record_commit_cleans_up_on_the_callers_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cleanup after a failed commit looks up references on the caller's
+    session: a session bound to its connection keeps it after the rollback, so
+    a second session could wait on a full pool and leak the object."""
+
+    def no_second_session() -> AbstractContextManager[Session]:
+        raise AssertionError("the cleanup opened a second session")
+
+    def fail(_session: Session) -> None:
+        raise RuntimeError("the caller's commit check failed")
+
+    monkeypatch.setattr(
+        "onyx.file_store.file_store.get_session_with_current_tenant",
+        no_second_session,
+    )
+    deleted: list[str] = []
+    object_key = f"orphan-{uuid.uuid4()}"
+    with get_session_with_current_tenant() as db_session:
+        event.listen(db_session, "before_commit", fail, once=True)
+        with pytest.raises(RuntimeError):
+            record_uploaded_object(
+                file_id=f"{uuid.uuid4()}.txt",
+                display_name=None,
+                file_origin=FileOrigin.OTHER,
+                file_type="text/plain",
+                file_metadata=None,
+                file_size=1,
+                bucket_name="bucket",
+                object_key=object_key,
+                db_session=db_session,
+                delete_object=lambda: deleted.append(object_key),
+            )
+    assert deleted == [object_key]

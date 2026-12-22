@@ -1,218 +1,249 @@
-import { test, expect } from "@chromatic-com/playwright";
-import { loginAsRandomUser } from "../utils/auth";
-import { sendMessage, switchModel } from "../utils/chatActions";
+import { test, expect } from "@tests/e2e/fixtures/base";
+import { loginAsRandomUser } from "@tests/e2e/utils/auth";
+import { ChatPage } from "@tests/e2e/chat/ChatPage";
+import { sendMessage, switchModel } from "@tests/e2e/utils/chatActions";
+import {
+  MOCK_LLM_MODELS,
+  addMockLlmConversation,
+  getMockLlmConversationRequests,
+  mockLlmNonce,
+} from "@tests/e2e/utils/mockLlm";
+import {
+  createSkill,
+  deleteSkill,
+  skillMessage,
+  uniqueSkillName,
+} from "@tests/e2e/utils/skills";
 
-test.describe("Message Edit and Regenerate Tests", () => {
+test.describe("Message Edit and Regenerate Tests @code-mode", () => {
   test.beforeEach(async ({ page }) => {
-    // Clear cookies and log in as a random user
     await page.context().clearCookies();
     await loginAsRandomUser(page);
 
-    // Navigate to the chat page
-    await page.goto("http://localhost:3000/chat");
+    await page.goto("/app");
     await page.waitForLoadState("networkidle");
   });
 
   test("Complete message editing functionality", async ({ page }) => {
-    // Send initial message
-    await sendMessage(page, "What is 2+2?");
-
-    // Test cancel editing
-    let userMessage = page.locator("#onyx-human-message").first();
-    await userMessage.hover();
-    let editButton = userMessage
-      .locator('[data-testid="HumanMessage/edit-button"]')
-      .first();
-    await editButton.click();
-
-    let textarea = userMessage.locator("textarea");
-    await textarea.fill("This edit will be cancelled");
-
-    const cancelButton = userMessage.locator('button:has-text("Cancel")');
-    await cancelButton.click();
-
-    // Verify original message is preserved
-    let messageContent = await userMessage.textContent();
-    expect(messageContent).toContain("What is 2+2?");
-    expect(messageContent).not.toContain("This edit will be cancelled");
-
-    // Edit the message for real
-    await userMessage.hover();
-    editButton = userMessage
-      .locator('[data-testid="HumanMessage/edit-button"]')
-      .first();
-    await editButton.click();
-
-    textarea = userMessage.locator("textarea");
-    await textarea.fill("What is 3+3?");
-
-    let submitButton = userMessage.locator('button:has-text("Submit")');
-    await submitButton.click();
-
-    // Wait for the new AI response to complete
-    await page.waitForSelector('[data-testid="AIMessage/copy-button"]', {
-      state: "detached",
+    const chat = new ChatPage(page);
+    const nonce = mockLlmNonce();
+    await addMockLlmConversation({
+      name: nonce,
+      conditions: { prompt_contains: [nonce] },
+      replies: [{ text: "Four." }, { text: "Six." }, { text: "Eight." }],
     });
-    await page.waitForSelector('[data-testid="AIMessage/copy-button"]', {
-      state: "visible",
-      timeout: 30000,
-    });
+    await sendMessage(page, `What is 2+2? ${nonce}`);
 
-    // Verify edited message is displayed
-    messageContent = await page
-      .locator("#onyx-human-message")
-      .first()
-      .textContent();
-    expect(messageContent).toContain("What is 3+3?");
+    await chat.editHumanMessage("This edit will be cancelled");
+    await chat.cancelHumanMessageEdit();
+    await chat.expectHumanMessage("What is 2+2?");
+    await expect(chat.humanMessage()).not.toContainText(
+      "This edit will be cancelled"
+    );
 
-    // Verify version switcher appears and shows 2/2
+    await chat.editHumanMessage(`What is 3+3? ${nonce}`);
+    await chat.submitHumanMessageEdit();
+
+    await chat.expectCompleteAnswers(1);
+    await expect(chat.aiMessage()).toContainText("Six.");
+    await chat.expectCopyButton();
+
+    await chat.expectHumanMessage("What is 3+3?");
+
     let messageSwitcher = page.getByTestId("MessageSwitcher/container").first();
     await expect(messageSwitcher).toBeVisible();
     await expect(messageSwitcher).toContainText("2/2");
 
-    // Edit again to create a third version
-    userMessage = page.locator("#onyx-human-message").first();
-    await userMessage.hover();
-    editButton = userMessage
-      .locator('[data-testid="HumanMessage/edit-button"]')
-      .first();
-    await editButton.click();
+    await chat.editHumanMessage(`What is 4+4? ${nonce}`);
+    await chat.submitHumanMessageEdit();
 
-    textarea = userMessage.locator("textarea");
-    await textarea.fill("What is 4+4?");
+    await chat.expectCompleteAnswers(1);
+    await expect(chat.aiMessage()).toContainText("Eight.");
+    await chat.expectCopyButton();
 
-    submitButton = userMessage.locator('button:has-text("Submit")');
-    await submitButton.click();
-
-    // Wait for the new AI response to complete
-    await page.waitForSelector('[data-testid="AIMessage/copy-button"]', {
-      state: "detached",
-    });
-    await page.waitForSelector('[data-testid="AIMessage/copy-button"]', {
-      state: "visible",
-      timeout: 30000,
-    });
-
-    // Verify navigation between versions
-    // Find the switcher showing "3 / 3"
     let switcherSpan = page.getByTestId("MessageSwitcher/container").first();
     await expect(switcherSpan).toBeVisible();
     await expect(switcherSpan).toContainText("3/3");
 
-    // Navigate to previous version - click the first svg icon's parent (left chevron)
-    await switcherSpan
-      .locator("..")
-      .locator("svg")
-      .first()
-      .locator("..")
-      .click();
+    await chat.selectPreviousVersion();
 
-    // Check we're now at "2 / 3"
     switcherSpan = page.getByTestId("MessageSwitcher/container").first();
     await expect(switcherSpan).toBeVisible({ timeout: 5000 });
     await expect(switcherSpan).toContainText("2/3");
+    await expect(chat.aiMessage()).toContainText("Six.");
 
     // Navigate to first version - re-find the button each time
-    await switcherSpan
-      .locator("..")
-      .locator("svg")
-      .first()
-      .locator("..")
-      .click();
+    await chat.selectPreviousVersion();
 
-    // Check we're now at "1 / 3"
     switcherSpan = page.getByTestId("MessageSwitcher/container").first();
     await expect(switcherSpan).toBeVisible({ timeout: 5000 });
     await expect(switcherSpan).toContainText("1/3");
+    await expect(chat.aiMessage()).toContainText("Four.");
 
-    // Navigate forward using next button - click the last svg icon's parent (right chevron)
-    await switcherSpan
-      .locator("..")
-      .locator("svg")
-      .last()
-      .locator("..")
-      .click();
+    await chat.selectNextVersion();
 
-    // Check we're back at "2 / 3"
     switcherSpan = page.getByTestId("MessageSwitcher/container").first();
     await expect(switcherSpan).toBeVisible({ timeout: 5000 });
     await expect(switcherSpan).toContainText("2/3");
+    await expect(chat.aiMessage()).toContainText("Six.");
+  });
+
+  test("an edit that keeps a picked skill's text resends its mention", async ({
+    page,
+  }) => {
+    const chat = new ChatPage(page);
+    const nonce = mockLlmNonce();
+    const name = uniqueSkillName("edited");
+    const instructions = `Edited skill ${nonce}.`;
+    const skill = await createSkill(page.request, name, instructions);
+    try {
+      await addMockLlmConversation({
+        name: nonce,
+        conditions: { prompt_contains: [nonce] },
+        replies: [{ text: "First answer." }, { text: "Edited answer." }],
+      });
+      // The composer fetched the user's skills before this one existed.
+      await chat.goto(undefined, { skills: true });
+      await chat.inputBar.typeText(
+        `Review ${nonce} with /${name.slice(0, -1)}`
+      );
+      await chat.inputBar.pickSkill(name, "Enter");
+      await chat.inputBar.send();
+      await chat.expectAnswerParagraph("First answer.");
+      await chat.inputBar.expectIdle();
+
+      // The composer keeps the skill tile; typed text adds to the message.
+      await chat.startHumanMessageEdit();
+      await chat.inputBar.typeText(" again");
+      await chat.submitHumanMessageEdit();
+      await chat.expectAnswerParagraph("Edited answer.");
+      await chat.expectHumanMessage(`Review ${nonce} with ${name} again`);
+      await expect(chat.skillMentionChips(0)).toHaveText([name]);
+      const [, edited] = await getMockLlmConversationRequests(nonce);
+      const text = edited!.messages
+        .map((message) => message.content)
+        .join("\n");
+      expect(text).toContain(" again");
+      expect(text).toContain(skillMessage(name, instructions));
+    } finally {
+      await deleteSkill(page.request, skill.id);
+    }
   });
 
   test("Message regeneration with model selection", async ({ page }) => {
-    // make sure we're using something other than GPT 4o Mini, otherwise the below
-    // will fail since we need to switch to a different model for the test
-    await switchModel(page, "GPT 4o");
+    const chat = new ChatPage(page);
+    // make sure we're using something other than the default mock model, otherwise
+    // the below will fail since we need to switch to a different model for the test
+    await switchModel(page, MOCK_LLM_MODELS[1].displayName);
 
-    // Send initial message
-    await sendMessage(page, "hi! Respond with no more than a sentence");
-    await page.waitForSelector('[data-testid="onyx-ai-message"]');
-    await page.waitForTimeout(3000);
-
-    // Capture the original AI response text (just the message content, not buttons/switcher)
-    const aiMessage = page.locator('[data-testid="onyx-ai-message"]').first();
-    // Target the actual message content div (the one with select-text class)
-    const messageContent = aiMessage.locator(".select-text").first();
-    const originalResponseText = await messageContent.textContent();
-
-    // Hover over AI message to show regenerate button
-    await aiMessage.hover();
-
-    // Click regenerate button using its data-testid
-    const regenerateButton = aiMessage.getByTestId("AIMessage/regenerate");
-    await regenerateButton.click();
-
-    // Wait for dropdown to appear and select GPT-4o-mini
-    await page.waitForTimeout(500);
-
-    // Look for the GPT-4o-mini option in the dropdown
-    const gpt4oMiniOption = page.locator("text=/.*GPT.?4o.?Mini.*/i").first();
-    await gpt4oMiniOption.click();
-
-    // Wait for regeneration to complete by waiting for feedback buttons to appear
-    // The feedback buttons (copy, like, dislike, regenerate) appear when streaming is complete
-    await page.waitForSelector('[data-testid="AIMessage/regenerate"]', {
-      state: "visible",
-      timeout: 15000,
+    const nonce = mockLlmNonce();
+    const originalAnswer = "The first model gave the original answer.";
+    const regeneratedAnswer = "The selected model gave a different answer.";
+    await addMockLlmConversation({
+      name: nonce,
+      conditions: { prompt_contains: [nonce] },
+      replies: [{ text: originalAnswer }, { text: regeneratedAnswer }],
     });
+    await sendMessage(page, `Answer briefly. ${nonce}`);
 
-    // Verify version switcher appears showing "2 / 2"
+    const aiMessage = page.locator('[data-testid="onyx-ai-message"]').first();
+    const messageContent = aiMessage.locator(".select-text").first();
+    await expect(messageContent).toHaveText(originalAnswer);
+
+    await chat.regenerateAnswer();
+
+    await expect(chat.regenerateButton()).toBeVisible({ timeout: 15000 });
+
     const messageSwitcher = page
       .getByTestId("MessageSwitcher/container")
       .first();
     await expect(messageSwitcher).toBeVisible({ timeout: 5000 });
     await expect(messageSwitcher).toContainText("2/2");
 
-    // Navigate to previous version
-    await messageSwitcher
-      .locator("..")
-      .locator("svg")
-      .first()
-      .locator("..")
-      .click();
-    await page.waitForTimeout(1000);
+    await expect(messageContent).toHaveText(regeneratedAnswer);
 
-    // Verify we're at "1 / 2"
+    await chat.selectPreviousVersion();
+
     let switcherSpan = page.getByTestId("MessageSwitcher/container").first();
     await expect(switcherSpan).toBeVisible({ timeout: 5000 });
     await expect(switcherSpan).toContainText("1/2");
 
-    // Verify we're back to the original response
-    const firstVersionText = await messageContent.textContent();
-    expect(firstVersionText).toBe(originalResponseText);
+    await expect(messageContent).toHaveText(originalAnswer);
 
-    // Navigate back to regenerated version
-    await switcherSpan
-      .locator("..")
-      .locator("svg")
-      .last()
-      .locator("..")
-      .click();
-    await page.waitForTimeout(1000);
+    await chat.selectNextVersion();
 
-    // Verify we're back at "2 / 2"
     switcherSpan = page.getByTestId("MessageSwitcher/container").first();
     await expect(switcherSpan).toBeVisible({ timeout: 5000 });
     await expect(switcherSpan).toContainText("2/2");
+    await expect(messageContent).toHaveText(regeneratedAnswer);
+  });
+
+  test("Message editing with files", async ({ page }) => {
+    const chat = new ChatPage(page);
+    const testFileName = `test-edit-${Date.now()}.txt`;
+    const testFileContent = "This is a test file for editing with attachments.";
+    const buffer = Buffer.from(testFileContent, "utf-8");
+
+    // Trigger the native file dialog by clicking the hidden file input,
+    // then intercept it with the filechooser event (same pattern as
+    // user_file_attachment.spec.ts).
+    const fileInput = page.locator('input[type="file"]').first();
+    const fileChooserPromise = page.waitForEvent("filechooser");
+    await fileInput.dispatchEvent("click");
+    const fileChooser = await fileChooserPromise;
+
+    const uploadResponsePromise = page.waitForResponse(
+      (response) =>
+        response.url().includes("/api/user/projects/file/upload") &&
+        response.request().method() === "POST"
+    );
+
+    await fileChooser.setFiles({
+      name: testFileName,
+      mimeType: "text/plain",
+      buffer: buffer,
+    });
+
+    const uploadResponse = await uploadResponsePromise;
+    expect(uploadResponse.ok()).toBeTruthy();
+
+    await page.waitForLoadState("networkidle", { timeout: 10000 });
+    await expect(page.getByText(testFileName).first()).toBeVisible({
+      timeout: 10000,
+    });
+
+    await sendMessage(page, "Summarize this file");
+
+    const humanMessage = page.locator("#onyx-human-message").first();
+
+    const messageContent = await humanMessage.textContent();
+    expect(messageContent).toContain("Summarize this file");
+
+    await chat.editHumanMessage("What does this file contain?");
+    await chat.submitHumanMessageEdit();
+
+    await page.waitForSelector('[data-testid="AgentMessage/copy-button"]', {
+      state: "detached",
+    });
+    await page.waitForSelector('[data-testid="AgentMessage/copy-button"]', {
+      state: "visible",
+      timeout: 30000,
+    });
+
+    const editedHumanMessage = page.locator("#onyx-human-message").first();
+    const editedMessageContent = await editedHumanMessage.textContent();
+    expect(editedMessageContent).toContain("What does this file contain?");
+    expect(editedMessageContent).not.toContain("Summarize this file");
+
+    // Verify the file is still attached after editing
+    const editedFileDisplay = editedHumanMessage.locator("#onyx-file");
+    await expect(editedFileDisplay).toBeVisible();
+    await expect(editedFileDisplay.getByText(testFileName)).toBeVisible();
+
+    const messageSwitcher = page
+      .getByTestId("MessageSwitcher/container")
+      .first();
+    await expect(messageSwitcher).toBeVisible();
+    await expect(messageSwitcher).toContainText("2/2");
   });
 });

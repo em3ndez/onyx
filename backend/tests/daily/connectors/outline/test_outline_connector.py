@@ -5,10 +5,12 @@ from typing import Any
 import pytest
 
 from onyx.configs.constants import DocumentSource
-from onyx.connectors.exceptions import ConnectorValidationError
-from onyx.connectors.exceptions import CredentialExpiredError
-from onyx.connectors.models import ConnectorMissingCredentialError
-from onyx.connectors.models import Document
+from onyx.connectors.exceptions import ConnectorValidationError, CredentialExpiredError
+from onyx.connectors.models import (
+    ConnectorMissingCredentialError,
+    Document,
+    HierarchyNode,
+)
 from onyx.connectors.outline.connector import OutlineConnector
 
 
@@ -65,7 +67,9 @@ class TestOutlineConnector:
 
         documents: list[Document] = []
         for batch in connector.load_from_state():
-            documents.extend(batch)
+            documents.extend(
+                [doc for doc in batch if not isinstance(doc, HierarchyNode)]
+            )
 
         assert len(documents) > 0, "Expected at least one document/collection"
 
@@ -106,7 +110,7 @@ class TestOutlineConnector:
 
         docs: list[Document] = []
         for batch in connector.poll_source(start_time, end_time):
-            docs.extend(batch)
+            docs.extend([doc for doc in batch if not isinstance(doc, HierarchyNode)])
 
         for doc in docs:
             assert isinstance(doc, Document)
@@ -147,7 +151,7 @@ class TestOutlineConnector:
 
         docs: list[Document] = []
         for batch in connector.poll_source(0, time.time()):
-            docs.extend(batch)
+            docs.extend([doc for doc in batch if not isinstance(doc, HierarchyNode)])
 
         if docs:
             doc_types = {d.metadata["type"] for d in docs}
@@ -165,26 +169,21 @@ class TestOutlineConnector:
         """Should raise with invalid/missing credentials."""
         connector = OutlineConnector()
 
-        # Missing everything
         with pytest.raises(ConnectorMissingCredentialError):
             connector.load_credentials({})
 
-        # Missing base URL
         with pytest.raises(ConnectorMissingCredentialError):
             connector.load_credentials({"outline_api_token": "token"})
 
-        # Missing token
         with pytest.raises(ConnectorMissingCredentialError):
             connector.load_credentials({"outline_base_url": "https://example.com"})
 
-        # Invalid credentials will be caught during validation, not credential loading
         connector.load_credentials(
             {
                 "outline_base_url": "https://invalid.invalid",
                 "outline_api_token": "invalid",
             }
         )
-        # Validation should catch invalid credentials
         with pytest.raises((CredentialExpiredError, ConnectorValidationError)):
             connector.validate_connector_settings()
 
@@ -192,7 +191,6 @@ class TestOutlineConnector:
         """Invalid URL should raise validation error during validation."""
         connector = OutlineConnector()
 
-        # Load credentials with invalid URL
         connector.load_credentials(
             {
                 "outline_base_url": "https://not-a-valid-url.invalid",
@@ -200,6 +198,5 @@ class TestOutlineConnector:
             }
         )
 
-        # Validation should catch invalid URL
         with pytest.raises(ConnectorValidationError):
             connector.validate_connector_settings()

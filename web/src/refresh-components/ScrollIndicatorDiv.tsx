@@ -1,24 +1,56 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
-import { cn } from "@/lib/utils";
+import React, { useEffect, useRef, useState, useCallback } from "react";
+import { cn } from "@opal/utils";
 
-export interface ScrollIndicatorDivProps
-  extends React.HTMLAttributes<HTMLDivElement> {
-  // Mask/Shadow options
+const SCROLL_THROTTLE_MS = 16;
+
+/**
+ * A scrollable container that shows gradient or shadow indicators when
+ * content overflows above or below the visible area.
+ *
+ * HEIGHT CONSTRAINT REQUIREMENT
+ *
+ * This component relies on its inner scroll container having a smaller
+ * clientHeight than its scrollHeight. For that to happen, the entire
+ * ancestor chain must constrain height via flex sizing (flex-1 min-h-0),
+ * NOT via percentage heights (h-full).
+ *
+ * height: 100% resolves to "auto" when the containing block's height is
+ * determined by flex layout (flex-auto, flex-1) rather than an explicit
+ * height property — this is per the CSS spec. When that happens, the
+ * container grows to fit its content and scrollHeight === clientHeight,
+ * making scroll indicators invisible.
+ *
+ * Correct pattern: every ancestor up to the nearest fixed-height boundary
+ * must form an unbroken flex column chain using "flex-1 min-h-0":
+ *
+ *   fixed-height-ancestor  (e.g. h-[500px])
+ *     flex flex-col flex-1 min-h-0   <-- use flex-1, NOT h-full
+ *       ScrollIndicatorDiv
+ *         ...tall content...
+ *
+ * Common mistakes:
+ *  - Using h-full instead of flex-1 min-h-0 anywhere in the chain.
+ *  - Placing this inside a parent with overflow-y: auto (e.g. Modal.Body),
+ *    which becomes the scroll container instead of this component's inner div.
+ */
+export interface ScrollIndicatorDivProps extends React.HTMLAttributes<HTMLDivElement> {
   disableIndicators?: boolean;
+  disableTopIndicator?: boolean;
+  disableBottomIndicator?: boolean;
   backgroundColor?: string;
   indicatorHeight?: string;
 
-  // Choose between gradient mask or box shadow
   variant?: "gradient" | "shadow";
 
-  // Optional spacing at bottom (defaults to none)
   bottomSpacing?: string;
 }
 
 export default function ScrollIndicatorDiv({
   disableIndicators = false,
+  disableTopIndicator = false,
+  disableBottomIndicator = false,
   backgroundColor = "var(--background-tint-02)",
   indicatorHeight = "3rem",
   variant = "gradient",
@@ -31,45 +63,61 @@ export default function ScrollIndicatorDiv({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [showTopIndicator, setShowTopIndicator] = useState(false);
   const [showBottomIndicator, setShowBottomIndicator] = useState(false);
+  const throttleTimeoutRef = useRef<number | null>(null);
+  const isThrottledRef = useRef(false);
 
-  const updateScrollIndicators = () => {
+  const updateScrollIndicators = useCallback(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
 
     const { scrollTop, scrollHeight, clientHeight } = container;
     const isScrollable = scrollHeight > clientHeight;
 
-    // Show top indicator if scrolled down from top
     setShowTopIndicator(isScrollable && scrollTop > 0);
 
-    // Show bottom indicator if not scrolled to bottom
-    // Add small threshold (1px) to account for rounding errors
     setShowBottomIndicator(
       isScrollable && scrollTop < scrollHeight - clientHeight - 1
     );
-  };
+  }, []);
+
+  const handleScroll = useCallback(() => {
+    if (isThrottledRef.current) return;
+
+    isThrottledRef.current = true;
+    updateScrollIndicators();
+
+    throttleTimeoutRef.current = window.setTimeout(() => {
+      isThrottledRef.current = false;
+      updateScrollIndicators();
+    }, SCROLL_THROTTLE_MS);
+  }, [updateScrollIndicators]);
 
   useEffect(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
 
-    // Initial check
     updateScrollIndicators();
 
-    // Update on scroll
-    container.addEventListener("scroll", updateScrollIndicators);
+    container.addEventListener("scroll", handleScroll, { passive: true });
 
-    // Update on resize (in case content changes)
     const resizeObserver = new ResizeObserver(updateScrollIndicators);
     resizeObserver.observe(container);
 
-    return () => {
-      container.removeEventListener("scroll", updateScrollIndicators);
-      resizeObserver.disconnect();
-    };
-  }, []);
+    // Update when descendants change (e.g. syntax highlighting mutates the
+    // DOM after initial render, which changes scrollHeight without firing
+    // resize or scroll events on the container).
+    const mutationObserver = new MutationObserver(handleScroll);
 
-  // Update when children change
+    return () => {
+      container.removeEventListener("scroll", handleScroll);
+      resizeObserver.disconnect();
+      mutationObserver.disconnect();
+      if (throttleTimeoutRef.current) {
+        clearTimeout(throttleTimeoutRef.current);
+      }
+    };
+  }, [updateScrollIndicators, handleScroll]);
+
   useEffect(() => {
     updateScrollIndicators();
   }, [children]);
@@ -86,7 +134,6 @@ export default function ScrollIndicatorDiv({
       };
     }
 
-    // Gradient variant - use full indicator height
     return {
       height: indicatorHeight,
       background:
@@ -97,16 +144,14 @@ export default function ScrollIndicatorDiv({
   };
 
   return (
-    <div className="relative flex-1 min-h-0 overflow-y-hidden flex flex-col">
-      {/* Top indicator */}
-      {!disableIndicators && showTopIndicator && (
+    <div className="relative flex-1 min-h-0 overflow-y-hidden flex flex-col w-full">
+      {!disableIndicators && !disableTopIndicator && showTopIndicator && (
         <div
-          className="absolute top-0 left-0 right-0 z-[20] pointer-events-none transition-opacity duration-200"
+          className="absolute top-0 start-0 end-0 z-20 pointer-events-none transition-opacity duration-200"
           style={getIndicatorStyle("top")}
         />
       )}
 
-      {/* Scrollable content */}
       <div
         ref={scrollContainerRef}
         className={cn(
@@ -119,10 +164,9 @@ export default function ScrollIndicatorDiv({
         {bottomSpacing && <div style={{ minHeight: bottomSpacing }} />}
       </div>
 
-      {/* Bottom indicator */}
-      {!disableIndicators && showBottomIndicator && (
+      {!disableIndicators && !disableBottomIndicator && showBottomIndicator && (
         <div
-          className="absolute bottom-0 left-0 right-0 z-[20] pointer-events-none transition-opacity duration-200"
+          className="absolute bottom-0 start-0 end-0 z-20 pointer-events-none transition-opacity duration-200"
           style={getIndicatorStyle("bottom")}
         />
       )}

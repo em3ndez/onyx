@@ -1,29 +1,16 @@
-from collections.abc import Sequence
-from datetime import datetime
-from typing import Any
-from uuid import UUID
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from enum import Enum, StrEnum
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel
-from pydantic import ConfigDict
-from pydantic import Field
-from pydantic import field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from onyx.configs.chat_configs import NUM_RETURNED_HITS
 from onyx.configs.constants import DocumentSource
-from onyx.context.search.enums import LLMEvaluationType
-from onyx.context.search.enums import OptionalSearchSetting
-from onyx.context.search.enums import SearchType
-from onyx.db.models import Persona
-from onyx.db.models import SearchSettings
-from onyx.indexing.models import BaseChunk
-from onyx.indexing.models import IndexingSetting
-from shared_configs.enums import RerankerProvider
-from shared_configs.model_server_models import Embedding
+from onyx.indexing.models import BaseChunk, IndexingSetting
+from onyx.tools.tool_implementations.web_search.models import WEB_SEARCH_PREFIX
 
-
-MAX_METRICS_CONTENT = (
-    200  # Just need enough characters to identify where in the doc the chunk is
-)
+if TYPE_CHECKING:
+    from onyx.db.models import SearchSettings
 
 
 class QueryExpansions(BaseModel):
@@ -31,51 +18,32 @@ class QueryExpansions(BaseModel):
     semantic_expansions: list[str] | None = None
 
 
-class RerankingDetails(BaseModel):
-    # If model is None (or num_rerank is 0), then reranking is turned off
-    rerank_model_name: str | None
-    rerank_api_url: str | None
-    rerank_provider_type: RerankerProvider | None
-    rerank_api_key: str | None = None
-
-    num_rerank: int
-
-    # For faster flows where the results should start immediately
-    # this more time intensive step can be skipped
-    disable_rerank_for_streaming: bool = False
-
-    @classmethod
-    def from_db_model(cls, search_settings: SearchSettings) -> "RerankingDetails":
-        return cls(
-            rerank_model_name=search_settings.rerank_model_name,
-            rerank_provider_type=search_settings.rerank_provider_type,
-            rerank_api_key=search_settings.rerank_api_key,
-            num_rerank=search_settings.num_rerank,
-            rerank_api_url=search_settings.rerank_api_url,
-        )
+class QueryExpansionType(Enum):
+    KEYWORD = "keyword"
+    SEMANTIC = "semantic"
 
 
-class InferenceSettings(RerankingDetails):
-    # Empty for no additional expansion
-    multilingual_expansion: list[str]
+class SearchSettingsCreationRequest(IndexingSetting):
+    # cc_pairs the admin consented to delete (shown as "won't be ported"). Gates deletion:
+    # the server rejects if its authoritative recompute includes an unacknowledged cc_pair.
+    acknowledged_wont_port_cc_pair_ids: list[int] | None = None
 
-
-class SearchSettingsCreationRequest(InferenceSettings, IndexingSetting):
     @classmethod
     def from_db_model(
-        cls, search_settings: SearchSettings
+        cls, search_settings: "SearchSettings"
     ) -> "SearchSettingsCreationRequest":
-        inference_settings = InferenceSettings.from_db_model(search_settings)
         indexing_setting = IndexingSetting.from_db_model(search_settings)
+        return cls(**indexing_setting.model_dump())
 
-        return cls(**inference_settings.model_dump(), **indexing_setting.model_dump())
 
+class SavedSearchSettings(IndexingSetting):
+    # Previously this contained also Inference time settings. Keeping this wrapper class around
+    # as there may again be inference time settings that may get added.
+    use_port_flow: bool | None = None
 
-class SavedSearchSettings(InferenceSettings, IndexingSetting):
     @classmethod
-    def from_db_model(cls, search_settings: SearchSettings) -> "SavedSearchSettings":
+    def from_db_model(cls, search_settings: "SearchSettings") -> "SavedSearchSettings":
         return cls(
-            # Indexing Setting
             model_name=search_settings.model_name,
             model_dim=search_settings.model_dim,
             normalize=search_settings.normalize,
@@ -84,22 +52,18 @@ class SavedSearchSettings(InferenceSettings, IndexingSetting):
             provider_type=search_settings.provider_type,
             index_name=search_settings.index_name,
             multipass_indexing=search_settings.multipass_indexing,
-            embedding_precision=search_settings.embedding_precision,
             reduced_dimension=search_settings.reduced_dimension,
+            vector_quantization=search_settings.vector_quantization,
             switchover_type=search_settings.switchover_type,
+            use_port_flow=search_settings.use_port_flow,
             enable_contextual_rag=search_settings.enable_contextual_rag,
-            contextual_rag_llm_name=search_settings.contextual_rag_llm_name,
-            contextual_rag_llm_provider=search_settings.contextual_rag_llm_provider,
-            # Reranking Details
-            rerank_model_name=search_settings.rerank_model_name,
-            rerank_provider_type=search_settings.rerank_provider_type,
-            rerank_api_key=search_settings.rerank_api_key,
-            num_rerank=search_settings.num_rerank,
-            # Multilingual Expansion
-            multilingual_expansion=search_settings.multilingual_expansion,
-            rerank_api_url=search_settings.rerank_api_url,
-            disable_rerank_for_streaming=search_settings.disable_rerank_for_streaming,
+            contextual_rag_model_configuration_id=search_settings.contextual_rag_model_configuration_id,
         )
+
+
+class ContextualRagModelUpdateResponse(BaseModel):
+    # PRESENT's model after the update. Turning Contextual Retrieval off keeps it.
+    contextual_rag_model_configuration_id: int | None
 
 
 class Tag(BaseModel):
@@ -107,127 +71,158 @@ class Tag(BaseModel):
     tag_value: str
 
 
+class TimeRange(BaseModel):
+    """An inclusive [start, end] window; either bound may be None (open).
+    Naive (timezone-less) bounds are treated as UTC."""
+
+    start: datetime | None = None
+    end: datetime | None = None
+
+    @field_validator("start", "end")
+    @classmethod
+    def _assume_utc_when_naive(cls, value: datetime | None) -> datetime | None:
+        if value is None or value.tzinfo is not None:
+            return value
+        return value.replace(tzinfo=timezone.utc)
+
+    def has_bounds(self) -> bool:
+        return self.start is not None or self.end is not None
+
+    def is_empty(self) -> bool:
+        """True when the window cannot match anything (start after end)."""
+        return self.start is not None and self.end is not None and self.start > self.end
+
+    def intersect(self, other: "TimeRange | None") -> "TimeRange":
+        """The overlap of the two windows (later start, earlier end); None is
+        unbounded."""
+        if other is None:
+            return self
+        return TimeRange(
+            start=max(filter(None, (self.start, other.start)), default=None),
+            end=min(filter(None, (self.end, other.end)), default=None),
+        )
+
+
 class BaseFilters(BaseModel):
     source_type: list[DocumentSource] | None = None
     document_set: list[str] | None = None
-    time_cutoff: datetime | None = None
+    created_at_range: TimeRange | None = None
+    updated_at_range: TimeRange | None = None
     tags: list[Tag] | None = None
-    kg_entities: list[str] | None = None
-    kg_relationships: list[str] | None = None
-    kg_terms: list[str] | None = None
-    kg_sources: list[str] | None = None
-    kg_chunk_id_zero_only: bool | None = False
+
+    # Deprecated wire-compat alias for updated_at_range.start. Folded into
+    # updated_at_range on validation and cleared; internal code must never read
+    # it. Excluded from serialization so it doesn't propagate further.
+    time_cutoff: datetime | None = Field(default=None, exclude=True)
+
+    @model_validator(mode="after")
+    def _fold_legacy_time_cutoff(self) -> "BaseFilters":
+        if self.time_cutoff is None:
+            return self
+        # An explicitly provided updated_at_range wins over the legacy alias.
+        if self.updated_at_range is None:
+            self.updated_at_range = TimeRange(start=self.time_cutoff)
+        self.time_cutoff = None
+        return self
 
 
 class UserFileFilters(BaseModel):
-    user_file_ids: list[UUID] | None = None
-    project_id: int | None = None
+    # Scopes search to user files tagged with a given project/persona in the
+    # document index.
+    # These are NOT simply the IDs of the current project or persona — they are
+    # only set when the persona's/project's user files overflowed the LLM
+    # context window and must be searched via vector DB instead of being loaded
+    # directly into the prompt.
+    project_id_filter: int | None = None
+    persona_id_filter: int | None = None
 
 
-class IndexFilters(BaseFilters, UserFileFilters):
+class AssistantKnowledgeFilters(BaseModel):
+    """Filters for knowledge attached to an assistant (persona).
+
+    These filters scope search to documents/folders explicitly attached
+    to the assistant. When present, only documents matching these criteria
+    are searched (in addition to ACL filtering).
+    """
+
+    attached_document_ids: list[str] | None = None
+    # Hierarchy node IDs (folders/spaces) attached to the assistant.
+    # Matches chunks where ancestor_hierarchy_node_ids contains any of these.
+    hierarchy_node_ids: list[int] | None = None
+
+
+class CCPairAccessMode(str, Enum):
+    # Some chunks do not have cc_pair_ids yet, so results use the old ACL
+    # filter. The cc-pair filter is built only to hide guarded pairs
+    # (SYNC_RESTRICTED, or awaiting a first permission sync) from it.
+    BACKFILL_PENDING = "backfill_pending"
+    ENFORCE = "enforce"
+
+
+class CCPairAccessFilter(BaseModel):
+    """Query-time access by cc-pair. A chunk is visible if it is in an open
+    pair, or in an ACL pair and public or matching user_acl. Chunks with no
+    cc-pair (user files) fall back to the old ACL filter."""
+
+    mode: CCPairAccessMode
+    open_cc_pair_ids: list[int]
+    acl_cc_pair_ids: list[int]
+    # The user's user_email: and external_group: entries. No group: entries,
+    # since group access comes from open_cc_pair_ids.
+    user_acl: list[str]
+    # Guarded pairs that grant the user nothing: SYNC_RESTRICTED pairs, and
+    # pairs awaiting a first permission sync, whose chunks can still be
+    # public. The old ACL filter cannot express this, so it hides their chunks
+    # unless an open or ACL pair of the chunk grants access.
+    hidden_restricted_cc_pair_ids: list[int] = []
+
+
+class UserAccessFilters(BaseModel):
+    # NOTE: These strings must be formatted in the same way as the output of
+    # DocumentAccess::to_acl.
+    access_control_list: list[str]
+    cc_pair_access: CCPairAccessFilter | None
+
+
+class IndexFilters(BaseFilters, UserFileFilters, AssistantKnowledgeFilters):
+    # NOTE: These strings must be formatted in the same way as the output of
+    # DocumentAccess::to_acl.
     access_control_list: list[str] | None
+    # Only read when access_control_list is not None.
+    cc_pair_access: CCPairAccessFilter | None = None
     tenant_id: str | None = None
+    # Document-set scope (NAMES, not IDs) applied as a standalone AND clause,
+    # distinct from `document_set` (a part of the OR-ed knowledge scope). The
+    # Search UI sets it from FORCED_DOCUMENT_SET_NAMES; chat sets it from the
+    # request's sets when the agent has its own knowledge. None = no restriction.
+    forced_document_set: list[str] | None = None
 
 
-class ChunkMetric(BaseModel):
-    document_id: str
-    chunk_content_start: str
-    first_link: str | None
-    score: float
-
-
-class ChunkContext(BaseModel):
-    # If not specified (None), picked up from Persona settings if there is space
-    # if specified (even if 0), it always uses the specified number of chunks above and below
-    chunks_above: int | None = None
-    chunks_below: int | None = None
-    full_doc: bool = False
-
-    @field_validator("chunks_above", "chunks_below")
-    @classmethod
-    def check_non_negative(cls, value: int, field: Any) -> int:
-        if value is not None and value < 0:
-            raise ValueError(f"{field.name} must be non-negative")
-        return value
-
-
-class SearchRequest(ChunkContext):
+class BasicChunkRequest(BaseModel):
     query: str
 
-    expanded_queries: QueryExpansions | None = None
-    original_query: str | None = None
+    hybrid_alpha: float | None = None
 
-    search_type: SearchType = SearchType.SEMANTIC
+    recency_bias_multiplier: float = 1.0
 
-    human_selected_filters: BaseFilters | None = None
-    user_file_filters: UserFileFilters | None = None
-    enable_auto_detect_filters: bool | None = None
-    persona: Persona | None = None
-
-    # if None, no offset / limit
-    offset: int | None = None
     limit: int | None = None
 
-    multilingual_expansion: list[str] | None = None
-    recency_bias_multiplier: float = 1.0
-    hybrid_alpha: float | None = None
-    rerank_settings: RerankingDetails | None = None
-    evaluation_type: LLMEvaluationType = LLMEvaluationType.UNSPECIFIED
-    model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    precomputed_query_embedding: Embedding | None = None
-    precomputed_is_keyword: bool | None = None
-    precomputed_keywords: list[str] | None = None
+class ChunkSearchRequest(BasicChunkRequest):
+    user_selected_filters: BaseFilters | None = None
 
 
-class SearchQuery(ChunkContext):
-    "Processed Request that is directly passed to the SearchPipeline"
-
-    query: str
-    processed_keywords: list[str]
-    search_type: SearchType
-    evaluation_type: LLMEvaluationType
+class ChunkIndexRequest(BasicChunkRequest):
     filters: IndexFilters
 
-    # by this point, the chunks_above and chunks_below must be set
-    chunks_above: int
-    chunks_below: int
-
-    rerank_settings: RerankingDetails | None
-    hybrid_alpha: float
-    recency_bias_multiplier: float
-
-    # Only used if LLM evaluation type is not skip, None to use default settings
-    max_llm_filter_sections: int
-
-    num_hits: int = NUM_RETURNED_HITS
-    offset: int = 0
-    model_config = ConfigDict(frozen=True)
-
-    precomputed_query_embedding: Embedding | None = None
-
-    expanded_queries: QueryExpansions | None = None
-    original_query: str | None
+    query_keywords: list[str] | None = None
 
 
-class RetrievalDetails(ChunkContext):
-    # Use LLM to determine whether to do a retrieval or only rely on existing history
-    # If the Persona is configured to not run search (0 chunks), this is bypassed
-    # If no Prompt is configured, the only search results are shown, this is bypassed
-    run_search: OptionalSearchSetting = OptionalSearchSetting.ALWAYS
-    # Is this a real-time/streaming call or a question where Onyx can take more time?
-    # Used to determine reranking flow
-    real_time: bool = True
-    # The following have defaults in the Persona settings which can be overridden via
-    # the query, if None, then use Persona settings
-    filters: BaseFilters | None = None
-    enable_auto_detect_filters: bool | None = None
-    # if None, no offset / limit
-    offset: int | None = None
-    limit: int | None = None
-
-    # If this is set, only the highest matching chunk (or merged chunks) is returned
-    dedupe_docs: bool = False
+class ContextExpansionType(str, Enum):
+    NOT_RELEVANT = "not_relevant"
+    MAIN_SECTION_ONLY = "main_section_only"
+    INCLUDE_ADJACENT_SECTIONS = "include_adjacent_sections"
+    FULL_DOCUMENT = "full_document"
 
 
 class InferenceChunk(BaseChunk):
@@ -236,26 +231,29 @@ class InferenceChunk(BaseChunk):
     semantic_identifier: str
     title: str | None  # Separate from Semantic Identifier though often same
     boost: int
-    recency_bias: float
     score: float | None
     hidden: bool
     is_relevant: bool | None = None
     relevance_explanation: str | None = None
+    # TODO(andrei): Ideally we could improve this to where each value is just a
+    # list of strings.
     metadata: dict[str, str | list[str]]
-    # Matched sections in the chunk. Uses Vespa syntax e.g. <hi>TEXT</hi>
+    # Matched sections in the chunk. Matches are wrapped in <hi>TEXT</hi>
     # to specify that a set of words should be highlighted. For example:
     # ["<hi>the</hi> <hi>answer</hi> is 42", "he couldn't find an <hi>answer</hi>"]
     match_highlights: list[str]
     doc_summary: str
     chunk_context: str
+    source_types: tuple[DocumentSource, ...] | None = None
 
-    # when the doc was last updated
     updated_at: datetime | None
     primary_owners: list[str] | None = None
     secondary_owners: list[str] | None = None
     large_chunk_reference_ids: list[int] = Field(default_factory=list)
 
     is_federated: bool = False
+
+    file_id: str | None = None
 
     @property
     def unique_id(self) -> str:
@@ -315,8 +313,7 @@ class InferenceChunkUncleaned(InferenceChunk):
         inference_chunk_data = {
             k: v
             for k, v in self.model_dump().items()
-            if k
-            not in ["metadata_suffix"]  # May be other fields to throw out in the future
+            if k != "metadata_suffix"  # May be other fields to throw out in the future
         }
         return InferenceChunk(**inference_chunk_data)
 
@@ -346,15 +343,21 @@ class SearchDoc(BaseModel):
     score: float | None = None
     is_relevant: bool | None = None
     relevance_explanation: str | None = None
-    # Matched sections in the doc. Uses Vespa syntax e.g. <hi>TEXT</hi>
+    # Matched sections in the doc. Matches are wrapped in <hi>TEXT</hi>
     # to specify that a set of words should be highlighted. For example:
     # ["<hi>the</hi> <hi>answer</hi> is 42", "the answer is <hi>42</hi>""]
     match_highlights: list[str]
-    # when the doc was last updated
+    source_types: tuple[DocumentSource, ...] | None = None
     updated_at: datetime | None = None
     primary_owners: list[str] | None = None
     secondary_owners: list[str] | None = None
     is_internet: bool = False
+    # Mirrors `InferenceChunk.is_federated`: found at the source, not in the index.
+    is_federated: bool = False
+
+    # Mirrors `InferenceChunk.file_id`. Only present once sections have been
+    # run through `populate_file_ids_on_sections`.
+    file_id: str | None = None
 
     @classmethod
     def from_chunks_or_sections(
@@ -379,6 +382,7 @@ class SearchDoc(BaseModel):
                 link=chunk.source_links[0] if chunk.source_links else None,
                 blurb=chunk.blurb,
                 source_type=chunk.source_type,
+                source_types=chunk.source_types,
                 boost=chunk.boost,
                 hidden=chunk.hidden,
                 metadata=chunk.metadata,
@@ -388,23 +392,76 @@ class SearchDoc(BaseModel):
                 primary_owners=chunk.primary_owners,
                 secondary_owners=chunk.secondary_owners,
                 is_internet=False,
+                is_federated=chunk.is_federated,
+                file_id=chunk.file_id,
             )
             for item in items
         ]
 
-        return search_docs
+        return search_docs  # ty: ignore[invalid-return-type]
 
-    def model_dump(self, *args: list, **kwargs: dict[str, Any]) -> dict[str, Any]:  # type: ignore
-        initial_dict = super().model_dump(*args, **kwargs)  # type: ignore
+    @classmethod
+    def from_saved_search_doc(cls, saved_search_doc: "SavedSearchDoc") -> "SearchDoc":
+        """Convert a SavedSearchDoc to SearchDoc by dropping the db_doc_id field."""
+        saved_search_doc_data = saved_search_doc.model_dump()
+        saved_search_doc_data.pop("db_doc_id", None)
+        return cls(**saved_search_doc_data)
+
+    @classmethod
+    def from_saved_search_docs(
+        cls, saved_search_docs: list["SavedSearchDoc"]
+    ) -> list["SearchDoc"]:
+        return [
+            cls.from_saved_search_doc(saved_search_doc)
+            for saved_search_doc in saved_search_docs
+        ]
+
+    def model_dump(  # ty: ignore[invalid-method-override]
+        self, *args: list, **kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        initial_dict = super().model_dump(
+            *args,
+            **kwargs,  # ty: ignore[invalid-argument-type]
+        )
         initial_dict["updated_at"] = (
             self.updated_at.isoformat() if self.updated_at else None
         )
         return initial_dict
 
 
+def new_or_changed[K](
+    documents: Mapping[K, SearchDoc], earlier: Mapping[K, SearchDoc]
+) -> dict[K, SearchDoc]:
+    """The documents that `earlier` lacks, or holds another copy of: what a
+    step adds to the documents of its run's earlier steps."""
+    return {
+        key: document
+        for key, document in documents.items()
+        if (known := earlier.get(key)) is not document and known != document
+    }
+
+
+class SearchDocsResponse(BaseModel):
+    type: Literal["search_result"] = "search_result"
+    queries: list[str] = Field(default_factory=list)
+    sources: list[str] = Field(default_factory=list)
+    time_filter_start: datetime | None = None
+    time_filter_end: datetime | None = None
+    search_docs: list[SearchDoc]
+    # Maps the citation number to the document id
+    # Since these are no longer just links on the frontend but instead document cards, mapping it to the
+    # document id is  the most staightforward way.
+    citation_mapping: dict[int, str]
+
+    # None uses all retrieved documents; an empty list selects no documents.
+    displayed_docs: list[SearchDoc] | None = None
+    # open_url only: the requested URLs that these documents answer.
+    opened_urls: list[str] = Field(default_factory=list)
+
+
 class SavedSearchDoc(SearchDoc):
     db_doc_id: int
-    score: float = 0.0
+    score: float | None = 0.0
 
     @classmethod
     def from_search_doc(
@@ -432,7 +489,7 @@ class SavedSearchDoc(SearchDoc):
         return cls(
             # db_doc_id can be a filler value since these docs are not saved to the database.
             db_doc_id=0,
-            document_id="INTERNET_SEARCH_DOC_" + url,
+            document_id=WEB_SEARCH_PREFIX + url,
             chunk_ind=0,
             semantic_identifier=url,
             link=url,
@@ -454,7 +511,9 @@ class SavedSearchDoc(SearchDoc):
     def __lt__(self, other: Any) -> bool:
         if not isinstance(other, SavedSearchDoc):
             return NotImplemented
-        return self.score < other.score
+        self_score = self.score if self.score is not None else 0.0
+        other_score = other.score if other.score is not None else 0.0
+        return self_score < other_score
 
 
 class SavedSearchDocWithContent(SavedSearchDoc):
@@ -464,21 +523,53 @@ class SavedSearchDocWithContent(SavedSearchDoc):
     content: str
 
 
-class RetrievalDocs(BaseModel):
-    top_documents: list[SavedSearchDoc]
+class PersonaSearchInfo(BaseModel):
+    """Snapshot of persona data needed by the search pipeline.
+
+    Extracted from the ORM Persona before the DB session is released so that
+    SearchTool and search_pipeline never lazy-load relationships post-commit.
+    """
+
+    document_set_names: list[str]
+    search_start_date: datetime | None
+    attached_document_ids: list[str]
+    hierarchy_node_ids: list[int]
 
 
-class SearchResponse(RetrievalDocs):
-    llm_indices: list[int]
+class SearchCycle(BaseModel):
+    """One internal_search cycle this turn, as context for the next decision."""
+
+    cycle_number: int
+    queries: list[str]
+    searched_sources: list[str]
 
 
-class RetrievalMetricsContainer(BaseModel):
-    search_type: SearchType
-    metrics: list[ChunkMetric]  # This contains the scores for retrieval as well
+class DocumentTimeField(StrEnum):
+    CREATED_AT = "created_at"
+    UPDATED_AT = "updated_at"
 
 
-class RerankMetricsContainer(BaseModel):
-    """The score held by this is the un-boosted, averaged score of the ensemble cross-encoders"""
+class TimeFilter(BaseModel):
+    """The document date the conversation scopes on (created vs updated) and
+    the inclusive (start, end) window; either bound may be None (open)."""
 
-    metrics: list[ChunkMetric]
-    raw_similarity_scores: list[float]
+    field: DocumentTimeField
+    start: datetime | None = None
+    end: datetime | None = None
+
+    def apply_to(self, filters: BaseFilters) -> BaseFilters:
+        """Return a copy of `filters` with this window intersected onto the
+        matching range field, so the inferred window can narrow but never widen
+        a caller-selected restriction. A disjoint inferred window is dropped —
+        the explicit range wins over silently matching nothing."""
+        filters = filters.model_copy()
+        window = TimeRange(start=self.start, end=self.end)
+        if self.field is DocumentTimeField.CREATED_AT:
+            merged = window.intersect(filters.created_at_range)
+            if not merged.is_empty():
+                filters.created_at_range = merged
+        else:
+            merged = window.intersect(filters.updated_at_range)
+            if not merged.is_empty():
+                filters.updated_at_range = merged
+        return filters

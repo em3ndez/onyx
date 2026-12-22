@@ -1,212 +1,289 @@
-from typing import cast
+from collections.abc import Callable, Sequence
 from uuid import UUID
 
 from pydantic import BaseModel
-from pydantic import Field
 from sqlalchemy.orm import Session
 
-from onyx.auth.oauth_token_manager import OAuthTokenManager
-from onyx.chat.models import AnswerStyleConfig
-from onyx.chat.models import CitationConfig
-from onyx.chat.models import DocumentPruningConfig
-from onyx.chat.models import PromptConfig
-from onyx.configs.app_configs import AZURE_IMAGE_API_BASE
-from onyx.configs.app_configs import AZURE_IMAGE_API_KEY
-from onyx.configs.app_configs import AZURE_IMAGE_API_VERSION
-from onyx.configs.app_configs import AZURE_IMAGE_DEPLOYMENT_NAME
-from onyx.configs.app_configs import IMAGE_MODEL_NAME
-from onyx.configs.constants import TMP_DRALPHA_PERSONA_NAME
-from onyx.configs.model_configs import GEN_AI_TEMPERATURE
-from onyx.context.search.enums import LLMEvaluationType
-from onyx.context.search.enums import OptionalSearchSetting
-from onyx.context.search.models import InferenceSection
-from onyx.context.search.models import RerankingDetails
-from onyx.context.search.models import RetrievalDetails
-from onyx.db.enums import MCPAuthenticationPerformer
-from onyx.db.enums import MCPAuthenticationType
-from onyx.db.kg_config import get_kg_config_settings
-from onyx.db.llm import fetch_existing_llm_providers
-from onyx.db.mcp import get_all_mcp_tools_for_server
-from onyx.db.mcp import get_mcp_server_by_id
-from onyx.db.mcp import get_user_connection_config
-from onyx.db.models import Persona
+from onyx.configs.app_configs import DISABLE_VECTOR_DB
+from onyx.configs.chat_configs import DISABLE_POSTGRES_QUERY_TOOL
+from onyx.context.search.models import BaseFilters
+from onyx.db.chat import get_saved_tool_options
+from onyx.db.engine.sql_engine import get_session_with_current_tenant_if_none
+from onyx.db.image_generation import fetch_default_image_model
+from onyx.db.llm import can_user_generate_images
 from onyx.db.models import User
-from onyx.db.oauth_config import get_oauth_config
-from onyx.file_store.models import InMemoryChatFile
+from onyx.db.search_settings import get_current_search_settings
+from onyx.db.tools import get_builtin_tool
+from onyx.document_index.factory import get_default_document_index
+from onyx.file_store.models import SessionFile
+from onyx.image_gen.exceptions import ImageGenerationNotConfiguredError
+from onyx.image_gen.generation import resolve_image_model
+from onyx.integrations.chat_tools import build_integration_chat_tools
+from onyx.integrations.models import ApprovalMode
 from onyx.llm.interfaces import LLM
-from onyx.llm.interfaces import LLMConfig
-from onyx.natural_language_processing.utils import get_tokenizer
 from onyx.onyxbot.slack.models import SlackContext
 from onyx.tools.built_in_tools import get_built_in_tool_by_id
-from onyx.tools.models import DynamicSchemaInfo
-from onyx.tools.tool import Tool
-from onyx.tools.tool_implementations.custom.custom_tool import (
-    build_custom_tools_from_openapi_schema_and_headers,
+from onyx.tools.interface import Tool
+from onyx.tools.models import (
+    IntegrationChatRequest,
+    PersonaToolConfiguration,
+    SearchToolUsage,
+    ToolConfiguration,
+    ToolOptions,
 )
+from onyx.tools.tool_implementations.file_reader.file_reader_tool import FileReaderTool
 from onyx.tools.tool_implementations.images.image_generation_tool import (
     ImageGenerationTool,
 )
-from onyx.tools.tool_implementations.knowledge_graph.knowledge_graph_tool import (
-    KnowledgeGraphTool,
-)
 from onyx.tools.tool_implementations.mcp.mcp_tool import MCPTool
-from onyx.tools.tool_implementations.python.python_tool import (
-    PythonTool,
+from onyx.tools.tool_implementations.memory.bio_tool import MEMORY_TOOLS
+from onyx.tools.tool_implementations.memory.memory_tool import (
+    MemoryTool,
 )
+from onyx.tools.tool_implementations.open_url.open_url_tool import (
+    OPEN_URL_SHAPES,
+    OpenURLTool,
+)
+from onyx.tools.tool_implementations.postgres.postgres_tool import PostgresTool
+from onyx.tools.tool_implementations.postgres.scope import build_document_scope
 from onyx.tools.tool_implementations.search.search_tool import SearchTool
-from onyx.tools.tool_implementations.web_search.web_search_tool import (
-    WebSearchTool,
-)
-from onyx.tools.utils import compute_all_tool_tokens
-from onyx.tools.utils import explicit_tool_calling_supported
-from onyx.utils.headers import header_dict_to_header_list
+from onyx.tools.tool_implementations.web_search.web_search_tool import WebSearchTool
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
 
 
 class SearchToolConfig(BaseModel):
-    answer_style_config: AnswerStyleConfig = Field(
-        default_factory=lambda: AnswerStyleConfig(citation_config=CitationConfig())
-    )
-    document_pruning_config: DocumentPruningConfig = Field(
-        default_factory=DocumentPruningConfig
-    )
-    retrieval_options: RetrievalDetails = Field(default_factory=RetrievalDetails)
-    rerank_settings: RerankingDetails | None = None
-    selected_sections: list[InferenceSection] | None = None
-    chunks_above: int = 0
-    chunks_below: int = 0
-    full_doc: bool = False
-    latest_query_files: list[InMemoryChatFile] | None = None
-    # Use with care, should only be used for OnyxBot in channels with multiple users
-    bypass_acl: bool = False
+    user_selected_filters: BaseFilters | None = None
+    # Document index metadata filters for overflowing user files.  These are NOT the
+    # IDs of the current project/persona — they are only set when the
+    # project's/persona's user files didn't fit in the LLM context window and
+    # must be found via vector DB search instead.
+    project_id_filter: int | None = None
+    persona_id_filter: int | None = None
+    additional_context: str | None = None
+    slack_context: SlackContext | None = None
+    enable_slack_search: bool = True
+    auto_detect_filters: bool = True
 
 
-class WebSearchToolConfig(BaseModel):
-    answer_style_config: AnswerStyleConfig = Field(
-        default_factory=lambda: AnswerStyleConfig(
-            citation_config=CitationConfig(all_docs_useful=True)
-        )
-    )
-    document_pruning_config: DocumentPruningConfig = Field(
-        default_factory=DocumentPruningConfig
-    )
-
-
-class ImageGenerationToolConfig(BaseModel):
-    pass
+class FileReaderToolConfig(BaseModel):
+    user_file_ids: list[UUID] = []
+    chat_file_ids: list[UUID] = []
+    # An earlier turn of the chat saved a tool output file.
+    chat_has_tool_files: bool = False
 
 
 class CustomToolConfig(BaseModel):
     chat_session_id: UUID | None = None
     message_id: int | None = None
+    # The files of the chat that its agent can use.
+    session_files: list[SessionFile] = []
     additional_headers: dict[str, str] | None = None
+    mcp_headers: dict[str, str] | None = None
+    # Header values for tool argument overrides, by lowercase name.
+    argument_headers: dict[str, str] = {}
 
 
-def _get_image_generation_config(llm: LLM, db_session: Session) -> LLMConfig:
-    """Helper function to get image generation LLM config based on available providers"""
-    if llm and llm.config.api_key and llm.config.model_provider == "openai":
-        return LLMConfig(
-            model_provider=llm.config.model_provider,
-            model_name=IMAGE_MODEL_NAME,
-            temperature=GEN_AI_TEMPERATURE,
-            api_key=llm.config.api_key,
-            api_base=llm.config.api_base,
-            api_version=llm.config.api_version,
-            max_input_tokens=llm.config.max_input_tokens,
+def _require_chat_session_id(
+    custom_tool_config: CustomToolConfig | None, tool_name: str
+) -> UUID:
+    """Generated files are scoped to the chat session that produced them, so
+    the tools that write them cannot be built without one."""
+    if custom_tool_config is None or custom_tool_config.chat_session_id is None:
+        raise ValueError(
+            f"{tool_name} requires CustomToolConfig.chat_session_id: generated "
+            "files are scoped to the chat session that produced them"
         )
+    return custom_tool_config.chat_session_id
 
-    if llm.config.model_provider == "azure" and AZURE_IMAGE_API_KEY is not None:
-        return LLMConfig(
-            model_provider="azure",
-            model_name=f"azure/{AZURE_IMAGE_DEPLOYMENT_NAME}",
-            temperature=GEN_AI_TEMPERATURE,
-            api_key=AZURE_IMAGE_API_KEY,
-            api_base=AZURE_IMAGE_API_BASE,
-            api_version=AZURE_IMAGE_API_VERSION,
-            deployment_name=AZURE_IMAGE_DEPLOYMENT_NAME,
-            max_input_tokens=llm.config.max_input_tokens,
-        )
 
-    # Fallback to checking for OpenAI provider in database
-    llm_providers = fetch_existing_llm_providers(db_session)
-    openai_provider = next(
-        iter(
-            [
-                llm_provider
-                for llm_provider in llm_providers
-                if llm_provider.provider == "openai"
-            ]
-        ),
-        None,
-    )
-
-    if not openai_provider or not openai_provider.api_key:
-        raise ValueError("Image generation tool requires an OpenAI API key")
-
-    return LLMConfig(
-        model_provider=openai_provider.provider,
-        model_name=IMAGE_MODEL_NAME,
-        temperature=GEN_AI_TEMPERATURE,
-        api_key=openai_provider.api_key,
-        api_base=openai_provider.api_base,
-        api_version=openai_provider.api_version,
-        max_input_tokens=llm.config.max_input_tokens,
+def should_disable_open_url_web_fetch(
+    persona_tools: Sequence[ToolConfiguration],
+    tool_options: ToolOptions | None,
+) -> bool:
+    """OpenURLTool is hidden from the chat tool toggles (chat_selectable=False)
+    but reaches the live internet on its own via the crawler fallback. Treat an
+    explicit exclusion of WebSearchTool as disabling OpenURLTool's web
+    fetching, so that turning off web search for a message actually cuts off
+    web access — while pasted links can still be served from indexed
+    documents."""
+    if tool_options is None:
+        return False
+    return any(
+        tool.in_code_tool_id == WebSearchTool.__name__
+        and not tool_options.allows_tool(tool.id)
+        for tool in persona_tools
     )
 
 
-# Note: this is not very clear / not the way things should generally be done. (+impure function)
-# TODO: refactor the tool config flow to be easier
-def _configure_document_pruning_for_tool_config(
-    tool_config: SearchToolConfig | WebSearchToolConfig,
+def postgres_query_tool_for_turn(
     tools: list[Tool],
-    llm: LLM,
-) -> None:
-    """Helper function to configure document pruning settings for tool configs"""
-    tool_config.document_pruning_config.tool_num_tokens = compute_all_tool_tokens(
-        tools,
-        get_tokenizer(
-            model_name=llm.config.model_name,
-            provider_type=llm.config.model_provider,
+    user: User,
+    configuration: PersonaToolConfiguration,
+    search_tool_config: SearchToolConfig | None,
+) -> PostgresTool | None:
+    """The postgres_query tool for a turn that has internal search, scoped to
+    the same knowledge; None without search or when the deployment turns the
+    tool off."""
+    if DISABLE_POSTGRES_QUERY_TOOL or not any(
+        isinstance(tool, SearchTool) for tool in tools
+    ):
+        return None
+    return PostgresTool(
+        user=user,
+        scope=build_document_scope(
+            persona_search=configuration.search,
+            user_selected_filters=(
+                search_tool_config.user_selected_filters if search_tool_config else None
+            ),
+            project_id_filter=(
+                search_tool_config.project_id_filter if search_tool_config else None
+            ),
+            persona_id_filter=(
+                search_tool_config.persona_id_filter if search_tool_config else None
+            ),
         ),
     )
-    tool_config.document_pruning_config.using_tool_message = (
-        explicit_tool_calling_supported(
-            llm.config.model_provider, llm.config.model_name
-        )
+
+
+def _chat_approval_options(
+    db_session: Session,
+    chat_session_id: UUID | None,
+    tool_options: ToolOptions | None,
+) -> ToolOptions | None:
+    """The options that hold the chat's approval mode and action picks. A chat
+    that saves its options shares them with every client and with a resumed
+    run, so they come from the saved copy; a chat that saves none uses the
+    turn's."""
+    saved = (
+        get_saved_tool_options(db_session, chat_session_id)
+        if chat_session_id is not None
+        else None
+    )
+    return saved if saved is not None else tool_options
+
+
+def integration_chat_request(
+    db_session: Session,
+    configuration: PersonaToolConfiguration,
+    custom_tool_config: CustomToolConfig,
+    tool_options: ToolOptions | None,
+    approval_mode: ApprovalMode,
+) -> IntegrationChatRequest:
+    """What a turn builds its integration tools from: the agent's links, the
+    chat's tool options and approval mode, and the request's headers."""
+    approval_options = _chat_approval_options(
+        db_session, custom_tool_config.chat_session_id, tool_options
+    )
+    return IntegrationChatRequest(
+        persona_id=configuration.persona_id,
+        integration_links=configuration.integration_links,
+        approval_mode=approval_mode,
+        chat_session_id=custom_tool_config.chat_session_id,
+        message_id=custom_tool_config.message_id,
+        session_files=custom_tool_config.session_files,
+        additional_headers=custom_tool_config.additional_headers or {},
+        mcp_headers=custom_tool_config.mcp_headers,
+        argument_headers=custom_tool_config.argument_headers,
+        allowed_integrations=(
+            tool_options.allowed_integrations() if tool_options else None
+        ),
+        chat_auto=approval_options.chat_auto() if approval_options else False,
     )
 
 
 def construct_tools(
-    persona: Persona,
-    prompt_config: PromptConfig,
-    db_session: Session,
-    user: User | None,
+    configuration: PersonaToolConfiguration,
+    user: User,
     llm: LLM,
-    fast_llm: LLM,
-    run_search_setting: OptionalSearchSetting,
+    enable_memory_tool: bool,
+    read_memories: bool,
+    db_session: Session | None = None,
     search_tool_config: SearchToolConfig | None = None,
-    internet_search_tool_config: WebSearchToolConfig | None = None,
-    image_generation_tool_config: ImageGenerationToolConfig | None = None,
     custom_tool_config: CustomToolConfig | None = None,
-    allowed_tool_ids: list[int] | None = None,
-    slack_context: SlackContext | None = None,
-) -> dict[int, list[Tool]]:
-    """Constructs tools based on persona configuration and available APIs.
+    file_reader_tool_config: FileReaderToolConfig | None = None,
+    tool_options: ToolOptions | None = None,
+    search_usage_forcing_setting: SearchToolUsage = SearchToolUsage.AUTO,
+    selection_llm_factory: Callable[[], LLM] | None = None,
+    approval_mode: ApprovalMode = ApprovalMode.INTERACTIVE,
+) -> list[Tool]:
+    """Build the built-in tools from captured settings and the tools of the
+    integrations the agent can use, with current credentials and policies.
+    A Blocked action is never built; ``approval_mode`` decides what an Ask
+    action does."""
+    with get_session_with_current_tenant_if_none(db_session) as db_session:
+        return _construct_tools_impl(
+            configuration=configuration,
+            db_session=db_session,
+            user=user,
+            llm=llm,
+            enable_memory_tool=enable_memory_tool,
+            read_memories=read_memories,
+            selection_llm_factory=selection_llm_factory,
+            search_tool_config=search_tool_config,
+            custom_tool_config=custom_tool_config,
+            file_reader_tool_config=file_reader_tool_config,
+            tool_options=tool_options,
+            search_usage_forcing_setting=search_usage_forcing_setting,
+            approval_mode=approval_mode,
+        )
 
-    Will simply skip tools that are not allowed/available."""
-    tool_dict: dict[int, list[Tool]] = {}
 
-    mcp_tool_cache: dict[int, dict[int, MCPTool]] = {}
-    # Get user's OAuth token if available
-    user_oauth_token = None
-    if user and user.oauth_accounts:
-        user_oauth_token = user.oauth_accounts[0].access_token
+def _construct_tools_impl(
+    configuration: PersonaToolConfiguration,
+    db_session: Session,
+    user: User,
+    llm: LLM,
+    enable_memory_tool: bool,
+    read_memories: bool,
+    search_tool_config: SearchToolConfig | None = None,
+    custom_tool_config: CustomToolConfig | None = None,
+    file_reader_tool_config: FileReaderToolConfig | None = None,
+    tool_options: ToolOptions | None = None,
+    search_usage_forcing_setting: SearchToolUsage = SearchToolUsage.AUTO,
+    selection_llm_factory: Callable[[], LLM] | None = None,
+    approval_mode: ApprovalMode = ApprovalMode.INTERACTIVE,
+) -> list[Tool]:
+    tools: list[Tool] = []
 
-    for db_tool_model in persona.tools:
-        # If allowed_tool_ids is specified, skip tools not in the allowed list
-        if allowed_tool_ids is not None and db_tool_model.id not in allowed_tool_ids:
+    persona_tool_names = [t.name for t in configuration.tools]
+    logger.debug(
+        "Constructing tools for persona '%s' (id=%s): %s",
+        configuration.persona_name,
+        configuration.persona_id,
+        persona_tool_names,
+    )
+
+    search_settings = get_current_search_settings(db_session)
+    document_index = get_default_document_index(search_settings, None)
+
+    def _build_search_tool(tool_id: int, config: SearchToolConfig) -> SearchTool:
+        return SearchTool(
+            tool_id=tool_id,
+            user=user,
+            persona_search_info=configuration.search,
+            llm=llm,
+            selection_llm_factory=selection_llm_factory,
+            document_index=document_index,
+            user_selected_filters=config.user_selected_filters,
+            project_id_filter=config.project_id_filter,
+            persona_id_filter=config.persona_id_filter,
+            slack_context=config.slack_context,
+            enable_slack_search=config.enable_slack_search,
+            auto_detect_filters=config.auto_detect_filters,
+        )
+
+    open_url_web_fetch_disabled = should_disable_open_url_web_fetch(
+        configuration.tools, tool_options
+    )
+
+    added_search_tool = False
+    for db_tool_model in configuration.tools:
+        if not db_tool_model.enabled:
+            continue
+
+        if tool_options is not None and not tool_options.allows_tool(db_tool_model.id):
             continue
 
         if db_tool_model.in_code_tool_id:
@@ -227,207 +304,183 @@ def construct_tools(
                 )
                 continue
 
-            # Handle Search Tool
-            if (
-                tool_cls.__name__ == SearchTool.__name__
-                and run_search_setting != OptionalSearchSetting.NEVER
-            ):
+            if tool_cls.__name__ == SearchTool.__name__:
+                added_search_tool = True
+                if search_usage_forcing_setting == SearchToolUsage.DISABLED:
+                    continue
+
                 if not search_tool_config:
                     search_tool_config = SearchToolConfig()
 
-                search_tool = SearchTool(
-                    tool_id=db_tool_model.id,
-                    db_session=db_session,
-                    user=user,
-                    persona=persona,
-                    retrieval_options=search_tool_config.retrieval_options,
-                    prompt_config=prompt_config,
-                    llm=llm,
-                    fast_llm=fast_llm,
-                    document_pruning_config=search_tool_config.document_pruning_config,
-                    answer_style_config=search_tool_config.answer_style_config,
-                    selected_sections=search_tool_config.selected_sections,
-                    chunks_above=search_tool_config.chunks_above,
-                    chunks_below=search_tool_config.chunks_below,
-                    full_doc=search_tool_config.full_doc,
-                    evaluation_type=(
-                        LLMEvaluationType.BASIC
-                        if persona.llm_relevance_filter
-                        else LLMEvaluationType.SKIP
-                    ),
-                    rerank_settings=search_tool_config.rerank_settings,
-                    bypass_acl=search_tool_config.bypass_acl,
-                    slack_context=slack_context,  # Pass the Slack context
-                )
-                tool_dict[db_tool_model.id] = [search_tool]
+                tools.append(_build_search_tool(db_tool_model.id, search_tool_config))
 
-            # Handle Image Generation Tool
             elif tool_cls.__name__ == ImageGenerationTool.__name__:
-                if not image_generation_tool_config:
-                    image_generation_tool_config = ImageGenerationToolConfig()
-
-                img_generation_llm_config = _get_image_generation_config(
-                    llm, db_session
-                )
-
-                tool_dict[db_tool_model.id] = [
-                    ImageGenerationTool(
-                        api_key=cast(str, img_generation_llm_config.api_key),
-                        api_base=img_generation_llm_config.api_base,
-                        api_version=img_generation_llm_config.api_version,
-                        model=img_generation_llm_config.model_name,
-                        tool_id=db_tool_model.id,
+                # The default image model's provider limits its users and
+                # agents, as a chat model's does.
+                image_model = fetch_default_image_model(db_session)
+                if not can_user_generate_images(
+                    db_session, user, configuration.persona_id, image_model
+                ):
+                    logger.debug(
+                        "Skipping tool %s: the user cannot use the default "
+                        "image model's provider",
+                        tool_cls.__name__,
                     )
-                ]
-
-            # Handle Internet Search Tool
-            elif tool_cls.__name__ == WebSearchTool.__name__:
-                if not internet_search_tool_config:
-                    internet_search_tool_config = WebSearchToolConfig()
-
+                    continue
                 try:
-                    tool_dict[db_tool_model.id] = [
-                        WebSearchTool(tool_id=db_tool_model.id)
-                    ]
-                except ValueError as e:
-                    logger.error(f"Failed to initialize Internet Search Tool: {e}")
-                    raise ValueError(
-                        "Internet search tool requires a search provider API key, please contact your Onyx admin to get it added!"
+                    image_target = resolve_image_model(image_model)
+                except ImageGenerationNotConfiguredError:
+                    logger.debug(
+                        "Skipping tool %s: no usable default image model",
+                        tool_cls.__name__,
                     )
-
-            # Handle KG Tool
-            elif tool_cls.__name__ == KnowledgeGraphTool.__name__:
-
-                # skip the knowledge graph tool if KG is not enabled/exposed
-                kg_config = get_kg_config_settings()
-                if not kg_config.KG_ENABLED or not kg_config.KG_EXPOSED:
-                    logger.debug("Knowledge Graph Tool is not enabled/exposed")
                     continue
 
-                if persona.name != TMP_DRALPHA_PERSONA_NAME:
-                    # TODO: remove this after the beta period
-                    raise ValueError(
-                        f"The Knowledge Graph Tool should only be used by the '{TMP_DRALPHA_PERSONA_NAME}' Agent."
+                tools.append(
+                    ImageGenerationTool(
+                        image_generation_credentials=image_target.credentials,
+                        provider=image_target.provider_name,
+                        model=image_target.model,
+                        tool_id=db_tool_model.id,
+                        chat_session_id=_require_chat_session_id(
+                            custom_tool_config, ImageGenerationTool.__name__
+                        ),
+                        user_id=user.id,
                     )
-                tool_dict[db_tool_model.id] = [
-                    KnowledgeGraphTool(tool_id=db_tool_model.id)
-                ]
-
-            # Handle Python Tool
-            elif tool_cls.__name__ == "PythonTool":
-                tool_dict[db_tool_model.id] = [PythonTool(tool_id=db_tool_model.id)]
-
-        # Handle custom tools
-        elif db_tool_model.openapi_schema:
-            if not custom_tool_config:
-                custom_tool_config = CustomToolConfig()
-
-            # Determine which OAuth token to use
-            oauth_token_for_tool = None
-
-            # Priority 1: OAuth config (per-tool OAuth)
-            if db_tool_model.oauth_config_id and user:
-                oauth_config = get_oauth_config(
-                    db_tool_model.oauth_config_id, db_session
                 )
-                if oauth_config:
-                    token_manager = OAuthTokenManager(oauth_config, user.id, db_session)
-                    oauth_token_for_tool = token_manager.get_valid_access_token()
-                    if not oauth_token_for_tool:
-                        logger.warning(
-                            f"No valid OAuth token found for tool {db_tool_model.id} "
-                            f"with OAuth config {db_tool_model.oauth_config_id}"
-                        )
 
-            # Priority 2: Passthrough auth (user's login OAuth token)
-            elif db_tool_model.passthrough_auth:
-                oauth_token_for_tool = user_oauth_token
+            elif tool_cls.__name__ == WebSearchTool.__name__:
+                try:
+                    tools.append(WebSearchTool(tool_id=db_tool_model.id))
+                except ValueError as e:
+                    logger.error("Failed to initialize Internet Search Tool: %s", e)
+                    raise ValueError(
+                        "Internet search tool requires a search provider API key, please contact your Onyx admin to get it added!"
+                    ) from e
 
-            tool_dict[db_tool_model.id] = cast(
-                list[Tool],
-                build_custom_tools_from_openapi_schema_and_headers(
-                    tool_id=db_tool_model.id,
-                    openapi_schema=db_tool_model.openapi_schema,
-                    dynamic_schema_info=DynamicSchemaInfo(
-                        chat_session_id=custom_tool_config.chat_session_id,
-                        message_id=custom_tool_config.message_id,
-                    ),
-                    custom_headers=(db_tool_model.custom_headers or [])
-                    + (
-                        header_dict_to_header_list(
-                            custom_tool_config.additional_headers or {}
+            elif tool_cls.__name__ == OpenURLTool.__name__:
+                if open_url_web_fetch_disabled and DISABLE_VECTOR_DB:
+                    # Without an index, open_url can serve nothing once web
+                    # fetching is off (crawl-only deployments).
+                    logger.debug(
+                        "Skipping OpenURLTool: WebSearchTool is excluded for "
+                        "this message and no document index is available"
+                    )
+                    continue
+                try:
+                    tools.append(
+                        OpenURLTool(
+                            tool_id=db_tool_model.id,
+                            document_index=document_index,
+                            user=user,
+                            web_fetch_disabled=open_url_web_fetch_disabled,
+                            shape=OPEN_URL_SHAPES[llm.config.tool_family],
                         )
-                    ),
-                    user_oauth_token=oauth_token_for_tool,
-                ),
+                    )
+                except RuntimeError as e:
+                    logger.error("Failed to initialize Open URL Tool: %s", e)
+                    raise ValueError(
+                        "Open URL tool requires a web content provider, please contact your Onyx admin to get it configured!"
+                    ) from e
+
+            elif tool_cls.__name__ == FileReaderTool.__name__:
+                tools.append(
+                    _file_reader_tool(
+                        db_tool_model.id, file_reader_tool_config, custom_tool_config
+                    )
+                )
+
+    if (
+        not added_search_tool
+        and search_usage_forcing_setting == SearchToolUsage.ENABLED
+        and not DISABLE_VECTOR_DB
+    ):
+        search_tool_db_model = get_builtin_tool(db_session, SearchTool)
+        # The chat's tool toggles still turn the search off.
+        if tool_options is None or tool_options.allows_tool(search_tool_db_model.id):
+            tools.append(
+                _build_search_tool(
+                    search_tool_db_model.id, search_tool_config or SearchToolConfig()
+                )
             )
 
-        # Handle MCP tools
-        elif db_tool_model.mcp_server_id:
-            if db_tool_model.mcp_server_id in mcp_tool_cache:
-                tool_dict[db_tool_model.id] = [
-                    mcp_tool_cache[db_tool_model.mcp_server_id][db_tool_model.id]
-                ]
-                continue
-
-            mcp_server = get_mcp_server_by_id(db_tool_model.mcp_server_id, db_session)
-
-            # Get user-specific connection config if needed
-            connection_config = None
-            user_email = user.email if user else ""
-
-            if (
-                mcp_server.auth_type == MCPAuthenticationType.API_TOKEN
-                or mcp_server.auth_type == MCPAuthenticationType.OAUTH
-            ):
-                # If server has a per-user template, only use that user's config
-                if mcp_server.auth_performer == MCPAuthenticationPerformer.PER_USER:
-                    connection_config = get_user_connection_config(
-                        mcp_server.id, user_email, db_session
-                    )
-                else:
-                    # No per-user template: use admin config
-                    connection_config = mcp_server.admin_connection_config
-
-            # Get all saved tools for this MCP server
-            saved_tools = get_all_mcp_tools_for_server(mcp_server.id, db_session)
-
-            # Find the specific tool that this database entry represents
-            expected_tool_name = db_tool_model.display_name
-
-            mcp_tool_cache[db_tool_model.mcp_server_id] = {}
-            # Find the matching tool definition
-            for saved_tool in saved_tools:
-                # Create MCPTool instance for this specific tool
-                mcp_tool = MCPTool(
-                    tool_id=saved_tool.id,
-                    mcp_server=mcp_server,
-                    tool_name=saved_tool.name,
-                    tool_description=saved_tool.description,
-                    tool_definition=saved_tool.mcp_input_schema or {},
-                    connection_config=connection_config,
-                    user_email=user_email,
+    # The memory functions come whenever the user has the memory tool
+    # enabled, bypassing persona tool associations and the tool options.
+    if enable_memory_tool:
+        try:
+            memory_tool_id = get_builtin_tool(db_session, MemoryTool).id
+        except RuntimeError:
+            logger.warning(
+                "MemoryTool not found in the database. Run the latest alembic migration to seed it."
+            )
+        else:
+            chat_session_id = (
+                custom_tool_config.chat_session_id if custom_tool_config else None
+            )
+            tools.extend(
+                tool(
+                    memory_tool_id,
+                    user.id,
+                    chat_session_id,
+                    read_memories,
+                    llm,
                 )
-                mcp_tool_cache[db_tool_model.mcp_server_id][saved_tool.id] = mcp_tool
+                for tool in MEMORY_TOOLS[llm.config.tool_family]
+            )
 
-                if saved_tool.id == db_tool_model.id:
-                    tool_dict[saved_tool.id] = [cast(Tool, mcp_tool)]
-            if db_tool_model.id not in tool_dict:
-                logger.warning(
-                    f"Tool '{expected_tool_name}' not found in MCP server '{mcp_server.name}'"
-                )
+    postgres_tool = postgres_query_tool_for_turn(
+        tools, user, configuration, search_tool_config
+    )
+    if postgres_tool is not None:
+        tools.append(postgres_tool)
 
-    tools: list[Tool] = []
-    for tool_list in tool_dict.values():
-        tools.extend(tool_list)
-
-    # factor in tool definition size when pruning
-    if search_tool_config:
-        _configure_document_pruning_for_tool_config(search_tool_config, tools, llm)
-
-    if internet_search_tool_config:
-        _configure_document_pruning_for_tool_config(
-            internet_search_tool_config, tools, llm
+    custom_tool_config = custom_tool_config or CustomToolConfig()
+    integration_tools = build_integration_chat_tools(
+        db_session,
+        user,
+        integration_chat_request(
+            db_session,
+            configuration,
+            custom_tool_config,
+            tool_options,
+            approval_mode,
+        ),
+    )
+    # A tool can return a text file at any step, and the tools are fixed for
+    # the turn, so read_file comes with every turn that can have tool files,
+    # whatever the agent's tools and the vector DB setting.
+    if (
+        custom_tool_config.chat_session_id is not None
+        and not any(isinstance(tool, FileReaderTool) for tool in tools)
+        and (
+            (
+                file_reader_tool_config is not None
+                and file_reader_tool_config.chat_has_tool_files
+            )
+            or any(isinstance(tool, MCPTool) for tool in integration_tools)
         )
+    ):
+        tools.append(
+            _file_reader_tool(
+                get_builtin_tool(db_session, FileReaderTool).id,
+                file_reader_tool_config,
+                custom_tool_config,
+            )
+        )
+    return tools + integration_tools
 
-    return tool_dict
+
+def _file_reader_tool(
+    tool_id: int,
+    config: FileReaderToolConfig | None,
+    custom_tool_config: CustomToolConfig | None,
+) -> FileReaderTool:
+    config = config or FileReaderToolConfig()
+    return FileReaderTool(
+        tool_id=tool_id,
+        user_file_ids=config.user_file_ids,
+        chat_file_ids=config.chat_file_ids,
+        chat_session_id=custom_tool_config.chat_session_id
+        if custom_tool_config
+        else None,
+    )

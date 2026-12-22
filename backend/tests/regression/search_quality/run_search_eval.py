@@ -4,22 +4,20 @@ import os
 import sys
 import time
 from collections import defaultdict
-from concurrent.futures import as_completed
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
-from threading import Event
-from threading import Lock
-from threading import Semaphore
+from threading import Event, Lock, Semaphore
 from typing import cast
 
-import matplotlib.pyplot as plt  # type: ignore
+import matplotlib.pyplot as plt
 import requests
 from dotenv import load_dotenv
-from matplotlib.patches import Patch  # type: ignore
+from matplotlib.patches import Patch
 from pydantic import ValidationError
 from requests.exceptions import RequestException
-from retry import retry
+
+from onyx.utils.retry_wrapper import retry_builder
 
 # add onyx/backend to path (since this isn't done automatically when running as a script)
 current_dir = Path(__file__).parent
@@ -37,33 +35,33 @@ load_dotenv(env_path)
 # pylint: disable=E402
 # flake8: noqa: E402
 
-from onyx.server.query_and_chat.models import OneShotQARequest
-from onyx.server.query_and_chat.models import OneShotQAResponse
-from onyx.chat.models import ThreadMessage
-from onyx.configs.app_configs import POSTGRES_API_SERVER_POOL_OVERFLOW
-from onyx.configs.app_configs import POSTGRES_API_SERVER_POOL_SIZE
-from onyx.configs.app_configs import AUTH_TYPE
-from onyx.configs.constants import AuthType
-from onyx.configs.constants import MessageType
-from onyx.context.search.enums import OptionalSearchSetting
-from onyx.context.search.models import IndexFilters
-from onyx.context.search.models import RetrievalDetails
-from onyx.db.engine.sql_engine import get_session_with_tenant
-from onyx.db.engine.sql_engine import SqlEngine
+from ee.onyx.server.query_and_chat.models import (
+    SearchFullResponse,
+    SendSearchQueryRequest,
+)
+from onyx.configs.app_configs import (
+    POSTGRES_API_SERVER_POOL_OVERFLOW,
+    POSTGRES_API_SERVER_POOL_SIZE,
+)
+from onyx.context.search.models import BaseFilters, SavedSearchDoc
+from onyx.db.engine.sql_engine import SqlEngine, get_session_with_tenant
 from onyx.utils.logger import setup_logger
-from shared_configs.configs import MULTI_TENANT
-from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
-from tests.regression.search_quality.models import AnalysisSummary
-from tests.regression.search_quality.models import CombinedMetrics
-from tests.regression.search_quality.models import EvalConfig
-from tests.regression.search_quality.models import OneshotQAResult
-from tests.regression.search_quality.models import TestQuery
-from tests.regression.search_quality.utils import compute_overall_scores
-from tests.regression.search_quality.utils import find_document_id
-from tests.regression.search_quality.utils import get_federated_sources
-from tests.regression.search_quality.utils import LazyJsonWriter
-from tests.regression.search_quality.utils import ragas_evaluate
-from tests.regression.search_quality.utils import search_docs_to_doc_contexts
+from shared_configs.configs import MULTI_TENANT, POSTGRES_DEFAULT_SCHEMA_STANDARD_VALUE
+from tests.regression.search_quality.models import (
+    AnalysisSummary,
+    CombinedMetrics,
+    EvalConfig,
+    OneshotQAResult,
+    TestQuery,
+)
+from tests.regression.search_quality.utils import (
+    LazyJsonWriter,
+    compute_overall_scores,
+    find_document_id,
+    get_federated_sources,
+    ragas_evaluate,
+    search_docs_to_doc_contexts,
+)
 
 logger = setup_logger(__name__)
 
@@ -86,7 +84,6 @@ class SearchAnswerAnalyzer:
         self.config = config
         self.tenant_id = tenant_id
 
-        # shared analysis results
         self._lock = Lock()
         self._progress_counter = 0
         self._result_writer: LazyJsonWriter | None = None
@@ -98,7 +95,7 @@ class SearchAnswerAnalyzer:
                 best_rank=config.max_search_results,
                 worst_rank=1,
                 average_rank=0.0,
-                top_k_accuracy={k: 0.0 for k in TOP_K_LIST},
+                top_k_accuracy=dict.fromkeys(TOP_K_LIST, 0.0),
                 response_relevancy=0.0,
                 faithfulness=0.0,
                 factual_correctness=0.0,
@@ -110,7 +107,6 @@ class SearchAnswerAnalyzer:
         )
 
     def run_analysis(self, dataset_path: Path, export_path: Path) -> None:
-        # load and save the dataset
         dataset = self._load_dataset(dataset_path)
         dataset_size = len(dataset)
         dataset_export_path = export_path / "test_queries.json"
@@ -140,7 +136,6 @@ class SearchAnswerAnalyzer:
             finally:
                 available_workers.release()
 
-        # run the analysis
         logger.info("Starting analysis of %d queries", dataset_size)
         logger.info("Using %d parallel workers", self.config.num_workers)
         logger.info("Exporting search results to %s", result_export_path)
@@ -212,9 +207,7 @@ class SearchAnswerAnalyzer:
                 accuracy = found_count / total_count * 100 if total_count > 0 else 0
 
                 print(
-                    f"\n{category.upper()}:"
-                    f"  total queries: {total_count}\n"
-                    f"  found: {found_count} ({accuracy:.1f}%)"
+                    f"\n{category.upper()}:  total queries: {total_count}\n  found: {found_count} ({accuracy:.1f}%)"
                 )
                 best_rank = metrics.best_rank if metrics.found_count > 0 else None
                 worst_rank = metrics.worst_rank if metrics.found_count > 0 else None
@@ -303,7 +296,6 @@ class SearchAnswerAnalyzer:
                 found_count += 1
                 rank_counts[rank] += 1
 
-        # create the data for plotting
         if found_count:
             max_rank = max(rank_counts.keys())
             positions = list(range(1, max_rank + 1))
@@ -312,24 +304,19 @@ class SearchAnswerAnalyzer:
             positions = []
             counts = []
 
-        # add the "not found" bar on the far right
         if not_found_count:
-            # add some spacing between found positions and "not found"
             not_found_position = (max(positions) + 2) if positions else 1
             positions.append(not_found_position)
             counts.append(not_found_count)
 
-            # create labels for x-axis
             x_labels = [str(pos) for pos in positions[:-1]] + [
                 f"not found\n(>{self.config.max_search_results})"
             ]
         else:
             x_labels = [str(pos) for pos in positions]
 
-        # create the figure and bar chart
         plt.figure(figsize=(14, 6))
 
-        # use different colors for found vs not found
         colors = (
             ["#3498db"] * (len(positions) - 1) + ["#e74c3c"]
             if not_found_count > 0
@@ -339,7 +326,6 @@ class SearchAnswerAnalyzer:
             positions, counts, color=colors, alpha=0.7, edgecolor="black", linewidth=0.5
         )
 
-        # customize the chart
         plt.xlabel("Position in Search Results", fontsize=12)
         plt.ylabel("Number of Ground Truth Documents", fontsize=12)
         plt.title(
@@ -349,8 +335,7 @@ class SearchAnswerAnalyzer:
         )
         plt.grid(axis="y", alpha=0.3)
 
-        # add value labels on top of each bar
-        for bar, count in zip(bars, counts):
+        for bar, count in zip(bars, counts, strict=True):
             if count > 0:
                 plt.text(
                     bar.get_x() + bar.get_width() / 2,
@@ -361,10 +346,8 @@ class SearchAnswerAnalyzer:
                     fontweight="bold",
                 )
 
-        # set x-axis labels
         plt.xticks(positions, x_labels, rotation=45 if not_found_count > 0 else 0)
 
-        # add legend if we have both found and not found
         if not_found_count and found_count:
             legend_elements = [
                 Patch(facecolor="#3498db", alpha=0.7, label="Found in Results"),
@@ -372,7 +355,6 @@ class SearchAnswerAnalyzer:
             ]
             plt.legend(handles=legend_elements, loc="upper right")
 
-        # make layout tight and save
         plt.tight_layout()
         chart_file = export_path / "search_position_chart.png"
         plt.savefig(chart_file, dpi=300, bbox_inches="tight")
@@ -389,7 +371,6 @@ class SearchAnswerAnalyzer:
 
         dataset: list[TestQuery] = []
         for datum in dataset_raw:
-            # validate the raw datum
             try:
                 test_query = TestQuery(**datum)
             except ValidationError as e:
@@ -401,7 +382,6 @@ class SearchAnswerAnalyzer:
                 dataset.append(test_query)
                 continue
 
-            # validate and get the ground truth documents
             with get_session_with_tenant(tenant_id=self.tenant_id) as db_session:
                 for ground_truth in test_query.ground_truth:
                     if (
@@ -422,65 +402,57 @@ class SearchAnswerAnalyzer:
 
         return dataset
 
-    @retry(tries=3, delay=1, backoff=2)
-    def _perform_oneshot_qa(self, query: str) -> OneshotQAResult:
-        """Perform a OneShot QA query against the Onyx API and time it."""
-        # create the OneShot QA request
-        messages = [ThreadMessage(message=query, sender=None, role=MessageType.USER)]
-        filters = IndexFilters(access_control_list=None, tenant_id=self.tenant_id)
-        qa_request = OneShotQARequest(
-            messages=messages,
-            persona_id=0,  # default persona
-            retrieval_options=RetrievalDetails(
-                run_search=OptionalSearchSetting.ALWAYS,
-                real_time=True,
-                filters=filters,
-                enable_auto_detect_filters=False,
-                limit=self.config.max_search_results,
-            ),
-            skip_gen_ai_answer_generation=self.config.search_only,
+    @retry_builder(tries=3, delay=1, backoff=2)
+    def _perform_search(self, query: str) -> OneshotQAResult:
+        """Perform a document search query against the Onyx API and time it."""
+        filters = BaseFilters()
+        search_request = SendSearchQueryRequest(
+            search_query=query,
+            filters=filters,
+            num_docs_fed_to_llm_selection=self.config.max_search_results,
+            run_query_expansion=False,
+            stream=False,
         )
 
-        # send the request
         response = None
         try:
-            request_data = qa_request.model_dump()
+            request_data = search_request.model_dump()
             headers = GENERAL_HEADERS.copy()
-            if AUTH_TYPE != AuthType.DISABLED:
+            if os.environ.get("ONYX_API_KEY"):
                 headers["Authorization"] = f"Bearer {os.environ.get('ONYX_API_KEY')}"
 
             start_time = time.monotonic()
             response = requests.post(
-                url=f"{self.config.api_url}/query/answer-with-citation",
+                url=f"{self.config.api_url}/search/send-search-message",
                 json=request_data,
                 headers=headers,
                 timeout=self.config.request_timeout,
             )
             time_taken = time.monotonic() - start_time
             response.raise_for_status()
-            result = OneShotQAResponse.model_validate(response.json())
+            result = SearchFullResponse.model_validate(response.json())
 
-            # extract documents from the QA response
-            if result.docs:
-                top_documents = result.docs.top_documents
+            if result.search_docs:
+                top_documents = [
+                    SavedSearchDoc.from_search_doc(doc)
+                    for doc in result.search_docs[: self.config.max_search_results]
+                ]
                 return OneshotQAResult(
                     time_taken=time_taken,
                     top_documents=top_documents,
-                    answer=result.answer,
+                    answer=None,  # search endpoint doesn't generate answers
                 )
         except RequestException as e:
             raise RuntimeError(
-                f"OneShot QA failed for query '{query}': {e}."
-                f" Response: {response.json()}"
+                f"Search failed for query '{query}': {e}. Response: {response.json()}"
                 if response
                 else ""
             )
-        raise RuntimeError(f"OneShot QA returned no documents for query {query}")
+        raise RuntimeError(f"Search returned no documents for query {query}")
 
     def _run_and_analyze_one(self, test_case: TestQuery, total: int) -> AnalysisSummary:
-        result = self._perform_oneshot_qa(test_case.question)
+        result = self._perform_search(test_case.question)
 
-        # compute rank
         rank = None
         found = False
         ground_truths = set(test_case.ground_truth_docids)
@@ -490,7 +462,6 @@ class SearchAnswerAnalyzer:
                 found = True
                 break
 
-        # print search progress and result
         with self._lock:
             self._progress_counter += 1
             completed = self._progress_counter
@@ -503,10 +474,8 @@ class SearchAnswerAnalyzer:
             )
             print(f"[{completed}/{total}] {status}{rank_info}: {question_snippet}")
 
-        # get the search contents
         retrieved = search_docs_to_doc_contexts(result.top_documents, self.tenant_id)
 
-        # do answer evaluation
         response_relevancy: float | None = None
         faithfulness: float | None = None
         factual_correctness: float | None = None
@@ -537,7 +506,6 @@ class SearchAnswerAnalyzer:
                         e,
                     )
 
-        # save results
         analysis = AnalysisSummary(
             question=test_case.question,
             categories=test_case.categories,
@@ -616,18 +584,14 @@ def run_search_eval(
     # check openai api key is set if doing answer eval (must be called that for ragas to recognize)
     if not config.search_only and not os.environ.get("OPENAI_API_KEY"):
         raise RuntimeError(
-            "OPENAI_API_KEY is required for answer evaluation. "
-            "Please add it to the root .vscode/.env file."
+            "OPENAI_API_KEY is required for answer evaluation. Please add it to the root .vscode/.env file."
         )
 
-    # check onyx api key is set if auth is enabled
-    if AUTH_TYPE != AuthType.DISABLED and not os.environ.get("ONYX_API_KEY"):
+    if not os.environ.get("ONYX_API_KEY"):
         raise RuntimeError(
-            "ONYX_API_KEY is required if auth is enabled. "
-            "Please create one in the admin panel and add it to the root .vscode/.env file."
+            "ONYX_API_KEY is required. Please create one in the admin panel and add it to the root .vscode/.env file."
         )
 
-    # check onyx is running
     try:
         response = requests.get(
             f"{config.api_url}/health", timeout=config.request_timeout
@@ -636,13 +600,11 @@ def run_search_eval(
     except RequestException as e:
         raise RuntimeError(f"Could not connect to Onyx API: {e}")
 
-    # create the export folder
     export_folder = current_dir / datetime.now().strftime("eval-%Y-%m-%d-%H-%M-%S")
     export_path = Path(export_folder)
     export_path.mkdir(parents=True, exist_ok=True)
     logger.info("Created export folder: %s", export_path)
 
-    # run the search eval
     analyzer = SearchAnswerAnalyzer(config=config, tenant_id=tenant_id)
     analyzer.run_analysis(dataset_path, export_path)
     analyzer.generate_detailed_report(export_path)

@@ -1,6 +1,27 @@
 from datetime import datetime
+from typing import TypedDict
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
+
+from onyx.onyxbot.slack.models import ChannelType
+
+
+class DirectThreadFetch(BaseModel):
+    """Request to fetch a Slack thread directly by channel and timestamp."""
+
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    channel_id: str
+    thread_ts: str
+
+
+class ChannelMetadata(TypedDict):
+    """Type definition for cached channel metadata."""
+
+    name: str
+    type: ChannelType
+    is_private: bool
+    is_member: bool
 
 
 class SlackMessage(BaseModel):

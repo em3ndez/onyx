@@ -1,98 +1,66 @@
-import os
-
-import pytest
-import requests
-
 from shared_configs.enums import WebContentProviderType
-from shared_configs.enums import WebSearchProviderType
 from tests.integration.common_utils.constants import API_SERVER_URL
+from tests.integration.common_utils.http_client import client
 from tests.integration.common_utils.test_models import DATestUser
 
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("EXA_API_KEY"),
-    reason="EXA_API_KEY not set; live web search tests require real credentials",
-)
 
+class TestOnyxWebCrawler:
+    """
+    Integration tests for the Onyx web crawler functionality.
 
-def _activate_exa_provider(admin_user: DATestUser) -> int:
-    response = requests.post(
-        f"{API_SERVER_URL}/admin/web-search/search-providers",
-        json={
-            "id": None,
-            "name": "integration-exa-provider",
-            "provider_type": WebSearchProviderType.EXA.value,
-            "config": {},
-            "api_key": os.environ["EXA_API_KEY"],
-            "api_key_changed": True,
-            "activate": True,
-        },
-        headers=admin_user.headers,
-    )
-    assert response.status_code == 200, response.text
+    These tests verify that the built-in crawler can fetch and parse
+    content from public websites correctly.
+    """
 
-    provider = response.json()
-    assert provider["provider_type"] == WebSearchProviderType.EXA.value
-    assert provider["is_active"] is True
-    assert provider["has_api_key"] is True
-
-    return provider["id"]
-
-
-def test_web_search_endpoints_with_exa(
-    reset: None,
-    admin_user: DATestUser,
-) -> None:
-    provider_id = _activate_exa_provider(admin_user)
-    assert isinstance(provider_id, int)
-
-    search_request = {"queries": ["latest ai research news"], "max_results": 3}
-
-    lite_response = requests.post(
-        f"{API_SERVER_URL}/web-search/search-lite",
-        json=search_request,
-        headers=admin_user.headers,
-    )
-    assert lite_response.status_code == 200, lite_response.text
-    lite_data = lite_response.json()
-
-    assert lite_data["provider_type"] == WebSearchProviderType.EXA.value
-    assert lite_data["results"], "Expected web search results from Exa"
-
-    urls = [result["url"] for result in lite_data["results"] if result.get("url")][:2]
-    assert urls, "Web search should return at least one URL"
-
-    open_response = requests.post(
-        f"{API_SERVER_URL}/web-search/open-urls",
-        json={"urls": urls},
-        headers=admin_user.headers,
-    )
-    assert open_response.status_code == 200, open_response.text
-    open_data = open_response.json()
-
-    assert open_data["provider_type"] == WebContentProviderType.ONYX_WEB_CRAWLER.value
-    assert len(open_data["results"]) == len(urls)
-    assert all("content" in result for result in open_data["results"])
-
-    combined_response = requests.post(
-        f"{API_SERVER_URL}/web-search/search",
-        json=search_request,
-        headers=admin_user.headers,
-    )
-    assert combined_response.status_code == 200, combined_response.text
-    combined_data = combined_response.json()
-
-    assert combined_data["search_provider_type"] == WebSearchProviderType.EXA.value
-    assert (
-        combined_data["content_provider_type"]
-        == WebContentProviderType.ONYX_WEB_CRAWLER.value
-    )
-    assert combined_data["search_results"]
-
-    unique_urls = list(
-        dict.fromkeys(
-            result["url"]
-            for result in combined_data["search_results"]
-            if result.get("url")
+    def test_handles_nonexistent_domain(self, admin_user: DATestUser) -> None:
+        """Test that the crawler handles non-existent domains gracefully."""
+        response = client.post(
+            f"{API_SERVER_URL}/web-search/open-urls",
+            json={"urls": ["https://this-domain-definitely-does-not-exist-12345.com/"]},
+            headers=admin_user.headers,
         )
-    )
-    assert len(combined_data["full_content_results"]) == len(unique_urls)
+        assert response.status_code == 200, response.text
+        data = response.json()
+
+        assert data["provider_type"] == WebContentProviderType.ONYX_WEB_CRAWLER.value
+
+        # The API filters out docs with no title/content, so unreachable domains return no results
+        assert data["results"] == []
+
+    def test_handles_404_page(self, admin_user: DATestUser) -> None:
+        """Test that the crawler surfaces a 404 page's body to the LLM.
+
+        Some "soft 404" pages (like example.com's, which returns HTTP 404 but
+        still serves the standard Example Domain HTML body) carry useful
+        signal. We deliberately surface the parsed content so the LLM can see
+        what the URL actually returned, rather than silently dropping it.
+        """
+        url = "https://example.com/this-page-does-not-exist-12345"
+        response = client.post(
+            f"{API_SERVER_URL}/web-search/open-urls",
+            json={"urls": [url]},
+            headers=admin_user.headers,
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()
+
+        assert data["provider_type"] == WebContentProviderType.ONYX_WEB_CRAWLER.value
+        assert len(data["results"]) == 1
+
+        result = data["results"][0]
+        assert result["unique_identifier_to_strip_away"] == url
+        assert result["content"].strip(), "Expected non-empty content for soft-404 page"
+
+    def test_https_url_with_path(self, admin_user: DATestUser) -> None:
+        """Test that the crawler handles HTTPS URLs with paths correctly."""
+        response = client.post(
+            f"{API_SERVER_URL}/web-search/open-urls",
+            json={"urls": ["https://www.iana.org/about"]},
+            headers=admin_user.headers,
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()
+
+        assert len(data["results"]) == 1
+        result = data["results"][0]
+        assert "content" in result

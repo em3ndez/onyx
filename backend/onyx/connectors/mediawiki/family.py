@@ -6,16 +6,13 @@ import itertools
 import tempfile
 from typing import Any
 from unittest import mock
-from urllib.parse import urlparse
-from urllib.parse import urlunparse
+from urllib.parse import urlparse, urlunparse
 
-from pywikibot import family  # type: ignore[import-untyped]
-from pywikibot import pagegenerators  # type: ignore[import-untyped]
-from pywikibot.scripts import generate_family_file  # type: ignore[import-untyped]
-from pywikibot.scripts.generate_user_files import pywikibot  # type: ignore[import-untyped]
+from pywikibot import family, pagegenerators
+from pywikibot.scripts import generate_family_file
+from pywikibot.scripts.generate_user_files import pywikibot
 
 from onyx.utils.logger import setup_logger
-
 
 logger = setup_logger()
 
@@ -44,7 +41,8 @@ class FamilyFileGeneratorInMemory(generate_family_file.FamilyFileGenerator):
             )
         else:
             url = urlunparse(url_parse)
-        assert isinstance(url, str)
+        if not isinstance(url, str):
+            raise TypeError("url must be a str.")
 
         if any(x not in generate_family_file.NAME_CHARACTERS for x in name):
             raise ValueError(
@@ -53,11 +51,13 @@ class FamilyFileGeneratorInMemory(generate_family_file.FamilyFileGenerator):
 
         if isinstance(dointerwiki, bool):
             dointerwiki = "Y" if dointerwiki else "N"
-        assert isinstance(dointerwiki, str)
+        if not isinstance(dointerwiki, str):
+            raise TypeError("dointerwiki must be a str or bool.")
 
         if isinstance(verify, bool):
             verify = "Y" if verify else "N"
-        assert isinstance(verify, str)
+        if not isinstance(verify, str):
+            raise TypeError("verify must be a str or bool.")
 
         super().__init__(url, name, dointerwiki, verify)
         self.family_definition: type[family.Family] | None = None
@@ -70,7 +70,7 @@ class FamilyFileGeneratorInMemory(generate_family_file.FamilyFileGenerator):
         """
         return True
 
-    def writefile(self, verify: Any) -> None:
+    def writefile(self, verify: Any) -> None:  # noqa: ARG002
         """Write the family file.
 
         This overrides the method in the parent class to write the family definition to memory instead of to disk.
@@ -134,10 +134,9 @@ def family_class_dispatch(url: str, name: str) -> type[family.Family]:
 
     """
     if "wikipedia" in url:
-        import pywikibot.families.wikipedia_family  # type: ignore[import-untyped]
+        import pywikibot.families.wikipedia_family
 
         return pywikibot.families.wikipedia_family.Family
-    # TODO: Support additional families pre-defined in `pywikibot.families.*_family.py` files
     return generate_family_class(url, name)
 
 
@@ -159,7 +158,10 @@ if __name__ == "__main__":
     all_pages = itertools.chain(
         pages,
         *[
-            pagegenerators.CategorizedPageGenerator(category, recurse=recursion_depth)
+            pagegenerators.CategorizedPageGenerator(
+                category,  # ty: ignore[invalid-argument-type]
+                recurse=recursion_depth,
+            )
             for category in categories
         ],
     )

@@ -7,22 +7,31 @@ Unit tests for lazy loading connector factory to validate:
 """
 
 import importlib
-from unittest.mock import MagicMock
-from unittest.mock import Mock
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
 from onyx.configs.constants import DocumentSource
-from onyx.connectors.factory import _connector_cache
-from onyx.connectors.factory import _load_connector_class
-from onyx.connectors.factory import ConnectorMissingException
-from onyx.connectors.factory import identify_connector_class
-from onyx.connectors.factory import instantiate_connector
+from onyx.connectors.blob.config import BlobStorageConnectorConfig
+from onyx.connectors.event_inbox.source_registry import registered_webhook_sources
+from onyx.connectors.event_inbox.sources import load_event_sources
+from onyx.connectors.exceptions import (
+    ConnectorValidationError,
+    UnexpectedValidationError,
+)
+from onyx.connectors.factory import (
+    ConnectorMissingException,
+    _connector_cache,
+    _load_connector_class,
+    identify_connector_class,
+    instantiate_connector,
+    validate_ccpair_for_user,
+)
 from onyx.connectors.interfaces import BaseConnector
 from onyx.connectors.models import InputType
-from onyx.connectors.registry import CONNECTOR_CLASS_MAP
-from onyx.connectors.registry import ConnectorMapping
+from onyx.connectors.registry import CONNECTOR_CLASS_MAP, ConnectorMapping
+from onyx.db.enums import AccessType
 
 
 class TestConnectorMappingValidation:
@@ -38,7 +47,9 @@ class TestConnectorMappingValidation:
                 module = importlib.import_module(mapping.module_path)
 
                 # Try to get the class
-                connector_class = getattr(module, mapping.class_name)
+                connector_class = getattr(  # ods: ignore[getattr]
+                    module, mapping.class_name
+                )
 
                 # Verify it's a subclass of BaseConnector
                 if not issubclass(connector_class, BaseConnector):
@@ -63,9 +74,9 @@ class TestConnectorMappingValidation:
         sources = list(CONNECTOR_CLASS_MAP.keys())
         unique_sources = set(sources)
 
-        assert len(sources) == len(
-            unique_sources
-        ), "Duplicate DocumentSource entries found"
+        assert len(sources) == len(unique_sources), (
+            "Duplicate DocumentSource entries found"
+        )
 
     def test_blob_storage_connectors_correct(self) -> None:
         """Test that all blob storage sources map to the same connector."""
@@ -79,12 +90,13 @@ class TestConnectorMappingValidation:
         expected_mapping = ConnectorMapping(
             module_path="onyx.connectors.blob.connector",
             class_name="BlobStorageConnector",
+            config_class=BlobStorageConnectorConfig,
         )
 
         for source in blob_sources:
-            assert (
-                CONNECTOR_CLASS_MAP[source] == expected_mapping
-            ), f"{source.value} should map to BlobStorageConnector"
+            assert CONNECTOR_CLASS_MAP[source] == expected_mapping, (
+                f"{source.value} should map to BlobStorageConnector"
+            )
 
 
 class TestConnectorClassLoading:
@@ -203,39 +215,44 @@ class TestConnectorMappingIntegrity:
 
         expected_unmapped = {
             DocumentSource.INGESTION_API,  # This is handled differently
-            DocumentSource.REQUESTTRACKER,  # Not yet implemented or special case
             DocumentSource.NOT_APPLICABLE,  # Special placeholder, no connector needed
             DocumentSource.USER_FILE,  # Special placeholder, no connector needed
+            DocumentSource.CHAT_ARTIFACT,  # Indexed from published files, no connector
+            DocumentSource.CRAFT_FILE,  # Direct S3 upload via API, no connector needed
+            DocumentSource.MOCK_CONNECTOR,  # Test fixture, registered only in test mode
             # Add other legitimately unmapped sources here if they exist
         }
+        # An event source is drained by EventInboxConnector, which the factory
+        # picks from the pair's input type. It has no class of its own.
+        load_event_sources()
+        expected_unmapped |= {spec.source for spec in registered_webhook_sources()}
 
         unmapped_sources = all_sources - mapped_sources - expected_unmapped
 
         if unmapped_sources:
             pytest.fail(
-                f"DocumentSource values without connector mappings: "
-                f"{[s.value for s in unmapped_sources]}"
+                f"DocumentSource values without connector mappings: {[s.value for s in unmapped_sources]}"
             )
 
     def test_mapping_format_consistency(self) -> None:
         """Test that all mappings follow the expected format."""
         for source, mapping in CONNECTOR_CLASS_MAP.items():
-            assert isinstance(
-                mapping, ConnectorMapping
-            ), f"{source.value} mapping is not a ConnectorMapping"
+            assert isinstance(mapping, ConnectorMapping), (
+                f"{source.value} mapping is not a ConnectorMapping"
+            )
 
-            assert isinstance(
-                mapping.module_path, str
-            ), f"{source.value} module_path is not a string"
-            assert isinstance(
-                mapping.class_name, str
-            ), f"{source.value} class_name is not a string"
-            assert mapping.module_path.startswith(
-                "onyx.connectors."
-            ), f"{source.value} module_path doesn't start with onyx.connectors."
-            assert mapping.class_name.endswith(
-                "Connector"
-            ), f"{source.value} class_name doesn't end with Connector"
+            assert isinstance(mapping.module_path, str), (
+                f"{source.value} module_path is not a string"
+            )
+            assert isinstance(mapping.class_name, str), (
+                f"{source.value} class_name is not a string"
+            )
+            assert mapping.module_path.startswith("onyx.connectors."), (
+                f"{source.value} module_path doesn't start with onyx.connectors."
+            )
+            assert mapping.class_name.endswith("Connector"), (
+                f"{source.value} class_name doesn't end with Connector"
+            )
 
 
 class TestInstantiateConnectorIntegration:
@@ -247,15 +264,18 @@ class TestInstantiateConnectorIntegration:
 
     def test_instantiate_connector_loads_class_lazily(self) -> None:
         """Test that instantiate_connector triggers lazy loading."""
+        from onyx.utils.sensitive import make_mock_sensitive_value
+
         # Mock the database session and credential
         mock_session = MagicMock()
         mock_credential = MagicMock()
         mock_credential.id = 123
-        mock_credential.credential_json = {"test": "data"}
+        mock_credential.credential_json = make_mock_sensitive_value({"test": "data"})
 
         # This should trigger lazy loading but will fail on actual instantiation
         # due to missing real configuration - that's expected
-        with pytest.raises(Exception):  # We expect some kind of error due to mock data
+        # We expect some kind of error due to mock data
+        with pytest.raises(Exception):  # noqa: B017
             instantiate_connector(
                 mock_session,
                 DocumentSource.WEB,  # Simple connector
@@ -267,3 +287,108 @@ class TestInstantiateConnectorIntegration:
         # But the class should have been loaded into cache
         assert DocumentSource.WEB in _connector_cache
         assert _connector_cache[DocumentSource.WEB].__name__ == "WebConnector"
+
+
+class TestValidateCCPairForUser:
+    def test_validate_settings_error_raises_connector_validation_error(self) -> None:
+        runnable_connector = MagicMock()
+        runnable_connector.validate_connector_settings.side_effect = RuntimeError(
+            "SSL verification failed"
+        )
+
+        with (
+            patch(
+                "onyx.connectors.factory.fetch_connector_by_id",
+                return_value=SimpleNamespace(
+                    source=DocumentSource.DISCORD,
+                    input_type=InputType.POLL,
+                    connector_specific_config={},
+                ),
+            ),
+            patch(
+                "onyx.connectors.factory.fetch_credential_by_id",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "onyx.connectors.factory.instantiate_connector_isolated",
+                return_value=(runnable_connector, {}),
+            ),
+            pytest.raises(ConnectorValidationError) as exc_info,
+        ):
+            validate_ccpair_for_user(
+                connector_id=1,
+                credential_id=2,
+                access_type=AccessType.PUBLIC,
+                db_session=MagicMock(),
+                user=None,
+            )
+
+        assert "SSL verification failed" in str(exc_info.value)
+
+    def test_validate_settings_error_returns_false_without_enforcing(self) -> None:
+        runnable_connector = MagicMock()
+        runnable_connector.validate_connector_settings.side_effect = RuntimeError(
+            "SSL verification failed"
+        )
+
+        with (
+            patch(
+                "onyx.connectors.factory.fetch_connector_by_id",
+                return_value=SimpleNamespace(
+                    source=DocumentSource.DISCORD,
+                    input_type=InputType.POLL,
+                    connector_specific_config={},
+                ),
+            ),
+            patch(
+                "onyx.connectors.factory.fetch_credential_by_id",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "onyx.connectors.factory.instantiate_connector_isolated",
+                return_value=(runnable_connector, {}),
+            ),
+        ):
+            valid = validate_ccpair_for_user(
+                connector_id=1,
+                credential_id=2,
+                access_type=AccessType.PUBLIC,
+                db_session=MagicMock(),
+                enforce_creation=False,
+                user=None,
+            )
+
+        assert valid is False
+
+    def test_validate_settings_preserves_validation_error_type(self) -> None:
+        runnable_connector = MagicMock()
+        runnable_connector.validate_connector_settings.side_effect = (
+            UnexpectedValidationError("unexpected validation failure")
+        )
+
+        with (
+            patch(
+                "onyx.connectors.factory.fetch_connector_by_id",
+                return_value=SimpleNamespace(
+                    source=DocumentSource.DISCORD,
+                    input_type=InputType.POLL,
+                    connector_specific_config={},
+                ),
+            ),
+            patch(
+                "onyx.connectors.factory.fetch_credential_by_id",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "onyx.connectors.factory.instantiate_connector_isolated",
+                return_value=(runnable_connector, {}),
+            ),
+            pytest.raises(UnexpectedValidationError),
+        ):
+            validate_ccpair_for_user(
+                connector_id=1,
+                credential_id=2,
+                access_type=AccessType.PUBLIC,
+                db_session=MagicMock(),
+                user=None,
+            )

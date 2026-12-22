@@ -2,40 +2,39 @@ import concurrent.futures
 import os
 import sys
 
-from sqlalchemy import text
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from onyx.document_index.document_index_utils import get_multipass_config
-from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA
-
-# makes it so `PYTHONPATH=.` is not required when running this script
 parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(parent_dir)
 
-from onyx.context.search.models import IndexFilters  # noqa: E402
-from onyx.document_index.interfaces import VespaChunkRequest  # noqa: E402
+from onyx.db.document import (  # noqa: E402
+    delete_documents_complete__no_commit,
+    get_document,
+)
 from onyx.db.engine.sql_engine import get_session_with_current_tenant  # noqa: E402
-from onyx.db.document import delete_documents_complete__no_commit  # noqa: E402
-from onyx.db.tag import delete_orphan_tags__no_commit  # noqa: E402
-from onyx.db.search_settings import get_current_search_settings  # noqa: E402
-from onyx.document_index.vespa.index import VespaIndex  # noqa: E402
-from onyx.db.document import get_document  # noqa: E402
+from onyx.db.models import Document, DocumentByConnectorCredentialPair  # noqa: E402
+from onyx.db.search_settings import get_active_search_settings  # noqa: E402
+from onyx.db.tag import delete_orphan_tags_batched  # noqa: E402
+from onyx.document_index.factory import get_default_document_index  # noqa: E402
+from onyx.document_index.interfaces import DocumentIndex  # noqa: E402
 
 BATCH_SIZE = 100
 
 
 def _get_orphaned_document_ids(db_session: Session, limit: int) -> list[str]:
     """Get document IDs that don't have any entries in document_by_connector_credential_pair"""
-    query = text(
-        """
-        SELECT d.id
-        FROM document d
-        LEFT JOIN document_by_connector_credential_pair dbcc ON d.id = dbcc.id
-        WHERE dbcc.id IS NULL
-        LIMIT :limit
-    """
+    orphaned_ids = list(
+        db_session.scalars(
+            select(Document.id)
+            .outerjoin(
+                DocumentByConnectorCredentialPair,
+                Document.id == DocumentByConnectorCredentialPair.id,
+            )
+            .where(DocumentByConnectorCredentialPair.id.is_(None))
+            .limit(limit)
+        )
     )
-    orphaned_ids = [doc_id[0] for doc_id in db_session.execute(query, {"limit": limit})]
     print(f"Found {len(orphaned_ids)} orphaned documents in this batch")
     return orphaned_ids
 
@@ -51,55 +50,35 @@ def main() -> None:
                     print("No orphaned documents found")
                 else:
                     print(
-                        f"Finished processing all batches. Total documents "
-                        f"processed: {total_processed}"
+                        f"Finished processing all batches. Total documents processed: {total_processed}"
                     )
                 return
 
-            # Setup Vespa index
-            search_settings = get_current_search_settings(db_session)
-            multipass_config = get_multipass_config(search_settings)
-            index_name = search_settings.index_name
-            vespa_index = VespaIndex(
-                index_name=index_name,
-                secondary_index_name=None,
-                large_chunks_enabled=multipass_config.enable_large_chunks,
-                secondary_large_chunks_enabled=None,
+            # Include the secondary index so an orphan's chunks are also
+            # removed from the future index during an index swap.
+            active_search_settings = get_active_search_settings(db_session)
+            document_index = get_default_document_index(
+                active_search_settings.primary, active_search_settings.secondary
             )
 
-            # Delete chunks from Vespa first
-            print("Deleting orphaned document chunks from Vespa")
-            successfully_vespa_deleted_doc_ids: list[str] = []
-            # Process documents in parallel using ThreadPoolExecutor
+            # Delete chunks from the document index first
+            print("Deleting orphaned document chunks from the document index")
+            successfully_index_deleted_doc_ids: list[str] = []
             with concurrent.futures.ThreadPoolExecutor(max_workers=100) as executor:
 
-                def process_doc(doc_id: str) -> str | None:
+                def process_doc(
+                    doc_id: str, document_index: DocumentIndex = document_index
+                ) -> str | None:
                     document = get_document(doc_id, db_session)
                     if not document:
                         return None
-                    # Check if document exists in Vespa first
+                    # Delete without a lookup first: lookups read only the
+                    # primary index, and delete is a no-op for a missing
+                    # document.
                     try:
-                        chunks = vespa_index.id_based_retrieval(
-                            chunk_requests=[
-                                VespaChunkRequest(document_id=doc_id, max_chunk_ind=2)
-                            ],
-                            filters=IndexFilters(access_control_list=None),
-                            batch_retrieval=True,
-                        )
-                        if not chunks:
-                            print(f"Document {doc_id} not found in Vespa")
-                            return doc_id
-                    except Exception as e:
-                        print(
-                            f"Error checking if document {doc_id} exists in Vespa: {e}"
-                        )
-                        return None
-
-                    try:
-                        print(f"Deleting document {doc_id} in Vespa")
-                        chunks_deleted = vespa_index.delete_single(
+                        print(f"Deleting document {doc_id} in the document index")
+                        chunks_deleted = document_index.delete(
                             doc_id,
-                            tenant_id=POSTGRES_DEFAULT_SCHEMA,
                             chunk_count=document.chunk_count,
                         )
                         if chunks_deleted > 0:
@@ -109,36 +88,41 @@ def main() -> None:
                         return doc_id
                     except Exception as e:
                         print(
-                            f"Error deleting document {doc_id} in Vespa and "
-                            f"will not delete from Postgres: {e}"
+                            f"Error deleting document {doc_id} in the document index and will not delete from Postgres: {e}"
                         )
                         return None
 
-                # Submit all tasks and gather results
                 futures = [
                     executor.submit(process_doc, doc_id) for doc_id in orphaned_ids
                 ]
                 for future in concurrent.futures.as_completed(futures):
                     doc_id = future.result()
                     if doc_id:
-                        successfully_vespa_deleted_doc_ids.append(doc_id)
+                        successfully_index_deleted_doc_ids.append(doc_id)
+
+            if not successfully_index_deleted_doc_ids:
+                # The next query would return the same documents, so stop
+                # instead of retrying them forever.
+                print(
+                    "Could not delete any orphaned document in this batch from the document index. Stopping."
+                )
+                break
 
             # Delete documents from Postgres
             print("Deleting orphaned documents from Postgres")
             try:
                 delete_documents_complete__no_commit(
-                    db_session, successfully_vespa_deleted_doc_ids
+                    db_session, successfully_index_deleted_doc_ids
                 )
-                delete_orphan_tags__no_commit(db_session)
                 db_session.commit()
+                delete_orphan_tags_batched(db_session)
             except Exception as e:
                 print(f"Error deleting documents from Postgres: {e}")
                 break
 
-            total_processed += len(successfully_vespa_deleted_doc_ids)
+            total_processed += len(successfully_index_deleted_doc_ids)
             print(
-                f"Successfully cleaned up {len(successfully_vespa_deleted_doc_ids)}"
-                f" orphaned documents in this batch"
+                f"Successfully cleaned up {len(successfully_index_deleted_doc_ids)} orphaned documents in this batch"
             )
             print(f"Total documents processed so far: {total_processed}")
 

@@ -3,23 +3,24 @@ from uuid import uuid4
 
 from google.oauth2.service_account import Credentials
 
-from onyx.connectors.google_utils.resources import get_drive_service
-from onyx.connectors.google_utils.resources import get_google_docs_service
-from onyx.connectors.google_utils.resources import GoogleDocsService
-from onyx.connectors.google_utils.resources import GoogleDriveService
-
+from onyx.connectors.google_utils.resources import (
+    GoogleDocsService,
+    GoogleDriveService,
+    GoogleService,
+    get_google_service,
+)
+from tests.daily.connectors.google_drive.consts_and_utils import E2E_NAME_PREFIX
 
 GOOGLE_SCOPES = {
     "google_drive": [
         "https://www.googleapis.com/auth/drive",
-        "https://www.googleapis.com/auth/admin.directory.group",
-        "https://www.googleapis.com/auth/admin.directory.user",
     ],
 }
 
 
 def _create_doc_service(drive_service: GoogleDriveService) -> GoogleDocsService:
-    docs_service = get_google_docs_service(
+    docs_service = get_google_service(
+        GoogleService.DOCS,
         creds=drive_service._http.credentials,
         user_email=drive_service._http.credentials._subject,
     )
@@ -38,14 +39,18 @@ class GoogleDriveManager:
             subject=impersonated_user_email,
         )
 
-        service = get_drive_service(credentials, impersonated_user_email)
+        service = get_google_service(
+            GoogleService.DRIVE, credentials, impersonated_user_email
+        )
 
-        # Verify impersonation
-        about = service.about().get(fields="user").execute()
+        about = (
+            service.about()  # ty: ignore[unresolved-attribute]
+            .get(fields="user")
+            .execute()
+        )
         if about.get("user", {}).get("emailAddress") != impersonated_user_email:
             raise ValueError(
-                f"Failed to impersonate {impersonated_user_email}. "
-                f"Instead got {about.get('user', {}).get('emailAddress')}"
+                f"Failed to impersonate {impersonated_user_email}. Instead got {about.get('user', {}).get('emailAddress')}"
             )
         return service
 
@@ -57,20 +62,23 @@ class GoogleDriveManager:
         Creates a shared drive and returns the drive's ID
         """
         try:
-            about = drive_service.about().get(fields="user").execute()
+            about = (
+                drive_service.about()  # ty: ignore[unresolved-attribute]
+                .get(fields="user")
+                .execute()
+            )
             creating_user = about["user"]["emailAddress"]
 
-            # Verify we're still impersonating the admin
             if creating_user != admin_email:
                 raise ValueError(
                     f"Expected to create drive as {admin_email}, but instead created drive as {creating_user}"
                 )
 
-            drive_metadata = {"name": f"perm_sync_drive_{test_id}"}
+            drive_metadata = {"name": f"{E2E_NAME_PREFIX}drive_{test_id}"}
 
             request_id = str(uuid4())
             drive = (
-                drive_service.drives()
+                drive_service.drives()  # ty: ignore[unresolved-attribute]
                 .create(
                     body=drive_metadata,
                     requestId=request_id,
@@ -93,7 +101,7 @@ class GoogleDriveManager:
         Creates an empty document in the given drive and returns the document's ID
         """
         file_metadata = {
-            "name": f"perm_sync_doc_{drive_id}_{str(uuid4())}",
+            "name": f"{E2E_NAME_PREFIX}doc_{drive_id}_{str(uuid4())}",
             "mimeType": "application/vnd.google-apps.document",
             "parents": [drive_id],
         }
@@ -111,7 +119,7 @@ class GoogleDriveManager:
     ) -> None:
         docs_service = _create_doc_service(drive_service)
 
-        docs_service.documents().batchUpdate(
+        docs_service.documents().batchUpdate(  # ty: ignore[unresolved-attribute]
             documentId=doc_id,
             body={
                 "requests": [{"insertText": {"location": {"index": 1}, "text": text}}]
@@ -134,21 +142,26 @@ class GoogleDriveManager:
     def remove_file_permissions(drive_service: Any, file_id: str, email: str) -> None:
         permissions = (
             drive_service.permissions()
-            .list(fileId=file_id, supportsAllDrives=True)
+            .list(
+                fileId=file_id,
+                supportsAllDrives=True,
+                fields="permissions(id,emailAddress)",
+            )
             .execute()
         )
-        # TODO: This is a hacky way to remove permissions. Removes anyone with reader role.
-        # Need to find a way to map a user's email to a permission id.
-        # The permissions.get returns a permissionID but email field is None,
-        # something to do with it being a group or domain wide delegation.
-        for permission in permissions.get("permissions", []):
-            if permission.get("role") == "reader":
-                drive_service.permissions().delete(
-                    fileId=file_id,
-                    permissionId=permission["id"],
-                    supportsAllDrives=True,
-                ).execute()
-                break
+        matching = [
+            permission["id"]
+            for permission in permissions.get("permissions", [])
+            if (permission.get("emailAddress") or "").lower() == email.lower()
+        ]
+        if not matching:
+            raise ValueError(f"{email} has no permission on {file_id}")
+        for permission_id in matching:
+            drive_service.permissions().delete(
+                fileId=file_id,
+                permissionId=permission_id,
+                supportsAllDrives=True,
+            ).execute()
 
     @staticmethod
     def make_file_public(drive_service: Any, file_id: str) -> None:
@@ -161,7 +174,7 @@ class GoogleDriveManager:
     def cleanup_drive(drive_service: Any, drive_id: str) -> None:
         try:
             # Delete up to 2 files that match our pattern
-            file_name_prefix = f"perm_sync_doc_{drive_id}"
+            file_name_prefix = f"{E2E_NAME_PREFIX}doc_{drive_id}"
             files = (
                 drive_service.files()
                 .list(

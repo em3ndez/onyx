@@ -1,11 +1,9 @@
-import {
-  AuthTypeMetadata,
-  getAuthTypeMetadataSS,
-  getCurrentUserSS,
-} from "@/lib/userSS";
-import { Verify } from "./Verify";
+import { redirect } from "@opal/navigation";
+import { getCurrentUserSS } from "@/lib/users/svcSS";
+import { getAuthTypeMetadataSS } from "@/lib/auth/svcSS";
+import { AuthTypeMetadata } from "@/lib/auth/types";
+import Verify from "./Verify";
 import { User } from "@/lib/types";
-import { redirect } from "next/navigation";
 
 export default async function Page() {
   // catch cases where the backend is completely unreachable here
@@ -23,7 +21,7 @@ export default async function Page() {
   }
 
   if (!authTypeMetadata?.requiresVerification || currentUser?.is_verified) {
-    return redirect("/chat");
+    return redirect("/app");
   }
 
   return <Verify user={currentUser} />;

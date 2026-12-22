@@ -1,59 +1,37 @@
 "use client";
 
-import AuthFlowContainer from "@/components/auth/AuthFlowContainer";
-import Button from "@/refresh-components/buttons/Button";
+import { useNavigation, useSearchParams } from "@opal/navigation";
+import { useEffect, useRef, useState } from "react";
+import AuthErrorContent from "./AuthErrorContent";
+import { loginPath } from "@/lib/auth/paths";
+import { claimSsoRestart, isStaleSsoStateError } from "@/lib/auth/utils";
 
-import { NEXT_PUBLIC_CLOUD_ENABLED } from "@/lib/constants";
+function Page() {
+  const navigation = useNavigation();
+  const searchParams = useSearchParams();
+  const error = searchParams.get("error") || null;
+  const isStale = isStaleSsoStateError(error);
+  // Render nothing until the effect decides, so a restart never shows the error.
+  const [restartSkipped, setRestartSkipped] = useState(false);
+  // Dev StrictMode re-runs the effect, whose second run must not see its own claim.
+  const restartStarted = useRef(false);
+  // `go` drops `?error` from the URL before the login page renders; stay blank
+  // until it does.
+  const [restarting, setRestarting] = useState(false);
 
-const Page = () => {
-  return (
-    <AuthFlowContainer>
-      <div className="flex flex-col space-y-6 max-w-md mx-auto">
-        <h2 className="text-2xl font-bold text-text-900 text-center">
-          Authentication Error
-        </h2>
-        <p className="text-text-700 text-center">
-          There was a problem with your login attempt.
-        </p>
-        <div className="bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-800 rounded-lg p-4 shadow-sm">
-          <h3 className="text-red-800 dark:text-red-400 font-semibold mb-2">
-            Possible Issues:
-          </h3>
-          <ul className="space-y-2">
-            <li className="flex items-center text-red-700 dark:text-red-400">
-              <div className="w-2 h-2 bg-red-500 dark:bg-red-400 rounded-full mr-2"></div>
-              Incorrect or expired login credentials
-            </li>
-            <li className="flex items-center text-red-700 dark:text-red-400">
-              <div className="w-2 h-2 bg-red-500 dark:bg-red-400 rounded-full mr-2"></div>
-              Temporary authentication system disruption
-            </li>
-            <li className="flex items-center text-red-700 dark:text-red-400">
-              <div className="w-2 h-2 bg-red-500 dark:bg-red-400 rounded-full mr-2"></div>
-              Account access restrictions or permissions
-            </li>
-          </ul>
-        </div>
+  useEffect(() => {
+    if (!isStale || restartStarted.current) return;
+    if (claimSsoRestart()) {
+      restartStarted.current = true;
+      setRestarting(true);
+      navigation.go(loginPath(), { replace: true });
+      return;
+    }
+    setRestartSkipped(true);
+  }, [isStale, navigation]);
 
-        <Button href="/auth/login" className="w-full">
-          Return to Login Page
-        </Button>
-        <p className="text-sm text-text-500 text-center">
-          We recommend trying again. If you continue to experience problems,
-          please reach out to your system administrator for assistance.
-          {NEXT_PUBLIC_CLOUD_ENABLED && (
-            <span className="block mt-1 text-blue-600">
-              If you continue to experience problems please reach out to the
-              Onyx team at{" "}
-              <a href="mailto:support@onyx.app" className="text-blue-600">
-                support@onyx.app
-              </a>
-            </span>
-          )}
-        </p>
-      </div>
-    </AuthFlowContainer>
-  );
-};
+  if (restarting || (isStale && !restartSkipped)) return null;
+  return <AuthErrorContent message={error} />;
+}
 
 export default Page;

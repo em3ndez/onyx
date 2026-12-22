@@ -1,18 +1,19 @@
 "use client";
 
-import { usePopup } from "@/components/admin/connectors/Popup";
+import { toast } from "@opal/layouts";
 import { requestEmailVerification } from "../lib";
 import { Spinner } from "@/components/Spinner";
-import { useState, JSX } from "react";
+import { ReactNode, useState } from "react";
+import { useTranslations } from "next-intl";
 
 export function RequestNewVerificationEmail({
   children,
   email,
 }: {
-  children: JSX.Element | string;
+  children: ReactNode;
   email: string;
 }) {
-  const { popup, setPopup } = usePopup();
+  const t = useTranslations("auth");
   const [isRequestingVerification, setIsRequestingVerification] =
     useState(false);
 
@@ -25,21 +26,16 @@ export function RequestNewVerificationEmail({
         setIsRequestingVerification(false);
 
         if (response.ok) {
-          setPopup({
-            type: "success",
-            message: "A new verification email has been sent!",
-          });
+          toast.success(t("waitingOnVerification.emailSent.toast"));
         } else {
           const errorDetail = (await response.json()).detail;
-          setPopup({
-            type: "error",
-            message: `Failed to send a new verification email - ${errorDetail}`,
-          });
+          toast.error(
+            t("waitingOnVerification.sendFailed.toast", { errorDetail })
+          );
         }
       }}
     >
       {isRequestingVerification && <Spinner />}
-      {popup}
       {children}
     </button>
   );

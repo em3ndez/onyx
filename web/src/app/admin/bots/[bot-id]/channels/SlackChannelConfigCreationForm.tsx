@@ -1,9 +1,12 @@
 "use client";
 
-import React, { useMemo } from "react";
+import { useNavigation } from "@opal/navigation";
+import { useMemo } from "react";
+import { useTranslations } from "next-intl";
 import { Formik, Form } from "formik";
 import * as Yup from "yup";
-import { usePopup } from "@/components/admin/connectors/Popup";
+import { toast } from "@opal/layouts";
+import { parseErrorDetail } from "@/lib/fetcher";
 import {
   DocumentSetSummary,
   SlackChannelConfig,
@@ -15,10 +18,9 @@ import {
   updateSlackChannelConfig,
 } from "../lib";
 import CardSection from "@/components/admin/CardSection";
-import { useRouter } from "next/navigation";
-import { MinimalPersonaSnapshot } from "@/app/admin/assistants/interfaces";
+import { MinimalAgent } from "@/lib/agents/types";
 import { StandardAnswerCategoryResponse } from "@/components/standardAnswers/getStandardAnswerCategoriesIfEE";
-import { SEARCH_TOOL_ID } from "@/app/chat/components/tools/constants";
+import { SEARCH_TOOL_ID } from "@/lib/tools/constants";
 import { SlackChannelConfigFormFields } from "./SlackChannelConfigFormFields";
 
 export const SlackChannelConfigCreationForm = ({
@@ -30,12 +32,12 @@ export const SlackChannelConfigCreationForm = ({
 }: {
   slack_bot_id: number;
   documentSets: DocumentSetSummary[];
-  personas: MinimalPersonaSnapshot[];
+  personas: MinimalAgent[];
   standardAnswerCategoryResponse: StandardAnswerCategoryResponse;
   existingSlackChannelConfig?: SlackChannelConfig;
 }) => {
-  const { popup, setPopup } = usePopup();
-  const router = useRouter();
+  const t = useTranslations("admin.slackBots");
+  const navigation = useNavigation();
   const isUpdate = Boolean(existingSlackChannelConfig);
   const isDefault = existingSlackChannelConfig?.is_default || false;
   const existingSlackBotUsesPersona = existingSlackChannelConfig?.persona
@@ -47,8 +49,8 @@ export const SlackChannelConfigCreationForm = ({
       )
     : false;
 
-  const [searchEnabledAssistants, nonSearchAssistants] = useMemo(() => {
-    return personas.reduce(
+  const [searchEnabledAgents, nonSearchAgents] = useMemo(() => {
+    return personas.reduce<[MinimalAgent[], MinimalAgent[]]>(
       (acc, persona) => {
         if (
           persona.tools.some((tool) => tool.in_code_tool_id === SEARCH_TOOL_ID)
@@ -59,14 +61,12 @@ export const SlackChannelConfigCreationForm = ({
         }
         return acc;
       },
-      [[], []] as [MinimalPersonaSnapshot[], MinimalPersonaSnapshot[]]
+      [[], []]
     );
   }, [personas]);
 
   return (
-    <CardSection className="!px-12 max-w-4xl">
-      {popup}
-
+    <CardSection className="px-12! max-w-4xl">
       <Formik
         initialValues={{
           slack_bot_id: slack_bot_id,
@@ -118,7 +118,7 @@ export const SlackChannelConfigCreationForm = ({
           knowledge_source: existingSlackBotUsesPersona
             ? existingPersonaHasSearchTool
               ? "assistant"
-              : "non_search_assistant"
+              : "non_search_agent"
             : existingSlackChannelConfig?.persona
               ? "document_sets"
               : "all_public",
@@ -129,7 +129,9 @@ export const SlackChannelConfigCreationForm = ({
           slack_bot_id: Yup.number().required(),
           channel_name: isDefault
             ? Yup.string()
-            : Yup.string().required("Channel Name is required"),
+            : Yup.string().required(
+                t("validation.channelNameRequired.message")
+              ),
           response_type: Yup.mixed<SlackBotResponseType>()
             .oneOf(["quotes", "citations"])
             .required(),
@@ -148,19 +150,14 @@ export const SlackChannelConfigCreationForm = ({
             .when("knowledge_source", {
               is: "document_sets",
               then: (schema) =>
-                schema.min(
-                  1,
-                  "At least one Document Set is required when using the 'Document Sets' knowledge source"
-                ),
+                schema.min(1, t("validation.documentSetRequired.message")),
             }),
           persona_id: Yup.number()
             .nullable()
             .when("knowledge_source", {
               is: "assistant",
               then: (schema) =>
-                schema.required(
-                  "A persona is required when using the'Assistant' knowledge source"
-                ),
+                schema.required(t("validation.agentRequired.message")),
             }),
           standard_answer_categories: Yup.array(),
           knowledge_source: Yup.string()
@@ -168,7 +165,7 @@ export const SlackChannelConfigCreationForm = ({
               "all_public",
               "document_sets",
               "assistant",
-              "non_search_assistant",
+              "non_search_agent",
             ])
             .required(),
           disabled: Yup.boolean().optional().default(false),
@@ -183,14 +180,14 @@ export const SlackChannelConfigCreationForm = ({
             respond_member_group_list: values.respond_member_group_list,
             usePersona:
               values.knowledge_source === "assistant" ||
-              values.knowledge_source === "non_search_assistant",
+              values.knowledge_source === "non_search_agent",
             document_sets:
               values.knowledge_source === "document_sets"
                 ? values.document_sets
                 : [],
             persona_id:
               values.knowledge_source === "assistant" ||
-              values.knowledge_source === "non_search_assistant"
+              values.knowledge_source === "non_search_agent"
                 ? values.persona_id
                 : null,
             standard_answer_categories: values.standard_answer_categories.map(
@@ -217,16 +214,17 @@ export const SlackChannelConfigCreationForm = ({
 
           formikHelpers.setSubmitting(false);
           if (response.ok) {
-            router.push(`/admin/bots/${slack_bot_id}`);
+            navigation.go(`/admin/bots/${slack_bot_id}`);
           } else {
-            const responseJson = await response.json();
-            const errorMsg = responseJson.detail || responseJson.message;
-            setPopup({
-              message: `Error ${
-                isUpdate ? "updating" : "creating"
-              } OnyxBot config - ${errorMsg}`,
-              type: "error",
-            });
+            const errorMsg = await parseErrorDetail(
+              response,
+              response.statusText || t("error.unknownOccurred.message")
+            );
+            toast.error(
+              isUpdate
+                ? t("channelConfig.updateError.toast", { error: errorMsg })
+                : t("channelConfig.createError.toast", { error: errorMsg })
+            );
           }
         }}
       >
@@ -238,10 +236,9 @@ export const SlackChannelConfigCreationForm = ({
                 isUpdate={isUpdate}
                 isDefault={isDefault}
                 documentSets={documentSets}
-                searchEnabledAssistants={searchEnabledAssistants}
-                nonSearchAssistants={nonSearchAssistants}
+                searchEnabledAgents={searchEnabledAgents}
+                nonSearchAgents={nonSearchAgents}
                 standardAnswerCategoryResponse={standardAnswerCategoryResponse}
-                setPopup={setPopup}
                 slack_bot_id={slack_bot_id}
                 formikProps={formikProps}
               />

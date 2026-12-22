@@ -1,4 +1,57 @@
-import { Page, expect, APIResponse } from "@playwright/test";
+import { APIRequestContext, expect, APIResponse } from "@playwright/test";
+import { CI_OPENAI_MODEL } from "@tests/e2e/constants";
+import {
+  MOCK_LLM_API_KEY,
+  MOCK_LLM_DEFAULT_MODEL,
+  MOCK_LLM_MAX_INPUT_TOKENS,
+  MOCK_LLM_MODELS,
+  MOCK_LLM_PROVIDER_NAME,
+  mockLlmApiBase,
+} from "@tests/e2e/utils/mockLlm";
+import type { ProjectFile, UserFileStatus } from "@/lib/projects/types";
+import type { AgentIntegrationLink } from "@/lib/agents/types";
+import type {
+  AdminIntegrationDetail,
+  IntegrationAvailability,
+  IntegrationActionsResponse,
+  IntegrationCreate,
+  MemberIntegration,
+  EffectivePolicy,
+} from "@/lib/integrations/types";
+
+// type-only import: loading the enum at runtime would pull app modules into the test runner
+type UserFileStatusValue = `${UserFileStatus}`;
+
+/** A `/user/projects/file/statuses` entry, with the status as its wire string. */
+type UserFileStatusEntry = Omit<ProjectFile, "status"> & {
+  status: UserFileStatusValue;
+};
+
+const E2E_LLM_PROVIDER_API_KEY =
+  process.env.E2E_LLM_PROVIDER_API_KEY ||
+  process.env.OPENAI_API_KEY ||
+  "e2e-placeholder-api-key-not-used";
+
+const E2E_WEB_SEARCH_API_KEY =
+  process.env.E2E_WEB_SEARCH_API_KEY ||
+  process.env.EXA_API_KEY ||
+  process.env.BRAVE_SEARCH_API_KEY ||
+  process.env.SERPER_API_KEY ||
+  "e2e-placeholder-web-search-key";
+
+const E2E_IMAGE_GEN_API_KEY =
+  process.env.E2E_IMAGE_GEN_API_KEY ||
+  process.env.OPENAI_API_KEY ||
+  E2E_LLM_PROVIDER_API_KEY;
+
+/** Options for creating an agent (persona) directly via the API. */
+export interface CreateAgentOptions {
+  instructions?: string;
+  description?: string;
+  isPublic?: boolean;
+  userIds?: string[];
+  groupIds?: number[];
+}
 
 /**
  * API Client for Onyx backend operations in E2E tests.
@@ -11,40 +64,78 @@ import { Page, expect, APIResponse } from "@playwright/test";
  *
  * **Connectors:**
  * - `createFileConnector(name)` - Creates a file connector with mock credentials
- * - `deleteCCPair(ccPairId)` - Deletes a connector-credential pair (with polling until complete)
+ * - `findCCPairByName(source, name)` - Looks up a connector-credential pair ID by source + name
+ * - `deleteCCPair(ccPairId)` - Starts deletion of a connector-credential pair
+ * - `createCredential(source, name, credentialJson)` - Creates an admin-public credential for a source
+ * - `deleteCredential(credentialId)` - Deletes an unlinked credential
  *
  * **Document Sets:**
  * - `createDocumentSet(name, ccPairIds)` - Creates a document set from connector pairs
  * - `deleteDocumentSet(id)` - Deletes a document set (with polling until complete)
  *
  * **LLM Providers:**
+ * - `listLlmProviders()` - Lists LLM providers (admin endpoint, includes is_public)
+ * - `ensurePublicProvider()` - Idempotently makes the public mock LLM provider the default
  * - `createRestrictedProvider(name, groupId)` - Creates a restricted LLM provider assigned to a group
+ * - `setProviderAsDefault(id)` - Sets an LLM provider as the default for chat
  * - `deleteProvider(id)` - Deletes an LLM provider
  *
  * **User Groups:**
+ * - `getUserGroups()` - Lists all user groups (including default system groups)
  * - `createUserGroup(name)` - Creates a user group
+ * - `addUsersToGroup(groupId, userIds)` - Adds users to a user group
+ * - `getUserGroupPermissions(groupId)` - Lists group permission grants
+ * - `setUserGroupPermissions(groupId, permissions)` - Replaces group permission grants
  * - `deleteUserGroup(id)` - Deletes a user group
  *
  * **Tool Providers:**
  * - `createWebSearchProvider(type, name)` - Creates and activates a web search provider
  * - `deleteWebSearchProvider(id)` - Deletes a web search provider
- * - `createImageGenProvider(name)` - Creates an OpenAI LLM provider for image generation
+ * - `createImageGenerationModel(name, model, provider, isDefault)` - Creates a provider with a selected image model (enables image gen tool)
+ * - `deleteImageGenerationModel(providerId)` - Deletes that provider
+ *
+ * **Chat Sessions:**
+ * - `createChatSession(description, personaId?)` - Creates a chat session with a description
+ * - `deleteChatSession(chatId)` - Deletes a chat session
+ *
+ * **Service Accounts:**
+ * - `createServiceAccount(name, groupIds?)` - Creates a service account API key
+ * - `deleteServiceAccount(apiKeyId)` - Deletes a service account API key
+ *
+ * **Projects:**
+ * - `createProject(name)` - Creates a project with a name
+ * - `deleteProject(projectId)` - Deletes a project
+ * - `waitForUserFilesCompleted(fileIds)` - Waits until uploaded user files finish processing
  *
  * **Usage Example:**
  * ```typescript
- * const client = new OnyxApiClient(page);
- * const { ccPairId } = await client.createFileConnector("Test Connector");
- * const docSetId = await client.createDocumentSet("Test Set", [ccPairId]);
- * await client.deleteDocumentSet(docSetId);
- * await client.deleteCCPair(ccPairId);
+ * // From a test with a Page:
+ * const client = new OnyxApiClient(page.request);
+ *
+ * // From global-setup with a standalone context (pass baseURL explicitly):
+ * const ctx = await request.newContext({ baseURL, storageState: "admin_auth.json" });
+ * const client = new OnyxApiClient(ctx, baseURL);
  * ```
  *
- * @param page - Playwright Page instance with authenticated session
+ * @param request - Playwright APIRequestContext with authenticated session
+ *                  (e.g. `page.request`, `context.request`, or `request.newContext()`)
+ * @param baseUrl - Optional base URL override (e.g. `http://localhost:3000`).
+ *                  Defaults to `process.env.BASE_URL` or `http://localhost:3000`.
+ *                  Pass this when the Playwright-configured baseURL differs from
+ *                  the env var (e.g. in `global-setup.ts` where the config value
+ *                  is authoritative).
  */
 export class OnyxApiClient {
-  private baseUrl = "http://localhost:3000/api";
+  private baseUrl: string;
 
-  constructor(private page: Page) {}
+  constructor(
+    private request: APIRequestContext,
+    baseUrl?: string
+  ) {
+    this.baseUrl = `${
+      baseUrl ?? process.env.BASE_URL ?? "http://localhost:3000"
+    }/api`;
+  }
 
   /**
    * Generic GET request to the API.
@@ -53,7 +144,7 @@ export class OnyxApiClient {
    * @returns The API response
    */
   private async get(endpoint: string): Promise<APIResponse> {
-    return await this.page.request.get(`${this.baseUrl}${endpoint}`);
+    return await this.request.get(`${this.baseUrl}${endpoint}`);
   }
 
   /**
@@ -64,7 +155,7 @@ export class OnyxApiClient {
    * @returns The API response
    */
   private async post(endpoint: string, data?: any): Promise<APIResponse> {
-    return await this.page.request.post(`${this.baseUrl}${endpoint}`, {
+    return await this.request.post(`${this.baseUrl}${endpoint}`, {
       data,
     });
   }
@@ -76,7 +167,7 @@ export class OnyxApiClient {
    * @returns The API response
    */
   private async delete(endpoint: string): Promise<APIResponse> {
-    return await this.page.request.delete(`${this.baseUrl}${endpoint}`);
+    return await this.request.delete(`${this.baseUrl}${endpoint}`);
   }
 
   /**
@@ -87,7 +178,20 @@ export class OnyxApiClient {
    * @returns The API response
    */
   private async put(endpoint: string, data?: any): Promise<APIResponse> {
-    return await this.page.request.put(`${this.baseUrl}${endpoint}`, {
+    return await this.request.put(`${this.baseUrl}${endpoint}`, {
+      data,
+    });
+  }
+
+  /**
+   * Generic PATCH request to the API.
+   *
+   * @param endpoint - API endpoint path (e.g., "/paste-as-tile?paste_as_tile=true")
+   * @param data - Optional request body data
+   * @returns The API response
+   */
+  private async patch(endpoint: string, data?: any): Promise<APIResponse> {
+    return await this.request.patch(`${this.baseUrl}${endpoint}`, {
       data,
     });
   }
@@ -175,18 +279,37 @@ export class OnyxApiClient {
   }
 
   /**
+   * Checks whether the vector database is enabled in this deployment.
+   *
+   * @returns true if vector DB is enabled, false if DISABLE_VECTOR_DB is set
+   */
+  async isVectorDbEnabled(): Promise<boolean> {
+    const response = await this.get("/settings");
+    const data = await this.handleResponse<{ vector_db_enabled: boolean }>(
+      response,
+      "Failed to fetch settings"
+    );
+    return data.vector_db_enabled;
+  }
+
+  /**
    * Creates a simple file connector with mock credentials.
    * This enables the Knowledge toggle in assistant creation.
    *
    * @param connectorName - Name for the connector (defaults to "Test File Connector")
+   * @param accessType - Access type for the connector (defaults to "public")
    * @returns The connector-credential pair ID (ccPairId)
    * @throws Error if the connector creation fails
    */
   async createFileConnector(
-    connectorName: string = "Test File Connector"
+    connectorName: string = "Test File Connector",
+    accessType: "public" | "private" = "public",
+    groups: number[] = []
   ): Promise<number> {
     const response = await this.post(
-      "/manage/admin/connector-with-mock-credential",
+      // Created paused: an index attempt on the empty file list fails, and the
+      // repeated-error alert toast then covers the page for later tests.
+      "/manage/admin/connector-with-mock-credential?paused=true",
       {
         name: connectorName,
         source: "file",
@@ -197,8 +320,8 @@ export class OnyxApiClient {
         refresh_freq: null,
         prune_freq: null,
         indexing_start: null,
-        access_type: "public",
-        groups: [],
+        access_type: accessType,
+        groups,
       }
     );
 
@@ -209,11 +332,8 @@ export class OnyxApiClient {
 
     const ccPairId = responseData.data;
     this.log(
-      `Created file connector: ${connectorName} (CC Pair ID: ${ccPairId})`
+      `Created paused file connector: ${connectorName} (CC Pair ID: ${ccPairId})`
     );
-
-    // Pause the connector immediately to prevent indexing during tests
-    await this.pauseConnector(ccPairId);
 
     return ccPairId;
   }
@@ -237,6 +357,87 @@ export class OnyxApiClient {
   }
 
   /**
+   * Finds a connector-credential pair by source and exact connector name.
+   * Useful for cleaning up connectors created through the UI, where the test
+   * never sees the ccPairId directly.
+   *
+   * @param source - The connector source (e.g. "web", "file")
+   * @param name - The exact connector name to match
+   * @returns The ccPairId, or null if no connector with that name exists
+   */
+  async findCCPairByName(source: string, name: string): Promise<number | null> {
+    const response = await this.post(
+      "/manage/admin/connector/indexing-status",
+      {
+        source,
+        name_filter: name,
+        get_all_connectors: true,
+      }
+    );
+
+    const sourceGroups = await this.handleResponse<
+      { indexing_statuses: { cc_pair_id: number; name: string }[] }[]
+    >(response, "Failed to fetch connector indexing status");
+
+    for (const group of sourceGroups) {
+      const match = group.indexing_statuses.find(
+        (status) => status.name === name
+      );
+      if (match) {
+        return match.cc_pair_id;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Creates an admin-public credential for a source. The endpoint stores the
+   * JSON without contacting the source, so placeholder values are fine for
+   * tests that only need a credential to exist.
+   *
+   * @param source - The connector source (e.g. "confluence")
+   * @param name - Display name for the credential
+   * @param credentialJson - The credential fields the source's template expects
+   * @returns The new credential's ID
+   * @throws Error if the credential creation fails
+   */
+  async createCredential(
+    source: string,
+    name: string,
+    credentialJson: Record<string, string>
+  ): Promise<number> {
+    const response = await this.post("/manage/credential", {
+      credential_json: credentialJson,
+      admin_public: true,
+      curator_public: true,
+      groups: [],
+      source,
+      name,
+    });
+
+    const { id } = await this.handleResponse<{ id: number }>(
+      response,
+      "Failed to create credential"
+    );
+    this.log(`Created credential: ${name} (ID: ${id})`);
+    return id;
+  }
+
+  /**
+   * Deletes a credential that is not linked to any connector.
+   *
+   * @param credentialId - The credential ID to delete
+   */
+  async deleteCredential(credentialId: number): Promise<void> {
+    const response = await this.delete(`/manage/credential/${credentialId}`);
+    await this.handleResponseSoft(
+      response,
+      `Failed to delete credential ${credentialId}`
+    );
+    this.log(`Deleted credential: ${credentialId}`);
+  }
+
+  /**
    * Creates a document set from connector-credential pairs.
    *
    * @param documentSetName - Name for the document set
@@ -246,15 +447,16 @@ export class OnyxApiClient {
    */
   async createDocumentSet(
     documentSetName: string,
-    ccPairIds: number[]
+    ccPairIds: number[],
+    options: { isPublic?: boolean; groups?: number[] } = {}
   ): Promise<number> {
     const response = await this.post("/manage/admin/document-set", {
       name: documentSetName,
       description: `Test document set: ${documentSetName}`,
       cc_pair_ids: ccPairIds,
-      is_public: true,
+      is_public: options.isPublic ?? true,
       users: [],
-      groups: [],
+      groups: options.groups ?? [],
       federated_connectors: [],
     });
 
@@ -297,19 +499,17 @@ export class OnyxApiClient {
     this.log(`Document set ${documentSetId} deletion confirmed`);
   }
 
-  /**
-   * Deletes a connector-credential pair and waits for deletion to complete.
-   * Fetches the CC pair details to get connector/credential IDs, then initiates deletion
-   * and polls until the deletion is confirmed (waits for 404 response).
-   *
-   * @param ccPairId - The connector-credential pair ID to delete
-   * @returns Promise that resolves when deletion is confirmed, or rejects on timeout
-   */
-  async deleteCCPair(ccPairId: number): Promise<void> {
-    // Get CC pair details to extract connector_id and credential_id
+  /** Start deletion of a CC pair. A file connector can wait for its row to be removed. */
+  async deleteCCPair(
+    ccPairId: number,
+    {
+      waitForConnectorDeletion = false,
+    }: { waitForConnectorDeletion?: boolean } = {}
+  ): Promise<void> {
     const getResponse = await this.get(`/manage/admin/cc-pair/${ccPairId}`);
-
-    if (
+    if (waitForConnectorDeletion) {
+      await expect(getResponse).toBeOK();
+    } else if (
       !(await this.handleResponseSoft(
         getResponse,
         `Failed to get CC pair ${ccPairId} details`
@@ -330,7 +530,14 @@ export class OnyxApiClient {
       credential_id: credentialId,
     });
 
-    if (
+    if (waitForConnectorDeletion) {
+      await expect(deleteResponse).toBeOK();
+      await this.waitForDeletion(
+        `/manage/connector/${connectorId}`,
+        "Connector",
+        connectorId
+      );
+    } else if (
       !(await this.handleResponseSoft(
         deleteResponse,
         `Failed to delete CC pair ${ccPairId}`
@@ -342,12 +549,6 @@ export class OnyxApiClient {
     this.log(
       `Initiated deletion for CC pair: ${ccPairId} (connector: ${connectorId}, credential: ${credentialId})`
     );
-    await this.waitForDeletion(
-      `/manage/admin/cc-pair/${ccPairId}`,
-      "CC pair",
-      ccPairId
-    );
-    this.log(`CC pair ${ccPairId} deletion confirmed`);
   }
 
   /**
@@ -362,15 +563,14 @@ export class OnyxApiClient {
     providerName: string,
     groupId: number
   ): Promise<number> {
-    const response = await this.page.request.put(
+    const response = await this.request.put(
       `${this.baseUrl}/admin/llm/provider?is_creation=true`,
       {
         data: {
           name: providerName,
           provider: "openai",
-          api_key: "test-key",
-          default_model_name: "gpt-4o",
-          fast_default_model_name: "gpt-4o-mini",
+          api_key: E2E_LLM_PROVIDER_API_KEY,
+          default_model_name: CI_OPENAI_MODEL,
           is_public: false,
           groups: [groupId],
           personas: [],
@@ -389,13 +589,184 @@ export class OnyxApiClient {
     return responseData.id;
   }
 
+  async createAgentRestrictedProvider(
+    providerName: string,
+    agentIds: number[]
+  ): Promise<number> {
+    const response = await this.request.put(
+      `${this.baseUrl}/admin/llm/provider?is_creation=true`,
+      {
+        data: {
+          name: providerName,
+          provider: "openai",
+          api_key: E2E_LLM_PROVIDER_API_KEY,
+          is_public: false,
+          groups: [],
+          personas: agentIds,
+          model_configurations: [
+            {
+              name: CI_OPENAI_MODEL,
+              display_name: providerName,
+              is_enabled: true,
+            },
+          ],
+        },
+      }
+    );
+
+    const responseData = await this.handleResponse<{ id: number }>(
+      response,
+      "Failed to create agent-restricted provider"
+    );
+    this.log(
+      `Created agent-restricted LLM provider: ${providerName} (ID: ${responseData.id}, Agents: ${agentIds.join(", ")})`
+    );
+    return responseData.id;
+  }
+
+  /**
+   * Creates a public LLM provider and returns its ID.
+   *
+   * @param providerName - Display name for the provider
+   * @returns The provider ID
+   */
+  async createProvider(providerName: string): Promise<number> {
+    const response = await this.request.put(
+      `${this.baseUrl}/admin/llm/provider?is_creation=true`,
+      {
+        data: {
+          name: providerName,
+          provider: "openai",
+          api_key: E2E_LLM_PROVIDER_API_KEY,
+          is_public: true,
+          groups: [],
+          personas: [],
+          model_configurations: [{ name: CI_OPENAI_MODEL, is_enabled: true }],
+        },
+      }
+    );
+
+    const responseData = await this.handleResponse<{ id: number }>(
+      response,
+      "Failed to create LLM provider"
+    );
+
+    this.log(`Created LLM provider: ${providerName} (ID: ${responseData.id})`);
+    return responseData.id;
+  }
+
+  /**
+   * Lists LLM providers visible to the admin (includes `is_public`).
+   *
+   * @returns Array of LLM providers with id, name, and is_public fields
+   */
+  async listLlmProviders(): Promise<
+    Array<{
+      id: number;
+      name: string;
+      is_public?: boolean;
+    }>
+  > {
+    const response = await this.get("/admin/llm/provider");
+    const data = await this.handleResponse<{
+      providers: Array<{ id: number; name: string; is_public?: boolean }>;
+    }>(response, "Failed to list LLM providers");
+    return data.providers;
+  }
+
+  /**
+   * Ensure the public mock LLM provider exists, points at the mock LLM
+   * server's default script, and is the default for chat.
+   *
+   * Idempotent — returns `null` if the provider already existed,
+   * or the new provider ID if one was created.
+   *
+   * @returns The provider ID if one was created, or `null` if already present
+   */
+  async ensurePublicProvider(): Promise<number | null> {
+    const providers = await this.listLlmProviders();
+    const existing = providers.find((p) => p.name === MOCK_LLM_PROVIDER_NAME);
+
+    const response = await this.request.put(
+      `${this.baseUrl}/admin/llm/provider${existing ? "" : "?is_creation=true"}`,
+      {
+        data: {
+          id: existing?.id,
+          name: MOCK_LLM_PROVIDER_NAME,
+          provider: "openai_compatible",
+          api_key: MOCK_LLM_API_KEY,
+          api_key_changed: true,
+          api_base: mockLlmApiBase(),
+          is_public: true,
+          groups: [],
+          personas: [],
+          model_configurations: MOCK_LLM_MODELS.map((model) => ({
+            name: model.name,
+            display_name: model.displayName,
+            is_enabled: true,
+            max_input_tokens: MOCK_LLM_MAX_INPUT_TOKENS,
+            supports_image_input: true,
+          })),
+        },
+      }
+    );
+
+    const responseData = await this.handleResponse<{ id: number }>(
+      response,
+      "Failed to upsert the mock LLM provider"
+    );
+
+    // Set as default so get_default_llm() works (needed for tokenization, etc.)
+    await this.setProviderAsDefault(
+      responseData.id,
+      MOCK_LLM_DEFAULT_MODEL.name
+    );
+
+    if (existing) {
+      return null;
+    }
+    this.log(
+      `Created mock LLM provider: ${MOCK_LLM_PROVIDER_NAME} (ID: ${responseData.id})`
+    );
+    return responseData.id;
+  }
+
+  /**
+   * Sets an LLM provider + model as the default for chat.
+   *
+   * @param providerId - The provider ID to set as default
+   * @param modelName - The model name to set as default
+   */
+  async setProviderAsDefault(
+    providerId: number,
+    modelName: string
+  ): Promise<void> {
+    const response = await this.post("/admin/llm/default", {
+      provider_id: providerId,
+      model_name: modelName,
+    });
+
+    await this.handleResponseSoft(
+      response,
+      `Failed to set provider ${providerId} as default`
+    );
+
+    this.log(`Set LLM provider ${providerId} as default`);
+  }
+
   /**
    * Deletes an LLM provider.
    *
    * @param providerId - The provider ID to delete
    */
-  async deleteProvider(providerId: number): Promise<void> {
-    const response = await this.delete(`/admin/llm/provider/${providerId}`);
+  async deleteProvider(
+    providerId: number,
+    { force = false }: { force?: boolean } = {}
+  ): Promise<void> {
+    const query = force ? "?force=true" : "";
+    const response = await this.delete(
+      `/admin/llm/provider/${providerId}${query}`
+    );
 
     await this.handleResponseSoft(
       response,
@@ -406,20 +777,81 @@ export class OnyxApiClient {
   }
 
   /**
+   * Creates a cost override for a provider's first model configuration.
+   *
+   * @param providerId - LLM provider whose first model gets the override
+   * @returns The model configuration id (for cleanup) and the display name
+   * the override card shows
+   */
+  async createCostOverride(
+    providerId: number
+  ): Promise<{ modelConfigurationId: number; modelDisplayName: string }> {
+    const providersResponse = await this.get("/admin/llm/provider");
+    const { providers } = await this.handleResponse<{
+      providers: Array<{
+        id: number;
+        model_configurations: Array<{ id: number }>;
+      }>;
+    }>(providersResponse, "Failed to list LLM providers");
+    const modelConfigurationId = providers.find((p) => p.id === providerId)
+      ?.model_configurations[0]?.id;
+    if (modelConfigurationId === undefined) {
+      throw new Error(`Provider ${providerId} has no model configuration`);
+    }
+
+    const response = await this.post("/admin/cost-overrides", {
+      model_configuration_id: modelConfigurationId,
+      input_cost_per_mtok: 2.5,
+      output_cost_per_mtok: 10,
+    });
+    const override = await this.handleResponse<{ model_display_name: string }>(
+      response,
+      `Failed to create cost override for model ${modelConfigurationId}`
+    );
+
+    this.log(`Created cost override: ${modelConfigurationId}`);
+    return {
+      modelConfigurationId,
+      modelDisplayName: override.model_display_name,
+    };
+  }
+
+  /**
+   * Deletes a model configuration's cost override.
+   *
+   * @param modelConfigurationId - Model configuration whose override is removed
+   */
+  async deleteCostOverride(modelConfigurationId: number): Promise<void> {
+    const response = await this.delete(
+      `/admin/cost-overrides/${modelConfigurationId}`
+    );
+
+    await this.handleResponseSoft(
+      response,
+      `Failed to delete cost override ${modelConfigurationId}`
+    );
+
+    this.log(`Deleted cost override: ${modelConfigurationId}`);
+  }
+
+  /**
    * Creates a user group.
    *
    * @param groupName - Name for the user group
+   * @param userIds - Optional list of user IDs to add to the group
+   * @param ccPairIds - Optional list of connector-credential pair IDs to associate
    * @returns The user group ID
    * @throws Error if the user group creation fails
    */
   async createUserGroup(
     groupName: string,
-    userIds: string[] = []
+    userIds: string[] = [],
+    ccPairIds: number[] = []
   ): Promise<number> {
     const response = await this.post("/manage/admin/user-group", {
       name: groupName,
       user_ids: userIds,
-      cc_pair_ids: [],
+      cc_pair_ids: ccPairIds,
     });
 
     const responseData = await this.handleResponse<{ id: number }>(
@@ -432,117 +864,628 @@ export class OnyxApiClient {
   }
 
   /**
+   * Adds users to an existing user group.
+   *
+   * add-users 404s while the group is still syncing, so settle it first.
+   */
+  async addUsersToGroup(groupId: number, userIds: string[]): Promise<void> {
+    // best-effort like deleteUserGroup: a stalled sync must not fail the caller
+    await this.waitForGroupSync(groupId).catch(() => undefined);
+    const response = await this.post(
+      `/manage/admin/user-group/${groupId}/add-users`,
+      {
+        user_ids: userIds,
+      }
+    );
+
+    await this.handleResponse(
+      response,
+      `Failed to add users to group ${groupId}`
+    );
+    this.log(`Added ${userIds.length} user(s) to user group: ${groupId}`);
+  }
+
+  /**
+   * Lists the toggleable permissions granted to a user group.
+   */
+  async getUserGroupPermissions(groupId: number): Promise<string[]> {
+    const response = await this.get(
+      `/manage/admin/user-group/${groupId}/permissions`
+    );
+    return await this.handleResponse<string[]>(
+      response,
+      `Failed to get permissions for user group ${groupId}`
+    );
+  }
+
+  /**
+   * Replaces the toggleable permissions granted to a user group.
+   */
+  async setUserGroupPermissions(
+    groupId: number,
+    permissions: string[]
+  ): Promise<string[]> {
+    const response = await this.put(
+      `/manage/admin/user-group/${groupId}/permissions`,
+      {
+        permissions,
+      }
+    );
+
+    const updatedPermissions = await this.handleResponse<string[]>(
+      response,
+      `Failed to set permissions for user group ${groupId}`
+    );
+    this.log(`Set permissions for user group ${groupId}`);
+    return updatedPermissions;
+  }
+
+  /**
+   * Polls until a user group has finished syncing (is_up_to_date === true).
+   * Newly created groups start syncing immediately; many mutation endpoints
+   * reject requests while the group is still syncing.
+   */
+  async waitForGroupSync(
+    groupId: number,
+    timeout: number = 30000
+  ): Promise<void> {
+    await expect
+      .poll(
+        async () => {
+          const res = await this.get("/manage/admin/user-group");
+          const groups = await res.json();
+          const group = groups.find(
+            (g: { id: number; is_up_to_date: boolean }) => g.id === groupId
+          );
+          return group?.is_up_to_date ?? false;
+        },
+        {
+          message: `User group ${groupId} did not finish syncing`,
+          timeout,
+        }
+      )
+      .toBe(true);
+    this.log(`User group ${groupId} finished syncing`);
+  }
+
+  /**
+   * Polls until a document set finishes syncing. Every edit is rejected while
+   * `is_up_to_date` is false, and the create response reports true before the sync
+   * has actually run.
+   */
+  async waitForDocumentSetSync(
+    documentSetId: number,
+    timeout: number = 60000
+  ): Promise<void> {
+    await expect
+      .poll(
+        async () => {
+          const response = await this.get("/manage/document-set");
+          if (!response.ok()) return false;
+          const sets = (await response.json()) as Array<{
+            id: number;
+            is_up_to_date: boolean;
+          }>;
+          return (
+            sets.find((s) => s.id === documentSetId)?.is_up_to_date ?? false
+          );
+        },
+        {
+          timeout,
+          message: `Document set ${documentSetId} never finished syncing`,
+        }
+      )
+      .toBe(true);
+  }
+
+  /**
+   * Strips a document set's groups via the same PATCH the editor sends, leaving it
+   * reachable only through its creator.
+   */
+  async detachDocumentSetGroups(
+    documentSetId: number,
+    name: string,
+    ccPairIds: number[]
+  ): Promise<void> {
+    await this.waitForDocumentSetSync(documentSetId);
+    const response = await this.patch("/manage/admin/document-set", {
+      id: documentSetId,
+      name,
+      description: `Test document set: ${name}`,
+      cc_pair_ids: ccPairIds,
+      is_public: false,
+      users: [],
+      groups: [],
+      federated_connectors: [],
+    });
+
+    await this.handleResponse(
+      response,
+      `Failed to detach groups from document set ${documentSetId}`
+    );
+  }
+
+  /**
+   * Promotes or demotes a group member to group manager. The target must
+   * already be a member of the group.
+   */
+  async setGroupManager(
+    groupId: number,
+    userId: string,
+    isManager: boolean = true
+  ): Promise<void> {
+    const response = await this.put(
+      `/manage/admin/user-group/${groupId}/manager`,
+      { user_id: userId, is_manager: isManager }
+    );
+
+    await this.handleResponse(
+      response,
+      `Failed to set manager on user group ${groupId}`
+    );
+    this.log(`Set manager=${isManager} for ${userId} on group ${groupId}`);
+  }
+
+  private async getGroupUserIds(groupId: number): Promise<string[]> {
+    const response = await this.get("/manage/admin/user-group");
+    const groups = await this.handleResponse<
+      Array<{ id: number; users: Array<{ id: string }> }>
+    >(response, "Failed to list user groups");
+    const group = groups.find((g) => g.id === groupId);
+    return (group?.users ?? []).map((user) => user.id);
+  }
+
+  async setGroupCcPairs(
+    groupId: number,
+    groupName: string,
+    ccPairIds: number[],
+    options: { waitForSync?: boolean } = {}
+  ): Promise<void> {
+    const response = await this.patch(`/manage/admin/user-group/${groupId}`, {
+      id: groupId,
+      name: groupName,
+      user_ids: await this.getGroupUserIds(groupId),
+      cc_pair_ids: ccPairIds,
+    });
+
+    await this.handleResponse(
+      response,
+      `Failed to set cc_pairs on user group ${groupId}`
+    );
+    // skippable for teardown: nothing reads the group again before it is deleted
+    if (options.waitForSync ?? true) {
+      await this.waitForGroupSync(groupId);
+    }
+  }
+
+  /**
    * Deletes a user group.
    *
    * @param groupId - The user group ID to delete
    */
   async deleteUserGroup(groupId: number): Promise<void> {
-    const response = await this.delete(`/manage/admin/user-group/${groupId}`);
+    let response = await this.delete(`/manage/admin/user-group/${groupId}`);
+
+    // a group still syncing refuses deletion; settle it and retry once rather than
+    // soft-logging a success that never happened and leaking the group
+    if (response.status() === 404) {
+      await this.waitForGroupSync(groupId).catch(() => undefined);
+      response = await this.delete(`/manage/admin/user-group/${groupId}`);
+    }
 
     await this.handleResponseSoft(
       response,
       `Failed to delete user group ${groupId}`
     );
 
-    this.log(`Deleted user group: ${groupId}`);
-  }
-
-  async setUserRole(
-    email: string,
-    role: "admin" | "curator" | "global_curator" | "basic",
-    explicitOverride = false
-  ): Promise<void> {
-    const response = await this.page.request.patch(
-      `${this.baseUrl}/manage/set-user-role`,
-      {
-        data: {
-          user_email: email,
-          new_role: role,
-          explicit_override: explicitOverride,
-        },
-      }
-    );
-    await this.handleResponse(response, `Failed to set user role for ${email}`);
-    this.log(`Updated role for ${email} to ${role}`);
-  }
-
-  async deleteMcpServer(serverId: number): Promise<boolean> {
-    const response = await this.page.request.delete(
-      `${this.baseUrl}/admin/mcp/server/${serverId}`
-    );
-    const success = await this.handleResponseSoft(
-      response,
-      `Failed to delete MCP server ${serverId}`
-    );
-    if (success) {
-      this.log(`Deleted MCP server ${serverId}`);
+    if (response.ok()) {
+      this.log(`Deleted user group: ${groupId}`);
     }
-    return success;
   }
 
-  async deleteAssistant(assistantId: number): Promise<boolean> {
-    const response = await this.page.request.delete(
-      `${this.baseUrl}/persona/${assistantId}`
-    );
-    const success = await this.handleResponseSoft(
-      response,
-      `Failed to delete assistant ${assistantId}`
-    );
-    if (success) {
-      this.log(`Deleted assistant ${assistantId}`);
-    }
-    return success;
-  }
-
-  async listMcpServers(): Promise<any[]> {
-    const response = await this.get(`/admin/mcp/servers`);
-    const data = await this.handleResponse<{ mcp_servers: any[] }>(
-      response,
-      "Failed to list MCP servers"
-    );
-    return data.mcp_servers;
-  }
-
-  async listAssistants(options?: {
-    includeDeleted?: boolean;
-    getEditable?: boolean;
-  }): Promise<any[]> {
-    const params = new URLSearchParams();
-    if (options?.includeDeleted) {
-      params.set("include_deleted", "true");
-    }
-    if (options?.getEditable ?? true) {
-      params.set("get_editable", "true");
-    }
-    const query = params.toString();
+  /**
+   * Lists all user groups.
+   */
+  async getUserGroups(): Promise<
+    Array<{ id: number; name: string; is_default: boolean }>
+  > {
     const response = await this.get(
-      `/admin/persona${query ? `?${query}` : ""}`
+      "/manage/admin/user-group?include_default=true"
     );
-    return await this.handleResponse<any[]>(
+    return response.json();
+  }
+
+  async getCurrentUserPermissions(): Promise<string[]> {
+    const response = await this.get("/me/permissions");
+    const body = await this.handleResponse<{ permissions: string[] }>(
       response,
-      "Failed to list assistants"
+      "Failed to fetch current user permissions"
+    );
+    return body.permissions;
+  }
+
+  async addUserToAdminGroup(email: string): Promise<void> {
+    const groups = await this.getUserGroups();
+    const adminGroup = groups.find(
+      (g) => g.is_default === true && g.name === "Admin"
+    );
+    if (!adminGroup) {
+      throw new Error(
+        `Admin default group not found (saw: ${JSON.stringify(
+          groups.map((g) => ({ name: g.name, is_default: g.is_default }))
+        )})`
+      );
+    }
+
+    const usersRes = await this.get("/manage/users/accepted/all");
+    const users = (await usersRes.json()) as Array<{
+      id: string;
+      email: string;
+    }>;
+    const target = users.find(
+      (u) => u.email.toLowerCase() === email.toLowerCase()
+    );
+    if (!target) {
+      throw new Error(`User ${email} not found. Cannot add to Admin group`);
+    }
+
+    const response = await this.request.post(
+      `${this.baseUrl}/manage/admin/user-group/${adminGroup.id}/add-users`,
+      { data: { user_ids: [target.id] } }
+    );
+    await this.handleResponse(
+      response,
+      `Failed to add ${email} to Admin group`
+    );
+    this.log(`Added ${email} to Admin group`);
+  }
+
+  async createCustomTool(
+    name: string,
+    description: string = "E2E test tool",
+    endpoint: { baseUrl: string; path: string; operationId: string } = {
+      baseUrl: "https://example.com",
+      path: "/test",
+      operationId: "testOp",
+    }
+  ): Promise<number> {
+    const response = await this.post("/admin/tool/custom", {
+      name,
+      description,
+      definition: {
+        openapi: "3.0.0",
+        info: { title: name, description: description, version: "1.0.0" },
+        paths: {
+          [endpoint.path]: {
+            get: {
+              operationId: endpoint.operationId,
+              summary: "Test endpoint",
+              responses: { "200": { description: "OK" } },
+            },
+          },
+        },
+        servers: [{ url: endpoint.baseUrl }],
+      },
+      passthrough_auth: false,
+    });
+
+    const data = await this.handleResponse<{ id: number }>(
+      response,
+      "Failed to create custom tool"
+    );
+    this.log(`Created custom tool: ${name} (ID: ${data.id})`);
+    return data.id;
+  }
+
+  async createServiceAccount(
+    name: string,
+    groupIds: number[] = []
+  ): Promise<number> {
+    const response = await this.post("/admin/api-key", {
+      name,
+      group_ids: groupIds,
+    });
+
+    const data = await this.handleResponse<{ api_key_id: number }>(
+      response,
+      "Failed to create service account"
+    );
+    this.log(`Created service account: ${name} (ID: ${data.api_key_id})`);
+    return data.api_key_id;
+  }
+
+  async deleteServiceAccount(apiKeyId: number): Promise<boolean> {
+    const response = await this.request.delete(
+      `${this.baseUrl}/admin/api-key/${apiKeyId}`
+    );
+    const success = await this.handleResponseSoft(
+      response,
+      `Failed to delete service account ${apiKeyId}`
+    );
+    if (success) {
+      this.log(`Deleted service account ${apiKeyId}`);
+    }
+    return success;
+  }
+
+  async deleteCustomTool(toolId: number): Promise<boolean> {
+    const response = await this.request.delete(
+      `${this.baseUrl}/admin/tool/custom/${toolId}`
+    );
+    const success = await this.handleResponseSoft(
+      response,
+      `Failed to delete custom tool ${toolId}`
+    );
+    if (success) {
+      this.log(`Deleted custom tool ${toolId}`);
+    }
+    return success;
+  }
+
+  async deleteIntegration(integrationId: number): Promise<boolean> {
+    const response = await this.request.delete(
+      `${this.baseUrl}/admin/integrations/${integrationId}`
+    );
+    const success = await this.handleResponseSoft(
+      response,
+      `Failed to delete integration ${integrationId}`
+    );
+    if (success) {
+      this.log(`Deleted integration ${integrationId}`);
+    }
+    return success;
+  }
+
+  /** Adds an integration; syncs its actions. */
+  async createIntegration(
+    body: IntegrationCreate
+  ): Promise<AdminIntegrationDetail> {
+    const response = await this.post("/admin/integrations", body);
+    const data = await this.handleResponse<AdminIntegrationDetail>(
+      response,
+      `Failed to create integration ${body.name}`
+    );
+    this.log(`Created integration ${body.name} (ID: ${data.id})`);
+    return data;
+  }
+
+  /** Discovers the actions of an MCP server again. */
+  async refreshIntegrationActions(
+    integrationId: number
+  ): Promise<IntegrationActionsResponse> {
+    const response = await this.post(
+      `/admin/integrations/${integrationId}/actions/refresh`
+    );
+    return await this.handleResponse<IntegrationActionsResponse>(
+      response,
+      `Failed to refresh actions of integration ${integrationId}`
     );
   }
 
-  async findAssistantByName(
+  /** The admin view of the integration's actions. */
+  async getIntegrationActions(
+    integrationId: number
+  ): Promise<IntegrationActionsResponse> {
+    return await this.handleResponse<IntegrationActionsResponse>(
+      await this.get(`/admin/integrations/${integrationId}/actions`),
+      `Failed to read actions of integration ${integrationId}`
+    );
+  }
+
+  /** `actions` is by action id. */
+  async setIntegrationActionPolicies(
+    integrationId: number,
+    actions: Record<number, EffectivePolicy | null>,
+    defaultPolicy: EffectivePolicy | null = null
+  ): Promise<void> {
+    const response = await this.put(
+      `/admin/integrations/${integrationId}/actions`,
+      { default_policy: defaultPolicy, actions }
+    );
+    await this.handleResponse(
+      response,
+      `Failed to set action policies of integration ${integrationId}`
+    );
+  }
+
+  /** Sets the company access of an integration. */
+  async setIntegrationAvailability(
+    integrationId: number,
+    state: IntegrationAvailability
+  ): Promise<void> {
+    const response = await this.put(
+      `/admin/integrations/${integrationId}/availability`,
+      { state }
+    );
+    await this.handleResponse(
+      response,
+      `Failed to set the install setting of integration ${integrationId}`
+    );
+  }
+
+  /** Turns an integration on or off for the user of this client. */
+  async setIntegrationEnabled(
+    integrationId: number,
+    enabled: boolean
+  ): Promise<MemberIntegration> {
+    const response = await this.put(`/integrations/${integrationId}/enabled`, {
+      enabled,
+    });
+    return await this.handleResponse<MemberIntegration>(
+      response,
+      `Failed to turn integration ${integrationId} ${enabled ? "on" : "off"}`
+    );
+  }
+
+  /** Creates an agent that links the given integrations. */
+  async createAgentWithIntegrations(
     name: string,
-    options?: { includeDeleted?: boolean; getEditable?: boolean }
-  ): Promise<any | null> {
-    const assistants = await this.listAssistants(options);
-    return assistants.find((assistant) => assistant.name === name) ?? null;
+    integrationIds: number[],
+    options: CreateAgentOptions = {}
+  ): Promise<number> {
+    const response = await this.post("/persona", {
+      name,
+      description: options.description ?? `${name} (e2e)`,
+      system_prompt: options.instructions ?? "",
+      task_prompt: "",
+      datetime_aware: true,
+      document_set_ids: [],
+      is_public: options.isPublic ?? false,
+      users: options.userIds ?? [],
+      groups: options.groupIds ?? [],
+      tool_ids: [],
+      integrations: integrationIds.map((integration_id) => ({
+        integration_id,
+        action_settings: { default: "inherit", actions: {} },
+      })),
+    });
+    const data = await this.handleResponse<{ id: number }>(
+      response,
+      `Failed to create agent ${name}`
+    );
+    this.log(`Created agent ${name} (ID: ${data.id})`);
+    return data.id;
+  }
+
+  async listOpenApiTools(): Promise<
+    Array<{
+      id: number;
+      name: string;
+      description: string;
+      permissions: Record<string, boolean>;
+    }>
+  > {
+    const response = await this.get("/tool/openapi");
+    return await this.handleResponse(response, "Failed to list OpenAPI tools");
+  }
+
+  async createAgent(
+    name: string,
+    description: string = "",
+    options: {
+      isPublic?: boolean;
+      groups?: number[];
+      toolIds?: number[];
+    } = {}
+  ): Promise<number> {
+    const response = await this.post("/persona", {
+      name,
+      description,
+      system_prompt: "",
+      task_prompt: "",
+      datetime_aware: false,
+      document_set_ids: [],
+      is_public: options.isPublic ?? true,
+      groups: options.groups ?? [],
+      tool_ids: options.toolIds ?? [],
+    });
+    const data = await this.handleResponse<{ id: number }>(
+      response,
+      "Failed to create agent"
+    );
+    this.log(`Created agent: ${name} (ID: ${data.id})`);
+    return data.id;
+  }
+
+  async deleteAgent(agentId: number): Promise<boolean> {
+    const response = await this.request.delete(
+      `${this.baseUrl}/persona/${agentId}`
+    );
+    const success = await this.handleResponseSoft(
+      response,
+      `Failed to delete assistant ${agentId}`
+    );
+    if (success) {
+      this.log(`Deleted assistant ${agentId}`);
+    }
+    return success;
+  }
+
+  async getAssistant(agentId: number): Promise<{
+    id: number;
+    is_public: boolean;
+    users: Array<{ id: string }>;
+    groups: number[];
+    tools: Array<{
+      id: number;
+      in_code_tool_id?: string | null;
+      mcp_server_id?: number | null;
+    }>;
+    integrations: AgentIntegrationLink[];
+  }> {
+    const response = await this.get(`/persona/${agentId}`);
+    return await this.handleResponse(
+      response,
+      `Failed to fetch assistant ${agentId}`
+    );
+  }
+
+  /** Read the default assistant's currently enabled tool ids + system prompt. */
+  async getDefaultAssistantConfig(): Promise<{
+    tool_ids: number[];
+    system_prompt: string | null;
+    default_system_prompt: string;
+  }> {
+    const response = await this.get("/admin/default-assistant/configuration");
+    return await this.handleResponse(
+      response,
+      "Failed to fetch default assistant configuration"
+    );
+  }
+
+  /** Add built-in tools by code id, such as "SearchTool". Throws when one is
+   * not available, so a broken setup cannot hide a missing tool. */
+  async addBuiltInToolsToDefaultAssistant(codeIds: string[]): Promise<void> {
+    const response = await this.get("/tool");
+    const tools = await this.handleResponse<
+      Array<{ id: number; in_code_tool_id: string | null }>
+    >(response, "Failed to list tools");
+    const toolIds = codeIds.map((codeId) => {
+      const tool = tools.find((t) => t.in_code_tool_id === codeId);
+      if (!tool) throw new Error(`Tool ${codeId} is not available`);
+      return tool.id;
+    });
+    await this.addToolsToDefaultAssistant(toolIds);
+  }
+
+  /** Save the default assistant's prompt. Null restores the built-in one. */
+  async updateDefaultAssistant(update: {
+    system_prompt: string | null;
+  }): Promise<void> {
+    const response = await this.patch("/admin/default-assistant", update);
+    await this.handleResponse(response, "Failed to update default assistant");
+  }
+
+  /** Save only the given workspace settings. */
+  async updateSettings(update: Record<string, unknown>): Promise<void> {
+    const response = await this.patch("/admin/settings", update);
+    await this.handleResponse(response, "Failed to update settings");
+  }
+
+  /**
+   * Add the given tool ids to the default assistant (preserving existing ones).
+   * Sends only the change, so parallel specs cannot overwrite each other.
+   */
+  async addToolsToDefaultAssistant(toolIds: number[]): Promise<void> {
+    const response = await this.patch("/admin/default-assistant/tools", {
+      tool_ids: toolIds,
+      enabled: true,
+    });
+    await this.handleResponse(
+      response,
+      "Failed to add tools to default assistant"
+    );
+    this.log(`Added ${toolIds.length} tool(s) to the default assistant`);
   }
 
   async registerUser(email: string, password: string): Promise<{ id: string }> {
-    const response = await this.page.request.post(
-      `${this.baseUrl}/auth/register`,
-      {
-        data: {
-          email,
-          username: email,
-          password,
-        },
-      }
-    );
+    const response = await this.request.post(`${this.baseUrl}/auth/register`, {
+      data: {
+        email,
+        username: email,
+        password,
+      },
+    });
     const data = await this.handleResponse<{ id: string }>(
       response,
       `Failed to register user ${email}`
@@ -555,7 +1498,7 @@ export class OnyxApiClient {
     email: string;
     role: string;
   } | null> {
-    const response = await this.page.request.get(
+    const response = await this.request.get(
       `${this.baseUrl}/manage/users/accepted`,
       {
         params: {
@@ -578,47 +1521,30 @@ export class OnyxApiClient {
       : null;
   }
 
-  async setCuratorStatus(
-    userGroupId: string,
-    userId: string,
-    isCurator: boolean = true
-  ): Promise<void> {
-    const response = await this.page.request.post(
-      `${this.baseUrl}/manage/admin/user-group/${userGroupId}/set-curator`,
-      {
-        data: {
-          user_id: userId,
-          is_curator: isCurator,
-        },
-      }
-    );
-    await this.handleResponse(
-      response,
-      `Failed to update curator status for ${userId}`
-    );
-  }
-
   /**
    * Create and activate a web search provider for testing.
-   * Uses a dummy API key that won't actually work, but allows the tool to be available.
+   * Uses env-backed keys when available and falls back to a placeholder key.
    *
-   * @param providerType - Type of provider: "exa", "serper", or "google_pse"
+   * @param providerType - Type of provider: "exa", "brave", "serper", "google_pse", "searxng"
    * @param name - Optional name for the provider (defaults to "Test Provider")
    * @returns The created provider ID
    */
   async createWebSearchProvider(
-    providerType: "exa" | "serper" | "google_pse" = "exa",
+    providerType: "exa" | "brave" | "serper" | "google_pse" | "searxng" = "exa",
     name: string = "Test Provider"
   ): Promise<number> {
     const config: Record<string, string> = {};
     if (providerType === "google_pse") {
       config.search_engine_id = "test-engine-id";
     }
+    if (providerType === "searxng") {
+      config.searxng_base_url = "https://test-searxng.example.com";
+    }
 
     const response = await this.post("/admin/web-search/search-providers", {
       name,
       provider_type: providerType,
-      api_key: "test-api-key-12345",
+      api_key: E2E_WEB_SEARCH_API_KEY,
       api_key_changed: true,
       config: Object.keys(config).length > 0 ? config : undefined,
       activate: true,
@@ -649,40 +1575,325 @@ export class OnyxApiClient {
   }
 
   /**
-   * Create an OpenAI LLM provider to enable image generation.
-   * Image generation requires an OpenAI provider with an API key.
+   * Creates an LLM provider whose only selected model is an image model,
+   * and makes that model the default image model. This enables the image
+   * generation tool in assistants.
    *
-   * @param name - Optional name for the provider (defaults to "Test Image Gen Provider")
-   * @returns The provider ID
-   * @throws Error if the provider creation fails
+   * API: PUT /api/admin/llm/provider with `image_models`, then
+   * POST /api/admin/llm/defaults for the `image_generation` role.
+   *
+   * @param providerName - Unique name for the LLM provider
+   * @param modelName - Model name (defaults to "gpt-image-2.5-flare")
+   * @param provider - Provider type (defaults to "openai")
+   * @param isDefault - Whether to make it the default image model (defaults to true)
+   * @returns The LLM provider id, for cleanup
    */
-  async createImageGenProvider(
-    name: string = "Test Image Gen Provider"
+  async createImageGenerationModel(
+    providerName: string,
+    modelName: string = "gpt-image-2.5-flare",
+    provider: string = "openai",
+    isDefault: boolean = true
   ): Promise<number> {
-    const response = await this.page.request.put(
+    const response = await this.request.put(
       `${this.baseUrl}/admin/llm/provider?is_creation=true`,
       {
         data: {
-          name,
-          provider: "openai",
-          api_key: "test-image-gen-key",
-          default_model_name: "gpt-4o",
-          fast_default_model_name: "gpt-4o-mini",
+          name: providerName,
+          provider,
+          api_key: E2E_IMAGE_GEN_API_KEY,
+          api_key_changed: true,
           is_public: true,
           groups: [],
           personas: [],
+          model_configurations: [],
+          image_models: [{ name: modelName, is_enabled: true }],
         },
       }
     );
-
-    const responseData = await this.handleResponse<{ id: number }>(
+    const { id } = await this.handleResponse<{ id: number }>(
       response,
-      "Failed to create image generation provider"
+      "Failed to create image generation model"
     );
+
+    if (isDefault) {
+      const defaultResponse = await this.post("/admin/llm/defaults", {
+        default_changes: {
+          image_generation: { provider_id: id, model_name: modelName },
+        },
+      });
+      await this.handleResponse(
+        defaultResponse,
+        "Failed to set the default image model"
+      );
+    }
+
+    this.log(`Created image generation model: ${modelName} (provider ${id})`);
+    return id;
+  }
+
+  /**
+   * Deletes the LLM provider of an image generation model. Deleting it
+   * clears the default image model it held.
+   *
+   * @param llmProviderId - The id that `createImageGenerationModel` returned
+   */
+  async deleteImageGenerationModel(llmProviderId: number): Promise<void> {
+    await this.deleteProvider(llmProviderId);
+  }
+
+  /**
+   * Creates a Discord guild configuration.
+   * Returns the guild config with registration key (shown once).
+   *
+   * @returns The created guild config with id and registration_key
+   */
+  async createDiscordGuild(): Promise<{
+    id: number;
+    registration_key: string;
+    guild_name: string | null;
+  }> {
+    const response = await this.post("/manage/admin/discord-bot/guilds");
+
+    const guild = await this.handleResponse<{
+      id: number;
+      registration_key: string;
+      guild_name: string | null;
+    }>(response, "Failed to create Discord guild config");
 
     this.log(
-      `Created image generation provider: ${name} (ID: ${responseData.id})`
+      `Created Discord guild config: id=${guild.id}, registration_key=${guild.registration_key}`
     );
-    return responseData.id;
+    return guild;
+  }
+
+  /**
+   * Deletes a Discord guild configuration.
+   *
+   * @param guildId - The internal guild config ID
+   */
+  async deleteDiscordGuild(guildId: number): Promise<void> {
+    const response = await this.delete(
+      `/manage/admin/discord-bot/guilds/${guildId}`
+    );
+
+    await this.handleResponseSoft(
+      response,
+      `Failed to delete Discord guild ${guildId}`
+    );
+
+    this.log(`Deleted Discord guild config: ${guildId}`);
+  }
+
+  async deactivateUser(email: string): Promise<void> {
+    const response = await this.request.patch(
+      `${this.baseUrl}/manage/admin/deactivate-user`,
+      { data: { user_email: email } }
+    );
+    await this.handleResponse(response, `Failed to deactivate user ${email}`);
+    this.log(`Deactivated user: ${email}`);
+  }
+
+  async deleteUser(email: string): Promise<void> {
+    const response = await this.request.delete(
+      `${this.baseUrl}/manage/admin/delete-user`,
+      { data: { user_email: email } }
+    );
+    await this.handleResponse(response, `Failed to delete user ${email}`);
+    this.log(`Deleted user: ${email}`);
+  }
+
+  async cancelInvite(email: string): Promise<void> {
+    const response = await this.request.patch(
+      `${this.baseUrl}/manage/admin/remove-invited-user`,
+      { data: { user_email: email } }
+    );
+    await this.handleResponse(response, `Failed to cancel invite for ${email}`);
+    this.log(`Cancelled invite for: ${email}`);
+  }
+
+  async inviteUsers(emails: string[]): Promise<void> {
+    const response = await this.put("/manage/admin/users", { emails });
+    await this.handleResponse(response, `Failed to invite users`);
+    this.log(`Invited users: ${emails.join(", ")}`);
+  }
+
+  /**
+   * Creates a chat session with a specific description.
+   *
+   * @param description - The description/title for the chat session
+   * @param personaId - The persona/assistant ID to use (defaults to 0)
+   * @returns The chat session ID
+   * @throws Error if the chat session creation fails
+   */
+  async createChatSession(
+    description: string,
+    personaId: number = 0
+  ): Promise<string> {
+    const response = await this.post("/chat/create-chat-session", {
+      persona_id: personaId,
+      description,
+    });
+    const data = await this.handleResponse<{ chat_session_id: string }>(
+      response,
+      "Failed to create chat session"
+    );
+    this.log(
+      `Created chat session: ${description} (ID: ${data.chat_session_id})`
+    );
+    return data.chat_session_id;
+  }
+
+  /**
+   * Deletes a chat session.
+   *
+   * @param chatId - The chat session ID to delete
+   */
+  async deleteChatSession(chatId: string): Promise<void> {
+    const response = await this.delete(`/chat/delete-chat-session/${chatId}`);
+    await this.handleResponseSoft(
+      response,
+      `Failed to delete chat session ${chatId}`
+    );
+    this.log(`Deleted chat session: ${chatId}`);
+  }
+
+  /**
+   * Creates a project with a specific name.
+   *
+   * @param name - The name for the project
+   * @returns The project ID
+   * @throws Error if the project creation fails
+   */
+  async createProject(name: string): Promise<number> {
+    const response = await this.post(
+      `/user/projects/create?name=${encodeURIComponent(name)}`
+    );
+    const data = await this.handleResponse<{ id: number }>(
+      response,
+      "Failed to create project"
+    );
+    this.log(`Created project: ${name} (ID: ${data.id})`);
+    return data.id;
+  }
+
+  /**
+   * Polls until every given user file finishes processing. A page only polls
+   * the files it uploaded itself, so a file uploaded through the API must be
+   * done before the page loads, or the page shows "Processing..." forever.
+   *
+   * @param fileIds - The user file IDs to wait on
+   * @param timeout - Maximum time to wait in milliseconds (default: 60000)
+   * @throws Error if a file ends in a status other than COMPLETED, or on timeout
+   */
+  async waitForUserFilesCompleted(
+    fileIds: string[],
+    timeout: number = 60000
+  ): Promise<void> {
+    const pendingStatuses: ReadonlySet<UserFileStatusValue> = new Set([
+      "PROCESSING",
+      "INDEXING",
+    ]);
+    let files: UserFileStatusEntry[] = [];
+    await expect
+      .poll(
+        async () => {
+          const response = await this.post("/user/projects/file/statuses", {
+            file_ids: fileIds,
+          });
+          files = await this.handleResponse<UserFileStatusEntry[]>(
+            response,
+            "Failed to fetch user file statuses"
+          );
+          return (
+            files.length === fileIds.length &&
+            files.every((f) => !pendingStatuses.has(f.status))
+          );
+        },
+        {
+          message: `User files ${fileIds.join(", ")} did not finish processing`,
+          timeout,
+        }
+      )
+      .toBe(true);
+
+    const notCompleted = files.filter((f) => f.status !== "COMPLETED");
+    if (notCompleted.length > 0) {
+      throw new Error(
+        `User files did not complete: ${notCompleted
+          .map((f) => `${f.id}=${f.status}`)
+          .join(", ")}`
+      );
+    }
+    this.log(`User files completed: ${fileIds.join(", ")}`);
+  }
+
+  /**
+   * Moves a chat session into a project.
+   *
+   * @param projectId - The project to move the chat into
+   * @param chatId - The chat session to move
+   */
+  async moveChatSessionToProject(
+    projectId: number,
+    chatId: string
+  ): Promise<void> {
+    const response = await this.post(
+      `/user/projects/${projectId}/move_chat_session`,
+      { chat_session_id: chatId }
+    );
+    await this.handleResponseSoft(
+      response,
+      `Failed to move chat ${chatId} into project ${projectId}`
+    );
+    this.log(`Moved chat ${chatId} into project ${projectId}`);
+  }
+
+  /**
+   * Deletes a project.
+   *
+   * @param projectId - The project ID to delete
+   */
+  async deleteProject(projectId: number): Promise<void> {
+    const response = await this.delete(`/user/projects/${projectId}`);
+    await this.handleResponseSoft(
+      response,
+      `Failed to delete project ${projectId}`
+    );
+    this.log(`Deleted project: ${projectId}`);
+  }
+
+  /**
+   * Sets the current user's default app mode preference.
+   *
+   * @param mode - The default mode to persist ("CHAT" or "SEARCH")
+   */
+  async setDefaultAppMode(mode: "CHAT" | "SEARCH"): Promise<void> {
+    const response = await this.request.patch(
+      `${this.baseUrl}/user/default-app-mode`,
+      {
+        data: { default_app_mode: mode },
+      }
+    );
+    await this.handleResponse(
+      response,
+      `Failed to set default app mode to ${mode}`
+    );
+    this.log(`Set default app mode: ${mode}`);
+  }
+
+  /**
+   * Enables or disables the paste-as-tile user preference.
+   *
+   * @param enabled - Whether paste-as-tile should be enabled
+   */
+  async setPasteTileSetting(enabled: boolean): Promise<void> {
+    const response = await this.patch(
+      `/paste-as-tile?paste_as_tile=${enabled}`
+    );
+    await this.handleResponse(
+      response,
+      `Failed to set paste_as_tile to ${enabled}`
+    );
+    this.log(`Set paste_as_tile: ${enabled}`);
   }
 }

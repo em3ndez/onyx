@@ -3,5 +3,4 @@
 # is only accessible to users who have confluence accounts.
 ALL_CONF_EMAILS_GROUP_NAME = "All_Confluence_Users_Found_By_Onyx"
 
-VIEWSPACE_PERMISSION_TYPE = "VIEWSPACE"
 REQUEST_PAGINATION_LIMIT = 5000

@@ -2,15 +2,23 @@ import { getDomain } from "@/lib/redirectSS";
 import { buildUrl } from "@/lib/utilsSS";
 import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
+import { processCookies } from "@/lib/users/svcSS";
+import { validateInternalRedirect } from "@/lib/auth/utils";
 import {
-  GMAIL_AUTH_IS_ADMIN_COOKIE_NAME,
-  GOOGLE_DRIVE_AUTH_IS_ADMIN_COOKIE_NAME,
+  CONNECTOR_RETURN_PARAM,
+  connectorReturnCookieName,
 } from "@/lib/constants";
-import { processCookies } from "@/lib/userSS";
 
-export const GET = async (request: NextRequest) => {
+export const GET = async (
+  request: NextRequest,
+  { params }: { params: Promise<{ connector: string }> }
+) => {
+  const { connector } = await params;
+  if (connector !== "gmail" && connector !== "google-drive") {
+    return new NextResponse(null, { status: 404 });
+  }
   const requestCookies = await cookies();
-  const connector = request.url.includes("gmail") ? "gmail" : "google-drive";
+
   const callbackEndpoint = `/manage/connector/${connector}/callback`;
   const url = new URL(buildUrl(callbackEndpoint));
   url.search = request.nextUrl.search;
@@ -21,20 +29,17 @@ export const GET = async (request: NextRequest) => {
     },
   });
 
-  if (!response.ok) {
-    return NextResponse.redirect(new URL("/auth/error", getDomain(request)));
-  }
+  // The add page the sign-in started from goes back to this page once the
+  // connector is added.
+  const back = new URL(`/admin/connectors/${connector}`, getDomain(request));
+  if (!response.ok) back.searchParams.set("message", "oauth_failed");
+  const returnCookie = connectorReturnCookieName(connector);
+  const returnTo = validateInternalRedirect(
+    request.cookies.get(returnCookie)?.value
+  );
+  if (returnTo) back.searchParams.set(CONNECTOR_RETURN_PARAM, returnTo);
 
-  const authCookieName =
-    connector === "gmail"
-      ? GMAIL_AUTH_IS_ADMIN_COOKIE_NAME
-      : GOOGLE_DRIVE_AUTH_IS_ADMIN_COOKIE_NAME;
-
-  if (requestCookies.get(authCookieName)?.value?.toLowerCase() === "true") {
-    return NextResponse.redirect(
-      new URL(`/admin/connectors/${connector}`, getDomain(request))
-    );
-  }
-
-  return NextResponse.redirect(new URL("/user/connectors", getDomain(request)));
+  const redirect = NextResponse.redirect(back);
+  redirect.cookies.delete(returnCookie);
+  return redirect;
 };

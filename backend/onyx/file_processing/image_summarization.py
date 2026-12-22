@@ -1,19 +1,36 @@
 import base64
 from io import BytesIO
 
-from langchain_core.messages import BaseMessage
-from langchain_core.messages import HumanMessage
-from langchain_core.messages import SystemMessage
-from PIL import Image
+from PIL import Image, ImageOps
 
-from onyx.configs.app_configs import IMAGE_SUMMARIZATION_SYSTEM_PROMPT
-from onyx.configs.app_configs import IMAGE_SUMMARIZATION_USER_PROMPT
-from onyx.llm.interfaces import LLM
-from onyx.llm.utils import message_to_string
+from onyx.configs.app_configs import (
+    IMAGE_SUMMARIZATION_SYSTEM_PROMPT,
+    IMAGE_SUMMARIZATION_USER_PROMPT,
+)
+from onyx.configs.chat_configs import IMAGE_SUMMARIZATION_TIMEOUT
+from onyx.llm.interfaces import LLM, GenerationContext
+from onyx.llm.models import (
+    ContentPart,
+    GenerationRequest,
+    ImageContentPart,
+    ImageUrlDetail,
+    Message,
+    SystemMessage,
+    TextContentPart,
+    UserMessage,
+)
+from onyx.server.metrics.image_processing import track_image_summarization
+from onyx.tracing.flows import LLMFlow
+from onyx.tracing.framework.traces import TraceContentMode
 from onyx.utils.b64 import get_image_type_from_bytes
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
+
+# Base64 grows an image by a third, and Anthropic rejects encoded images over
+# 5 MB, so anything larger than this is shrunk before it is sent.
+RESIZE_ABOVE_BYTES = 3 * 1024 * 1024
+_RESIZED_MAX_DIMENSION_PX = 1024
 
 
 class UnsupportedImageFormatError(ValueError):
@@ -21,8 +38,8 @@ class UnsupportedImageFormatError(ValueError):
 
 
 def prepare_image_bytes(image_data: bytes) -> str:
-    """Prepare image bytes for summarization.
-    Resizes image if it's larger than 20MB. Encodes image as a base64 string."""
+    """Shrink the image if it is too large to send, then encode it as a base64
+    data URL."""
     image_data = _resize_image_if_needed(image_data)
 
     # encode image (base64)
@@ -31,16 +48,15 @@ def prepare_image_bytes(image_data: bytes) -> str:
     return encoded_image
 
 
+@track_image_summarization
 def summarize_image_pipeline(
     llm: LLM,
     image_data: bytes,
     query: str | None = None,
     system_prompt: str | None = None,
 ) -> str:
-    """Pipeline to generate a summary of an image.
-    Resizes images if it is bigger than 20MB. Encodes image as a base64 string.
-    And finally uses the Default LLM to generate a textual summary of the image."""
-    # resize image if it's bigger than 20MB
+    """Summarize an image with the vision LLM, shrinking it first if it is too
+    large to send."""
     encoded_image = prepare_image_bytes(image_data)
 
     summary = _summarize_image(
@@ -82,9 +98,13 @@ def summarize_image_with_error_handling(
     try:
         return summarize_image_pipeline(llm, image_data, user_prompt, system_prompt)
     except UnsupportedImageFormatError:
+        magic_hex = image_data[:8].hex() if image_data else "empty"
         logger.info(
-            "Skipping image summarization due to unsupported MIME type for %s",
+            "Skipping image summarization due to unsupported MIME type "
+            "for %s (magic_bytes=%s, size=%d bytes)",
             context_name,
+            magic_hex,
+            len(image_data),
         )
         return None
 
@@ -97,27 +117,51 @@ def _summarize_image(
 ) -> str:
     """Use default LLM (if it is multimodal) to generate a summary of an image."""
 
-    messages: list[BaseMessage] = []
+    messages: list[Message] = []
 
     if system_prompt:
         messages.append(SystemMessage(content=system_prompt))
 
+    content: list[ContentPart] = []
+    if query:
+        content.append(TextContentPart(text=query))
+    content.append(ImageContentPart(image_url=ImageUrlDetail(url=encoded_image)))
+
     messages.append(
-        HumanMessage(
-            content=[
-                {"type": "text", "text": query},
-                {"type": "image_url", "image_url": {"url": encoded_image}},
-            ],
+        UserMessage(
+            content=content,
         ),
     )
 
     try:
-        return message_to_string(llm.invoke_langchain(messages))
+        response = llm.invoke(
+            GenerationRequest(messages=messages),
+            context=GenerationContext(
+                flow=LLMFlow.IMAGE_SUMMARIZATION,
+                content_mode=TraceContentMode.METADATA_ONLY,
+                total_timeout_s=IMAGE_SUMMARIZATION_TIMEOUT,
+            ),
+        )
+        return response.text
 
     except Exception as e:
-        error_msg = f"Summarization failed. Messages: {messages}"
-        error_msg = error_msg[:1024]
-        raise ValueError(error_msg) from e
+        # Extract structured details from LiteLLM exceptions when available,
+        # rather than dumping the full messages payload (which contains base64
+        # image data and produces enormous, unreadable error logs).
+        str_e = str(e)
+        if len(str_e) > 512:
+            str_e = str_e[:512] + "... (truncated)"
+        parts = [f"Summarization failed: {type(e).__name__}: {str_e}"]
+        status_code = getattr(e, "status_code", None)  # ods: ignore[getattr]
+        llm_provider = getattr(e, "llm_provider", None)  # ods: ignore[getattr]
+        model = getattr(e, "model", None)  # ods: ignore[getattr]
+        if status_code is not None:
+            parts.append(f"status_code={status_code}")
+        if llm_provider is not None:
+            parts.append(f"llm_provider={llm_provider}")
+        if model is not None:
+            parts.append(f"model={model}")
+        raise ValueError(" | ".join(parts)) from e
 
 
 def _encode_image_for_llm_prompt(image_data: bytes) -> str:
@@ -134,20 +178,36 @@ def _encode_image_for_llm_prompt(image_data: bytes) -> str:
     return f"data:{mime_type};base64,{base64_encoded_data}"
 
 
-def _resize_image_if_needed(image_data: bytes, max_size_mb: int = 20) -> bytes:
-    """Resize image if it's larger than the specified max size in MB."""
-    max_size_bytes = max_size_mb * 1024 * 1024
+def _resize_image_if_needed(image_data: bytes) -> bytes:
+    """Return the image as a JPEG of at most 1024 px per side when it is over
+    the send limit, otherwise unchanged."""
+    if len(image_data) <= RESIZE_ABOVE_BYTES:
+        return image_data
+    return downscaled_jpeg(image_data, _RESIZED_MAX_DIMENSION_PX)
 
-    if len(image_data) > max_size_bytes:
-        with Image.open(BytesIO(image_data)) as img:
-            # Reduce dimensions for better size reduction
-            img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
-            output = BytesIO()
 
-            # Save with lower quality for compression
-            img.save(output, format="JPEG", quality=85)
-            resized_data = output.getvalue()
+def downscaled_jpeg(image_data: bytes, max_side_px: int) -> bytes:
+    """The image as a JPEG of at most `max_side_px` per side."""
+    with Image.open(BytesIO(image_data)) as img:
+        # A JPEG is decoded at a reduced scale, so a large photo never loads at
+        # full size. Other formats ignore this.
+        img.draft(img.mode, (max_side_px, max_side_px))
+        # The saved JPEG drops the EXIF orientation tag, so the rotation is
+        # applied to the pixels first.
+        ImageOps.exif_transpose(img, in_place=True)
+        img.thumbnail((max_side_px, max_side_px), Image.Resampling.LANCZOS)
+        output = BytesIO()
+        _to_jpeg_compatible(img).save(output, format="JPEG", quality=85)
+        return output.getvalue()
 
-            return resized_data
 
-    return image_data
+def _to_jpeg_compatible(img: Image.Image) -> Image.Image:
+    """JPEG stores only RGB or greyscale, so transparent and palette images are
+    flattened onto white. An RGB or greyscale PNG can still mark one colour as
+    transparent, so that is flattened too."""
+    if img.mode in ("RGB", "L") and "transparency" not in img.info:
+        return img
+    rgba = img.convert("RGBA")
+    flattened = Image.new("RGB", rgba.size, (255, 255, 255))
+    flattened.paste(rgba, mask=rgba.getchannel("A"))
+    return flattened

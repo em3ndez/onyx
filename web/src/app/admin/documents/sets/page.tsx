@@ -1,8 +1,18 @@
 "use client";
 
-import { ThreeDotsLoader } from "@/components/Loading";
+import { useNavigation, NavLink } from "@opal/navigation";
+import { useAdminRouteTitle } from "@/lib/adminNavLabels";
+import { useTranslations } from "next-intl";
 import { PageSelector } from "@/components/PageSelector";
-import { BookmarkIcon, InfoIcon } from "@/components/icons/icons";
+import {
+  SvgAlertTriangle,
+  SvgCheckCircle,
+  SvgClock,
+  SvgEdit,
+  SvgInfo,
+  SvgLock,
+  SvgPlusCircle,
+} from "@opal/icons";
 import {
   Table,
   TableHead,
@@ -10,41 +20,44 @@ import {
   TableBody,
   TableCell,
 } from "@/components/ui/table";
-import Text from "@/components/ui/text";
-import Title from "@/components/ui/title";
-import Separator from "@/refresh-components/Separator";
-import { DocumentSetSummary } from "@/lib/types";
+import { Button, Divider, InputTypeIn, Text } from "@opal/components";
+import { escapeMarkdown, markdown } from "@opal/utils";
+import { Spacer } from "@opal/components";
+import { DocumentSetSummary, Permission } from "@/lib/types";
 import { useState } from "react";
 import { useDocumentSets } from "./hooks";
+import useFilter from "@/hooks/useFilter";
+import { can } from "@/lib/permissions/resource-actions";
+import { usePermissionAuthority } from "@/lib/permissions/hooks";
 import { ConnectorTitle } from "@/components/admin/connectors/ConnectorTitle";
 import { deleteDocumentSet } from "./lib";
-import { PopupSpec, usePopup } from "@/components/admin/connectors/Popup";
-import { AdminPageTitle } from "@/components/admin/Title";
-import {
-  FiAlertTriangle,
-  FiCheckCircle,
-  FiClock,
-  FiEdit2,
-  FiLock,
-  FiUnlock,
-} from "react-icons/fi";
+import { IllustrationContent, SettingsLayouts, toast } from "@opal/layouts";
+import SvgNoResult from "@opal/illustrations/no-result";
+import { ADMIN_ROUTES } from "@/lib/admin-routes";
+import { FiUnlock } from "react-icons/fi";
 import { DeleteButton } from "@/components/DeleteButton";
-import { useRouter } from "next/navigation";
 import { TableHeader } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
-import CreateButton from "@/refresh-components/buttons/CreateButton";
+import { Tooltip } from "@opal/components";
 import { SourceIcon } from "@/components/SourceIcon";
-import Link from "next/link";
+import { useSettings } from "@/lib/settings/hooks";
+
+const route = ADMIN_ROUTES.DOCUMENT_SETS;
 
 const numToDisplay = 50;
 
-// Component to display federated connectors with consistent styling
+// Search covers the set name and its connector names. Joining with "\n" keeps a
+// match inside one field, since a single-line search input cannot contain one.
+function documentSetSearchText(documentSet: DocumentSetSummary): string {
+  return [
+    documentSet.name,
+    ...documentSet.cc_pair_summaries.map((ccPair) => ccPair.name),
+    ...documentSet.federated_connector_summaries.map(
+      (federatedConnector) => federatedConnector.name
+    ),
+  ].join("\n");
+}
+
 const FederatedConnectorTitle = ({
   federatedConnector,
   showMetadata = true,
@@ -54,17 +67,18 @@ const FederatedConnectorTitle = ({
   showMetadata?: boolean;
   isLink?: boolean;
 }) => {
+  const t = useTranslations("admin.documents");
   const sourceType = federatedConnector.source.replace(/^federated_/, "");
 
   const mainSectionClassName = "text-blue-500 dark:text-blue-100 flex w-fit";
   const mainDisplay = (
     <>
       <SourceIcon sourceType={sourceType as any} iconSize={16} />
-      <div className="ml-1 my-auto text-xs font-medium truncate">
+      <div className="ms-1 my-auto text-xs font-medium truncate">
         {federatedConnector.name}
       </div>
-      <Badge variant="outline" className="text-xs ml-2">
-        Federated
+      <Badge variant="outline" className="text-xs ms-2">
+        {t("sets.federatedBadge.label")}
       </Badge>
     </>
   );
@@ -72,12 +86,12 @@ const FederatedConnectorTitle = ({
   return (
     <div className="my-auto max-w-full">
       {isLink ? (
-        <Link
+        <NavLink
           className={mainSectionClassName}
           href={`/admin/federated/${federatedConnector.id}`}
         >
           {mainDisplay}
-        </Link>
+        </NavLink>
       ) : (
         <div className={mainSectionClassName}>{mainDisplay}</div>
       )}
@@ -108,7 +122,8 @@ const EditRow = ({
   documentSet: DocumentSetSummary;
   isEditable: boolean;
 }) => {
-  const router = useRouter();
+  const t = useTranslations("admin.documents");
+  const navigation = useNavigation();
 
   if (!isEditable) {
     return (
@@ -120,95 +135,80 @@ const EditRow = ({
 
   return (
     <div className="relative flex">
-      <TooltipProvider>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <div
-              className={`
+      <Tooltip
+        tooltip={
+          !documentSet.is_up_to_date
+            ? t("sets.editRow.syncing.tooltip")
+            : undefined
+        }
+      >
+        <button
+          type="button"
+          className={`
               text-text-darker font-medium my-auto p-1 hover:bg-accent-background flex items-center select-none
               ${documentSet.is_up_to_date ? "cursor-pointer" : "cursor-default"}
             `}
-              style={{ wordBreak: "normal", overflowWrap: "break-word" }}
-              onClick={() => {
-                if (documentSet.is_up_to_date) {
-                  router.push(`/admin/documents/sets/${documentSet.id}`);
-                }
-              }}
-            >
-              <FiEdit2 className="mr-2 flex-shrink-0" />
-              <span className="font-medium">{documentSet.name}</span>
-            </div>
-          </TooltipTrigger>
-          {!documentSet.is_up_to_date && (
-            <TooltipContent width="max-w-sm">
-              <div className="flex break-words break-keep whitespace-pre-wrap items-start">
-                <InfoIcon className="mr-2 mt-0.5" />
-                Cannot update while syncing! Wait for the sync to finish, then
-                try again.
-              </div>
-            </TooltipContent>
-          )}
-        </Tooltip>
-      </TooltipProvider>
+          style={{ wordBreak: "normal", overflowWrap: "break-word" }}
+          // Not `disabled`: a disabled button fires no pointer events, which
+          // would hide the tooltip that explains why it cannot be used.
+          aria-disabled={!documentSet.is_up_to_date}
+          onClick={() => {
+            if (!documentSet.is_up_to_date) return;
+            navigation.go(`/admin/documents/sets/${documentSet.id}`);
+          }}
+        >
+          <SvgEdit className="me-2 shrink-0" size={16} />
+          <span className="font-medium">{documentSet.name}</span>
+        </button>
+      </Tooltip>
     </div>
   );
 };
 
-interface DocumentFeedbackTableProps {
+interface DocumentSetTableProps {
   documentSets: DocumentSetSummary[];
+  page: number;
+  onPageChange: (page: number) => void;
   refresh: () => void;
-  refreshEditable: () => void;
-  setPopup: (popupSpec: PopupSpec | null) => void;
-  editableDocumentSets: DocumentSetSummary[];
 }
 
 const DocumentSetTable = ({
   documentSets,
-  editableDocumentSets,
+  page,
+  onPageChange,
   refresh,
-  refreshEditable,
-  setPopup,
-}: DocumentFeedbackTableProps) => {
-  const [page, setPage] = useState(1);
+}: DocumentSetTableProps) => {
+  const t = useTranslations("admin.documents");
+  // The federated connector page's writes need global MANAGE_CONNECTORS, which a
+  // document-set manager may not hold.
+  const { isGlobalHolder: canManageConnectors } = usePermissionAuthority(
+    Permission.MANAGE_CONNECTORS
+  );
 
-  // sort by name for consistent ordering
-  documentSets.sort((a, b) => {
-    if (a.name < b.name) {
-      return -1;
-    } else if (a.name > b.name) {
-      return 1;
-    } else {
-      return 0;
-    }
+  // editable rows first, then by name — editability now rides on each row's
+  // permissions map, so no second fetch + set-diff is needed.
+  const sortedDocumentSets = [...documentSets].sort((a, b) => {
+    const editDiff = Number(can(b, "edit")) - Number(can(a, "edit"));
+    return editDiff !== 0 ? editDiff : a.name.localeCompare(b.name);
   });
-
-  const sortedDocumentSets = [
-    ...editableDocumentSets,
-    ...documentSets.filter(
-      (ds) => !editableDocumentSets.some((eds) => eds.id === ds.id)
-    ),
-  ];
 
   return (
     <div>
-      <Title>Existing Document Sets</Title>
       <Table className="overflow-visible mt-2">
         <TableHeader>
           <TableRow>
-            <TableHead>Name</TableHead>
-            <TableHead>Connectors</TableHead>
-            <TableHead>Status</TableHead>
-            <TableHead>Public</TableHead>
-            <TableHead>Delete</TableHead>
+            <TableHead>{t("sets.table.name.header")}</TableHead>
+            <TableHead>{t("sets.table.connectors.header")}</TableHead>
+            <TableHead>{t("sets.table.status.header")}</TableHead>
+            <TableHead>{t("sets.table.public.header")}</TableHead>
+            <TableHead>{t("sets.table.delete.header")}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {sortedDocumentSets
             .slice((page - 1) * numToDisplay, page * numToDisplay)
             .map((documentSet) => {
-              const isEditable = editableDocumentSets.some(
-                (eds) => eds.id === documentSet.id
-              );
+              const isEditable = can(documentSet, "edit");
               return (
                 <TableRow key={documentSet.id}>
                   <TableCell className="whitespace-normal break-all">
@@ -221,7 +221,6 @@ const DocumentSetTable = ({
                   </TableCell>
                   <TableCell>
                     <div>
-                      {/* Regular Connectors */}
                       {documentSet.cc_pair_summaries.map(
                         (ccPairSummary, ind) => {
                           return (
@@ -238,8 +237,9 @@ const DocumentSetTable = ({
                                   sourceType={ccPairSummary.source}
                                   iconSize={16}
                                 />
-                                <div className="ml-1 my-auto text-xs font-medium truncate">
-                                  {ccPairSummary.name || "Unnamed"}
+                                <div className="ms-1 my-auto text-xs font-medium truncate">
+                                  {ccPairSummary.name ||
+                                    t("sets.connector.unnamed.label")}
                                 </div>
                               </div>
                             </div>
@@ -247,7 +247,6 @@ const DocumentSetTable = ({
                         }
                       )}
 
-                      {/* Federated Connectors */}
                       {documentSet.federated_connector_summaries &&
                         documentSet.federated_connector_summaries.length >
                           0 && (
@@ -272,6 +271,7 @@ const DocumentSetTable = ({
                                     <FederatedConnectorTitle
                                       federatedConnector={federatedConnector}
                                       showMetadata={true}
+                                      isLink={canManageConnectors}
                                     />
                                   </div>
                                 );
@@ -283,19 +283,19 @@ const DocumentSetTable = ({
                   </TableCell>
                   <TableCell>
                     {documentSet.is_up_to_date ? (
-                      <Badge variant="success" icon={FiCheckCircle}>
-                        Up to Date
+                      <Badge variant="success" icon={SvgCheckCircle}>
+                        {t("sets.status.upToDate.label")}
                       </Badge>
                     ) : documentSet.cc_pair_summaries.length > 0 ||
                       (documentSet.federated_connector_summaries &&
                         documentSet.federated_connector_summaries.length >
                           0) ? (
-                      <Badge variant="in_progress" icon={FiClock}>
-                        Syncing
+                      <Badge variant="in_progress" icon={SvgClock}>
+                        {t("sets.status.syncing.label")}
                       </Badge>
                     ) : (
-                      <Badge variant="destructive" icon={FiAlertTriangle}>
-                        Deleting
+                      <Badge variant="destructive" icon={SvgAlertTriangle}>
+                        {t("sets.status.deleting.label")}
                       </Badge>
                     )}
                   </TableCell>
@@ -305,38 +305,37 @@ const DocumentSetTable = ({
                         variant={isEditable ? "success" : "default"}
                         icon={FiUnlock}
                       >
-                        Public
+                        {t("sets.access.public.label")}
                       </Badge>
                     ) : (
                       <Badge
                         variant={isEditable ? "private" : "default"}
-                        icon={FiLock}
+                        icon={SvgLock}
                       >
-                        Private
+                        {t("sets.access.private.label")}
                       </Badge>
                     )}
                   </TableCell>
                   <TableCell>
-                    {isEditable ? (
+                    {can(documentSet, "delete") ? (
                       <DeleteButton
                         onClick={async () => {
                           const response = await deleteDocumentSet(
                             documentSet.id
                           );
                           if (response.ok) {
-                            setPopup({
-                              message: `Document set "${documentSet.name}" scheduled for deletion`,
-                              type: "success",
-                            });
+                            toast.success(
+                              t("sets.deleteScheduled.toast", {
+                                name: documentSet.name,
+                              })
+                            );
                           } else {
                             const errorMsg = (await response.json()).detail;
-                            setPopup({
-                              message: `Failed to schedule document set for deletion - ${errorMsg}`,
-                              type: "error",
-                            });
+                            toast.error(
+                              t("sets.deleteFailed.toast", { detail: errorMsg })
+                            );
                           }
                           refresh();
-                          refreshEditable();
                         }}
                       />
                     ) : (
@@ -354,7 +353,7 @@ const DocumentSetTable = ({
           <PageSelector
             totalPages={Math.ceil(sortedDocumentSets.length / numToDisplay)}
             currentPage={page}
-            onPageChange={(newPage) => setPage(newPage)}
+            onPageChange={onPageChange}
           />
         </div>
       </div>
@@ -362,79 +361,114 @@ const DocumentSetTable = ({
   );
 };
 
-const Main = () => {
-  const { popup, setPopup } = usePopup();
+function Main() {
+  const t = useTranslations("admin.documents");
+  const navigation = useNavigation();
+  const { appName } = useSettings();
+  const [page, setPage] = useState(1);
   const {
     data: documentSets,
-    isLoading: isDocumentSetsLoading,
     error: documentSetsError,
     refreshDocumentSets,
   } = useDocumentSets();
-
+  // The listing returns every set the user can see in one response, so this
+  // filter covers all pages; the table paginates the filtered result.
   const {
-    data: editableDocumentSets,
-    isLoading: isEditableDocumentSetsLoading,
-    error: editableDocumentSetsError,
-    refreshDocumentSets: refreshEditableDocumentSets,
-  } = useDocumentSets(true);
+    query: searchQuery,
+    setQuery: setSearchQuery,
+    filtered: filteredDocumentSets,
+  } = useFilter(documentSets ?? [], documentSetSearchText);
 
-  if (isDocumentSetsLoading || isEditableDocumentSetsLoading) {
+  if (documentSetsError || !documentSets) {
     return (
-      <div className="flex justify-center items-center min-h-[400px]">
-        <ThreeDotsLoader />
+      <div>
+        {t("sets.loadError.message", { detail: String(documentSetsError) })}
       </div>
     );
   }
 
-  if (documentSetsError || !documentSets) {
-    return <div>Error: {documentSetsError}</div>;
-  }
-
-  if (editableDocumentSetsError || !editableDocumentSets) {
-    return <div>Error: {editableDocumentSetsError}</div>;
+  // A delete or a background refresh can shrink the list below the current page.
+  // Store the clamped page, not just render it, so a later refresh that grows the
+  // list again does not jump back to the old page. Setting state during render
+  // makes React re-render before the table sees the stale page.
+  const lastPage = Math.max(
+    1,
+    Math.ceil(filteredDocumentSets.length / numToDisplay)
+  );
+  if (page > lastPage) {
+    setPage(lastPage);
   }
 
   return (
     <div className="mb-8">
-      {popup}
-      <Text className="mb-3">
-        <b>Document Sets</b> allow you to group logically connected documents
-        into a single bundle. These can then be used as a filter when performing
-        searches to control the scope of information Onyx searches over.
+      <Text as="p">
+        {markdown(t("sets.description", { appName: escapeMarkdown(appName) }))}
       </Text>
+      <Spacer rem={0.75} />
 
       <div className="mb-3"></div>
 
       <div className="flex mb-6">
-        <CreateButton href="/admin/documents/sets/new">
-          New Document Set
-        </CreateButton>
+        <Button
+          icon={SvgPlusCircle}
+          prominence="secondary"
+          {...navigation.linkTo("/admin/documents/sets/new")}
+        >
+          {t("sets.newButton.label")}
+        </Button>
       </div>
 
       {documentSets.length > 0 && (
         <>
-          <Separator />
-          <DocumentSetTable
-            documentSets={documentSets}
-            editableDocumentSets={editableDocumentSets}
-            refresh={refreshDocumentSets}
-            refreshEditable={refreshEditableDocumentSets}
-            setPopup={setPopup}
+          <Divider />
+          <Text as="h1" font="heading-section-muted" color="text-05">
+            {t("sets.table.title")}
+          </Text>
+          <Spacer rem={0.5} />
+          <InputTypeIn
+            icon="search"
+            placeholder={t("sets.search.placeholder")}
+            value={searchQuery}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setPage(1);
+            }}
           />
+          {filteredDocumentSets.length > 0 ? (
+            <DocumentSetTable
+              documentSets={filteredDocumentSets}
+              page={page}
+              onPageChange={setPage}
+              refresh={refreshDocumentSets}
+            />
+          ) : (
+            <IllustrationContent
+              illustration={SvgNoResult}
+              title={t("sets.noResults.title")}
+              description={t("sets.noResults.description", {
+                query: searchQuery,
+              })}
+            />
+          )}
         </>
       )}
     </div>
   );
-};
+}
 
-const Page = () => {
+export default function Page() {
+  const adminRouteTitle = useAdminRouteTitle();
+  const { isLoading } = useDocumentSets();
   return (
-    <div className="container mx-auto">
-      <AdminPageTitle icon={<BookmarkIcon size={32} />} title="Document Sets" />
-
-      <Main />
-    </div>
+    <SettingsLayouts.Root loading={isLoading}>
+      <SettingsLayouts.Header
+        icon={route.icon}
+        title={adminRouteTitle(route)}
+        divider
+      />
+      <SettingsLayouts.Body>
+        <Main />
+      </SettingsLayouts.Body>
+    </SettingsLayouts.Root>
   );
-};
-
-export default Page;
+}

@@ -1,15 +1,16 @@
 from collections.abc import Callable
-from typing import Any
-from typing import cast
+from typing import Any, cast
 
 from onyx.access.models import ExternalAccess
-from onyx.connectors.confluence.onyx_confluence import OnyxConfluence
-from onyx.utils.variable_functionality import fetch_versioned_implementation
-from onyx.utils.variable_functionality import global_version
+from onyx.connectors.confluence.source_operations import ConfluenceSourceOperations
+from onyx.utils.variable_functionality import (
+    fetch_versioned_implementation,
+    global_version,
+)
 
 
 def get_page_restrictions(
-    confluence_client: OnyxConfluence,
+    source_operations: ConfluenceSourceOperations,
     page_id: str,
     page_restrictions: dict[str, Any],
     ancestors: list[dict[str, Any]],
@@ -18,23 +19,20 @@ def get_page_restrictions(
     Get page access restrictions for a Confluence page.
     This functionality requires Enterprise Edition.
 
-    Args:
-        confluence_client: OnyxConfluence client instance
-        page_id: The ID of the page
-        page_restrictions: Dictionary containing page restriction data
-        ancestors: List of ancestor pages with their restriction data
-
-    Returns:
-        ExternalAccess object for the page. None if EE is not enabled or no restrictions found.
+    Returns ExternalAccess for the page, or None if EE is not enabled or no
+    restrictions are found.
     """
-    # Check if EE is enabled
     if not global_version.is_ee_version():
         return None
 
-    # Fetch the EE implementation
     ee_get_all_page_restrictions = cast(
         Callable[
-            [OnyxConfluence, str, dict[str, Any], list[dict[str, Any]]],
+            [
+                ConfluenceSourceOperations,
+                str,
+                dict[str, Any],
+                list[dict[str, Any]],
+            ],
             ExternalAccess | None,
         ],
         fetch_versioned_implementation(
@@ -43,33 +41,66 @@ def get_page_restrictions(
     )
 
     return ee_get_all_page_restrictions(
-        confluence_client, page_id, page_restrictions, ancestors
+        source_operations, page_id, page_restrictions, ancestors
+    )
+
+
+def get_page_restrictions_with_per_ancestor_fetch(
+    source_operations: ConfluenceSourceOperations,
+    page_id: str,
+    page_restrictions: dict[str, Any],
+    ancestors: list[dict[str, Any]],
+    ancestor_restrictions_cache: dict[str, dict[str, Any] | None],
+) -> ExternalAccess | None:
+    """CONFCLOUD-77618 variant of `get_page_restrictions`. Ancestors
+    arrive without inline restrictions; each is fetched via
+    `restriction/byOperation` with 403/404 swallowed for drafts. EE-only."""
+    if not global_version.is_ee_version():
+        return None
+
+    ee_get_per_ancestor = cast(
+        Callable[
+            [
+                ConfluenceSourceOperations,
+                str,
+                dict[str, Any],
+                list[dict[str, Any]],
+                dict[str, dict[str, Any] | None],
+            ],
+            ExternalAccess | None,
+        ],
+        fetch_versioned_implementation(
+            "onyx.external_permissions.confluence.page_access",
+            "get_page_restrictions_with_per_ancestor_fetch",
+        ),
+    )
+
+    return ee_get_per_ancestor(
+        source_operations,
+        page_id,
+        page_restrictions,
+        ancestors,
+        ancestor_restrictions_cache,
     )
 
 
 def get_all_space_permissions(
-    confluence_client: OnyxConfluence,
+    source_operations: ConfluenceSourceOperations,
     is_cloud: bool,
 ) -> dict[str, ExternalAccess]:
     """
     Get access permissions for all spaces in Confluence.
     This functionality requires Enterprise Edition.
 
-    Args:
-        confluence_client: OnyxConfluence client instance
-        is_cloud: Whether this is a Confluence Cloud instance
-
-    Returns:
-        Dictionary mapping space keys to ExternalAccess objects. Empty dict if EE is not enabled.
+    Returns a mapping of space key to ExternalAccess. Empty dict if EE is not
+    enabled.
     """
-    # Check if EE is enabled
     if not global_version.is_ee_version():
         return {}
 
-    # Fetch the EE implementation
     ee_get_all_space_permissions = cast(
         Callable[
-            [OnyxConfluence, bool],
+            [ConfluenceSourceOperations, bool],
             dict[str, ExternalAccess],
         ],
         fetch_versioned_implementation(
@@ -78,4 +109,4 @@ def get_all_space_permissions(
         ),
     )
 
-    return ee_get_all_space_permissions(confluence_client, is_cloud)
+    return ee_get_all_space_permissions(source_operations, is_cloud)

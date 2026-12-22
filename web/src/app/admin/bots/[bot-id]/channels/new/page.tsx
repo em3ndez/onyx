@@ -1,73 +1,115 @@
-import { AdminPageTitle } from "@/components/admin/Title";
-import { SlackChannelConfigCreationForm } from "../SlackChannelConfigCreationForm";
-import { fetchSS } from "@/lib/utilsSS";
-import { ErrorCallout } from "@/components/ErrorCallout";
-import { DocumentSetSummary, ValidSources } from "@/lib/types";
-import { BackButton } from "@/components/BackButton";
-import { fetchAssistantsSS } from "@/lib/assistants/fetchAssistantsSS";
-import { getStandardAnswerCategoriesIfEE } from "@/components/standardAnswers/getStandardAnswerCategoriesIfEE";
-import { redirect } from "next/navigation";
-import { SourceIcon } from "@/components/SourceIcon";
+"use client";
 
-async function NewChannelConfigPage(props: {
-  params: Promise<{ "bot-id": string }>;
-}) {
-  const unwrappedParams = await props.params;
+import { useNavigation } from "@opal/navigation";
+import { use, useEffect } from "react";
+import { useTranslations } from "next-intl";
+import { SlackChannelConfigCreationForm } from "@/app/admin/bots/[bot-id]/channels/SlackChannelConfigCreationForm";
+import { ErrorCallout } from "@/components/ErrorCallout";
+
+import { SettingsLayouts } from "@opal/layouts";
+import { SvgSlack } from "@opal/logos";
+import { useDocumentSets } from "@/app/admin/documents/sets/hooks";
+import { useAgents } from "@/lib/agents/hooks";
+import { useStandardAnswerCategories } from "@/app/ee/admin/standard-answer/hooks";
+import { useTierAtLeast } from "@/lib/tiers/hooks";
+import { Tier } from "@/lib/tiers/types";
+import type { StandardAnswerCategoryResponse } from "@/components/standardAnswers/getStandardAnswerCategoriesIfEE";
+
+function NewChannelConfigContent({ slackBotId }: { slackBotId: number }) {
+  const t = useTranslations("admin.slackBots");
+  const enterpriseTier = useTierAtLeast(Tier.ENTERPRISE);
+
+  const { data: documentSets, error: docSetsError } = useDocumentSets();
+
+  const { agents, error: agentsError } = useAgents();
+
+  const { data: standardAnswerCategories, error: stdAnswerError } =
+    useStandardAnswerCategories();
+
+  if (docSetsError || !documentSets) {
+    return (
+      <ErrorCallout
+        errorTitle={t("error.generic.title")}
+        errorMsg={t("error.fetchDocumentSets.message", {
+          error: docSetsError?.message ?? t("error.unknown.message"),
+        })}
+      />
+    );
+  }
+
+  if (agentsError) {
+    return (
+      <ErrorCallout
+        errorTitle={t("error.generic.title")}
+        errorMsg={t("error.fetchAgents.message", {
+          error: agentsError?.message ?? t("error.unknown.message"),
+        })}
+      />
+    );
+  }
+
+  const standardAnswerCategoryResponse: StandardAnswerCategoryResponse =
+    enterpriseTier
+      ? {
+          paidEnterpriseFeaturesEnabled: true,
+          categories: standardAnswerCategories ?? [],
+          error: stdAnswerError
+            ? { message: String(stdAnswerError) }
+            : undefined,
+        }
+      : { paidEnterpriseFeaturesEnabled: false };
+
+  return (
+    <SlackChannelConfigCreationForm
+      slack_bot_id={slackBotId}
+      documentSets={documentSets}
+      personas={agents}
+      standardAnswerCategoryResponse={standardAnswerCategoryResponse}
+    />
+  );
+}
+
+export default function Page(props: { params: Promise<{ "bot-id": string }> }) {
+  const t = useTranslations("admin.slackBots");
+  const unwrappedParams = use(props.params);
+  const navigation = useNavigation();
+  const enterpriseTier = useTierAtLeast(Tier.ENTERPRISE);
+  const { isLoading: isDocSetsLoading } = useDocumentSets();
+  const { isLoading: isAgentsLoading } = useAgents();
+  const { isLoading: isStdAnswerLoading } = useStandardAnswerCategories();
+
   const slack_bot_id_raw = unwrappedParams?.["bot-id"] || null;
   const slack_bot_id = slack_bot_id_raw
     ? parseInt(slack_bot_id_raw as string, 10)
     : null;
+
+  useEffect(() => {
+    if (!slack_bot_id || isNaN(slack_bot_id)) {
+      navigation.go("/admin/bots", { replace: true });
+    }
+  }, [slack_bot_id, navigation]);
+
   if (!slack_bot_id || isNaN(slack_bot_id)) {
-    redirect("/admin/bots");
     return null;
   }
 
-  const [
-    documentSetsResponse,
-    assistantsResponse,
-    standardAnswerCategoryResponse,
-  ] = await Promise.all([
-    fetchSS("/manage/document-set") as Promise<Response>,
-    fetchAssistantsSS(),
-    getStandardAnswerCategoriesIfEE(),
-  ]);
-
-  if (!documentSetsResponse.ok) {
-    return (
-      <ErrorCallout
-        errorTitle="Something went wrong :("
-        errorMsg={`Failed to fetch document sets - ${await documentSetsResponse.text()}`}
-      />
-    );
-  }
-  const documentSets =
-    (await documentSetsResponse.json()) as DocumentSetSummary[];
-
-  if (assistantsResponse[1]) {
-    return (
-      <ErrorCallout
-        errorTitle="Something went wrong :("
-        errorMsg={`Failed to fetch assistants - ${assistantsResponse[1]}`}
-      />
-    );
-  }
-
   return (
-    <div className="container max-w-4xl mx-auto">
-      <BackButton />
-      <AdminPageTitle
-        icon={<SourceIcon iconSize={32} sourceType={ValidSources.Slack} />}
-        title="Configure OnyxBot for Slack Channel"
+    <SettingsLayouts.Root
+      loading={
+        isDocSetsLoading ||
+        isAgentsLoading ||
+        (enterpriseTier && isStdAnswerLoading)
+      }
+    >
+      <SettingsLayouts.Header
+        icon={SvgSlack}
+        title={t("newChannel.header.title")}
+        divider
+        cancel={`/admin/bots/${slack_bot_id}`}
       />
-
-      <SlackChannelConfigCreationForm
-        slack_bot_id={slack_bot_id}
-        documentSets={documentSets}
-        personas={assistantsResponse[0]}
-        standardAnswerCategoryResponse={standardAnswerCategoryResponse}
-      />
-    </div>
+      <SettingsLayouts.Body>
+        <NewChannelConfigContent slackBotId={slack_bot_id} />
+      </SettingsLayouts.Body>
+    </SettingsLayouts.Root>
   );
 }
-
-export default NewChannelConfigPage;

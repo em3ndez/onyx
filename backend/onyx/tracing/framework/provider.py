@@ -2,22 +2,17 @@ from __future__ import annotations
 
 import threading
 import uuid
-from abc import ABC
-from abc import abstractmethod
-from datetime import datetime
-from datetime import timezone
+from abc import ABC, abstractmethod
+from datetime import datetime, timezone
 from typing import Any
+
+from onyx.utils.logger import setup_logger
 
 from .processor_interface import TracingProcessor
 from .scope import Scope
-from .spans import NoOpSpan
-from .spans import Span
-from .spans import SpanImpl
-from .spans import TSpanData
-from .traces import NoOpTrace
-from .traces import Trace
-from .traces import TraceImpl
-from onyx.utils.logger import setup_logger
+from .span_data import GenerationSpanData, SpanData
+from .spans import NoOpSpan, Span, SpanImpl, TSpanData
+from .traces import NoOpTrace, Trace, TraceContentMode, TraceImpl
 
 logger = setup_logger(__name__)
 
@@ -55,7 +50,9 @@ class SynchronousMultiTracingProcessor(TracingProcessor):
                 processor.on_trace_start(trace)
             except Exception as e:
                 logger.error(
-                    f"Error in trace processor {processor} during on_trace_start: {e}"
+                    "Error in trace processor %s during on_trace_start: %s",
+                    processor,
+                    e,
                 )
 
     def on_trace_end(self, trace: Trace) -> None:
@@ -67,7 +64,7 @@ class SynchronousMultiTracingProcessor(TracingProcessor):
                 processor.on_trace_end(trace)
             except Exception as e:
                 logger.error(
-                    f"Error in trace processor {processor} during on_trace_end: {e}"
+                    "Error in trace processor %s during on_trace_end: %s", processor, e
                 )
 
     def on_span_start(self, span: Span[Any]) -> None:
@@ -79,7 +76,7 @@ class SynchronousMultiTracingProcessor(TracingProcessor):
                 processor.on_span_start(span)
             except Exception as e:
                 logger.error(
-                    f"Error in trace processor {processor} during on_span_start: {e}"
+                    "Error in trace processor %s during on_span_start: %s", processor, e
                 )
 
     def on_span_end(self, span: Span[Any]) -> None:
@@ -91,7 +88,7 @@ class SynchronousMultiTracingProcessor(TracingProcessor):
                 processor.on_span_end(span)
             except Exception as e:
                 logger.error(
-                    f"Error in trace processor {processor} during on_span_end: {e}"
+                    "Error in trace processor %s during on_span_end: %s", processor, e
                 )
 
     def shutdown(self) -> None:
@@ -99,11 +96,11 @@ class SynchronousMultiTracingProcessor(TracingProcessor):
         Called when the application stops.
         """
         for processor in self._processors:
-            logger.debug(f"Shutting down trace processor {processor}")
+            logger.debug("Shutting down trace processor %s", processor)
             try:
                 processor.shutdown()
             except Exception as e:
-                logger.error(f"Error shutting down trace processor {processor}: {e}")
+                logger.error("Error shutting down trace processor %s: %s", processor, e)
 
     def force_flush(self) -> None:
         """
@@ -113,7 +110,7 @@ class SynchronousMultiTracingProcessor(TracingProcessor):
             try:
                 processor.force_flush()
             except Exception as e:
-                logger.error(f"Error flushing trace processor {processor}: {e}")
+                logger.error("Error flushing trace processor %s: %s", processor, e)
 
 
 class TraceProvider(ABC):
@@ -159,6 +156,8 @@ class TraceProvider(ABC):
         group_id: str | None = None,
         metadata: dict[str, Any] | None = None,
         disabled: bool = False,
+        content_mode: TraceContentMode = TraceContentMode.FULL,
+        root_trace_id: str | None = None,
     ) -> Trace:
         """Create a new trace."""
 
@@ -169,6 +168,7 @@ class TraceProvider(ABC):
         span_id: str | None = None,
         parent: Trace | Span[Any] | None = None,
         disabled: bool = False,
+        content_mode: TraceContentMode | None = None,
     ) -> Span[TSpanData]:
         """Create a new span."""
 
@@ -228,17 +228,19 @@ class DefaultTraceProvider(TraceProvider):
         group_id: str | None = None,
         metadata: dict[str, Any] | None = None,
         disabled: bool = False,
+        content_mode: TraceContentMode = TraceContentMode.FULL,
+        root_trace_id: str | None = None,
     ) -> Trace:
         """
         Create a new trace.
         """
         if disabled:
-            logger.debug(f"Tracing is disabled. Not creating trace {name}")
-            return NoOpTrace()
+            logger.debug("Tracing is disabled. Not creating trace %s", name)
+            return NoOpTrace(content_mode)
 
         trace_id = trace_id or self.gen_trace_id()
 
-        logger.debug(f"Creating trace {name} with id {trace_id}")
+        logger.debug("Creating trace %s with id %s", name, trace_id)
 
         return TraceImpl(
             name=name,
@@ -246,6 +248,8 @@ class DefaultTraceProvider(TraceProvider):
             group_id=group_id,
             metadata=metadata,
             processor=self._multi_processor,
+            content_mode=content_mode,
+            root_trace_id=root_trace_id,
         )
 
     def create_span(
@@ -254,54 +258,84 @@ class DefaultTraceProvider(TraceProvider):
         span_id: str | None = None,
         parent: Trace | Span[Any] | None = None,
         disabled: bool = False,
+        content_mode: TraceContentMode | None = None,
     ) -> Span[TSpanData]:
         """
         Create a new span.
         """
-        if disabled:
-            logger.debug(f"Tracing is disabled. Not creating span {span_data}")
-            return NoOpSpan(span_data)
-
         trace_id: str
         parent_id: str | None
 
         if not parent:
             current_span = Scope.get_current_span()
             current_trace = Scope.get_current_trace()
+            if (
+                current_span
+                and current_trace
+                and current_span.trace_id != current_trace.trace_id
+            ):
+                current_span = None
             if current_trace is None:
-                logger.error(
-                    "No active trace. Make sure to start a trace with `trace()` first "
-                    "Returning NoOpSpan."
+                logger.debug("No active trace; returning NoOpSpan for %s", span_data)
+                inherited_content_mode = (
+                    current_span.content_mode if current_span else TraceContentMode.FULL
                 )
-                return NoOpSpan(span_data)
+                return self._create_noop_span(
+                    span_data, content_mode or inherited_content_mode
+                )
             elif isinstance(current_trace, NoOpTrace) or isinstance(
                 current_span, NoOpSpan
             ):
                 logger.debug(
-                    f"Parent {current_span} or {current_trace} is no-op, returning NoOpSpan"
+                    "Parent %s or %s is no-op, returning NoOpSpan",
+                    current_span,
+                    current_trace,
                 )
-                return NoOpSpan(span_data)
+                inherited_content_mode = (
+                    current_span.content_mode
+                    if current_span
+                    else current_trace.content_mode
+                )
+                return self._create_noop_span(
+                    span_data, content_mode or inherited_content_mode
+                )
 
             parent_id = current_span.span_id if current_span else None
             trace_id = current_trace.trace_id
+            inherited_content_mode = (
+                current_span.content_mode
+                if current_span
+                else current_trace.content_mode
+            )
 
         elif isinstance(parent, Trace):
             if isinstance(parent, NoOpTrace):
-                logger.debug(f"Parent {parent} is no-op, returning NoOpSpan")
-                return NoOpSpan(span_data)
+                logger.debug("Parent %s is no-op, returning NoOpSpan", parent)
+                return self._create_noop_span(
+                    span_data, content_mode or parent.content_mode
+                )
             trace_id = parent.trace_id
             parent_id = None
+            inherited_content_mode = parent.content_mode
         elif isinstance(parent, Span):
             if isinstance(parent, NoOpSpan):
-                logger.debug(f"Parent {parent} is no-op, returning NoOpSpan")
-                return NoOpSpan(span_data)
+                logger.debug("Parent %s is no-op, returning NoOpSpan", parent)
+                return self._create_noop_span(
+                    span_data, content_mode or parent.content_mode
+                )
             parent_id = parent.span_id
             trace_id = parent.trace_id
+            inherited_content_mode = parent.content_mode
         else:
-            # This should never happen, but mypy needs it
+            # This should never happen, but type-checking needs it
             raise ValueError(f"Invalid parent type: {type(parent)}")
 
-        logger.debug(f"Creating span {span_data} with id {span_id}")
+        resolved_content_mode = content_mode or inherited_content_mode
+        if disabled:
+            logger.debug("Tracing is disabled. Not creating span %s", span_data)
+            return self._create_noop_span(span_data, resolved_content_mode)
+
+        self._disable_generation_content(span_data, resolved_content_mode)
 
         return SpanImpl(
             trace_id=trace_id,
@@ -309,11 +343,28 @@ class DefaultTraceProvider(TraceProvider):
             parent_id=parent_id,
             processor=self._multi_processor,
             span_data=span_data,
+            content_mode=resolved_content_mode,
         )
+
+    @staticmethod
+    def _disable_generation_content(
+        span_data: SpanData, content_mode: TraceContentMode
+    ) -> None:
+        if content_mode == TraceContentMode.METADATA_ONLY and isinstance(
+            span_data, GenerationSpanData
+        ):
+            span_data.disable_content_capture()
+
+    @classmethod
+    def _create_noop_span(
+        cls, span_data: TSpanData, content_mode: TraceContentMode
+    ) -> NoOpSpan[TSpanData]:
+        cls._disable_generation_content(span_data, content_mode)
+        return NoOpSpan(span_data, content_mode)
 
     def shutdown(self) -> None:
         try:
             logger.debug("Shutting down trace provider")
             self._multi_processor.shutdown()
         except Exception as e:
-            logger.error(f"Error shutting down trace provider: {e}")
+            logger.error("Error shutting down trace provider: %s", e)

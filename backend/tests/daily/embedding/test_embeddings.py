@@ -1,10 +1,17 @@
-import os
-
 import pytest
+from tenacity import (
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 from onyx.natural_language_processing.search_nlp_models import EmbeddingModel
+from shared_configs.configs import DEFAULT_DOCUMENT_ENCODER_MODEL
+from shared_configs.embedding_models import EmbeddingModelSpec, get_local_model_spec
 from shared_configs.enums import EmbedTextType
 from shared_configs.model_server_models import EmbeddingProvider
+from tests.utils.secret_names import TestSecret
 
 VALID_SAMPLE = ["hi", "hello my name is bob", "woah there!!!. 😃"]
 VALID_LONG_SAMPLE = ["hi " * 999]
@@ -23,7 +30,7 @@ def _run_embeddings(
 
 
 @pytest.fixture
-def openai_embedding_model() -> EmbeddingModel:
+def openai_embedding_model(test_secrets: dict[TestSecret, str]) -> EmbeddingModel:
     return EmbeddingModel(
         server_host="localhost",
         server_port=9000,
@@ -31,19 +38,20 @@ def openai_embedding_model() -> EmbeddingModel:
         normalize=True,
         query_prefix=None,
         passage_prefix=None,
-        api_key=os.getenv("OPENAI_API_KEY"),
+        api_key=test_secrets[TestSecret.OPENAI_API_KEY],
         provider_type=EmbeddingProvider.OPENAI,
         api_url=None,
     )
 
 
+@pytest.mark.secrets(TestSecret.OPENAI_API_KEY)
 def test_openai_embedding(openai_embedding_model: EmbeddingModel) -> None:
     _run_embeddings(VALID_SAMPLE, openai_embedding_model, 1536)
     _run_embeddings(TOO_LONG_SAMPLE, openai_embedding_model, 1536)
 
 
 @pytest.fixture
-def cohere_embedding_model() -> EmbeddingModel:
+def cohere_embedding_model(test_secrets: dict[TestSecret, str]) -> EmbeddingModel:
     return EmbeddingModel(
         server_host="localhost",
         server_port=9000,
@@ -51,40 +59,52 @@ def cohere_embedding_model() -> EmbeddingModel:
         normalize=True,
         query_prefix=None,
         passage_prefix=None,
-        api_key=os.getenv("COHERE_API_KEY"),
+        api_key=test_secrets[TestSecret.COHERE_API_KEY],
         provider_type=EmbeddingProvider.COHERE,
         api_url=None,
     )
 
 
+@pytest.mark.secrets(TestSecret.COHERE_API_KEY)
 def test_cohere_embedding(cohere_embedding_model: EmbeddingModel) -> None:
     _run_embeddings(VALID_SAMPLE, cohere_embedding_model, 384)
     _run_embeddings(TOO_LONG_SAMPLE, cohere_embedding_model, 384)
 
 
+def _default_model_spec() -> EmbeddingModelSpec:
+    spec = get_local_model_spec(DEFAULT_DOCUMENT_ENCODER_MODEL)
+    assert spec is not None
+    return spec
+
+
 @pytest.fixture
-def litellm_embedding_model() -> EmbeddingModel:
+def local_default_embedding_model() -> EmbeddingModel:
+    spec = _default_model_spec()
     return EmbeddingModel(
         server_host="localhost",
         server_port=9000,
-        model_name="text-embedding-3-small",
-        normalize=True,
-        query_prefix=None,
-        passage_prefix=None,
-        api_key=os.getenv("LITELLM_API_KEY"),
-        provider_type=EmbeddingProvider.LITELLM,
-        api_url=os.getenv("LITELLM_API_URL"),
+        model_name=spec.model_name,
+        normalize=spec.normalize,
+        query_prefix=spec.query_prefix,
+        passage_prefix=spec.passage_prefix,
+        api_key=None,
+        provider_type=None,
+        api_url=None,
     )
 
 
-@pytest.mark.skip(reason="re-enable when we can get the correct litellm key and url")
-def test_litellm_embedding(litellm_embedding_model: EmbeddingModel) -> None:
-    _run_embeddings(VALID_SAMPLE, litellm_embedding_model, 1536)
-    _run_embeddings(TOO_LONG_SAMPLE, litellm_embedding_model, 1536)
+def test_local_default_embedding(
+    local_default_embedding_model: EmbeddingModel,
+) -> None:
+    model_dim = _default_model_spec().model_dim
+    _run_embeddings(VALID_SAMPLE, local_default_embedding_model, model_dim)
+    _run_embeddings(TOO_LONG_SAMPLE, local_default_embedding_model, model_dim)
 
 
 @pytest.fixture
 def local_nomic_embedding_model() -> EmbeddingModel:
+    # Legacy model. It is no longer baked into the model-server image, so the
+    # first request downloads it from Hugging Face.
     return EmbeddingModel(
         server_host="localhost",
         server_port=9000,
@@ -104,7 +124,32 @@ def test_local_nomic_embedding(local_nomic_embedding_model: EmbeddingModel) -> N
 
 
 @pytest.fixture
-def azure_embedding_model() -> EmbeddingModel:
+def local_e5_small_embedding_model() -> EmbeddingModel:
+    # e5-small is not in the image, so the first request forces the model server
+    # to download it from HuggingFace at runtime -- exercising the outbound-TLS
+    # path that the custom-CA bundle governs.
+    return EmbeddingModel(
+        server_host="localhost",
+        server_port=9000,
+        model_name="intfloat/e5-small-v2",
+        normalize=True,
+        query_prefix="query: ",
+        passage_prefix="passage: ",
+        api_key=None,
+        provider_type=None,
+        api_url=None,
+    )
+
+
+def test_local_download_embedding(
+    local_e5_small_embedding_model: EmbeddingModel,
+) -> None:
+    _run_embeddings(VALID_SAMPLE, local_e5_small_embedding_model, 384)
+    _run_embeddings(TOO_LONG_SAMPLE, local_e5_small_embedding_model, 384)
+
+
+@pytest.fixture
+def azure_embedding_model(test_secrets: dict[TestSecret, str]) -> EmbeddingModel:
     return EmbeddingModel(
         server_host="localhost",
         server_port=9000,
@@ -112,12 +157,21 @@ def azure_embedding_model() -> EmbeddingModel:
         normalize=True,
         query_prefix=None,
         passage_prefix=None,
-        api_key=os.getenv("AZURE_API_KEY"),
+        api_key=test_secrets[TestSecret.AZURE_API_KEY],
         provider_type=EmbeddingProvider.AZURE,
-        api_url=os.getenv("AZURE_API_URL"),
+        api_url=test_secrets[TestSecret.AZURE_API_URL],
     )
 
 
+# Azure has strict rate limits on their embedding API, so we retry with exponential
+# backoff to handle transient RateLimitError responses
+@pytest.mark.secrets(TestSecret.AZURE_API_KEY, TestSecret.AZURE_API_URL)
+@retry(
+    retry=retry_if_exception_type(RuntimeError),
+    stop=stop_after_attempt(5),
+    wait=wait_exponential(multiplier=1, min=1, max=10),
+    reraise=True,
+)
 def test_azure_embedding(azure_embedding_model: EmbeddingModel) -> None:
     _run_embeddings(VALID_SAMPLE, azure_embedding_model, 1536)
     _run_embeddings(TOO_LONG_SAMPLE, azure_embedding_model, 1536)
@@ -133,11 +187,6 @@ def test_azure_embedding(azure_embedding_model: EmbeddingModel) -> None:
 #     assert len(result) == 1
 #     assert len(result[0]) == 1536
 
-#     # this should fail
-#     with pytest.raises(ModelServerRateLimitError):
-#         azure_embedding_model.encode(VALID_LONG_SAMPLE, EmbedTextType.QUERY)
-#         azure_embedding_model.encode(VALID_LONG_SAMPLE, EmbedTextType.QUERY)
-#         azure_embedding_model.encode(VALID_LONG_SAMPLE, EmbedTextType.QUERY)
 
 #     # this should succeed, since passage requests retry up to 10 times
 #     start = time.time()

@@ -1,44 +1,59 @@
-import os
-from typing import Any
+from collections.abc import Callable
+from functools import lru_cache, partial
 
-from agents import ModelSettings
-from agents.models.interface import Model
-from agents.models.openai_responses import OpenAIResponsesModel
+from pydantic import JsonValue
 from sqlalchemy.orm import Session
 
-from onyx.chat.models import PersonaOverrideConfig
-from onyx.configs.app_configs import DISABLE_GENERATIVE_AI
-from onyx.configs.chat_configs import QA_TIMEOUT
+from onyx.auth.permissions import has_global_permission
 from onyx.configs.model_configs import GEN_AI_TEMPERATURE
 from onyx.db.engine.sql_engine import get_session_with_current_tenant
-from onyx.db.llm import can_user_access_llm_provider
-from onyx.db.llm import fetch_default_provider
-from onyx.db.llm import fetch_default_vision_provider
-from onyx.db.llm import fetch_existing_llm_provider
-from onyx.db.llm import fetch_existing_llm_providers
-from onyx.db.llm import fetch_llm_provider_view
-from onyx.db.llm import fetch_user_group_ids
-from onyx.db.models import Persona
-from onyx.db.models import User
-from onyx.llm.chat_llm import LitellmLLM
-from onyx.llm.chat_llm import VERTEX_CREDENTIALS_FILE_KWARG
-from onyx.llm.chat_llm import VERTEX_LOCATION_KWARG
-from onyx.llm.exceptions import GenAIDisabledException
-from onyx.llm.interfaces import LLM
-from onyx.llm.interfaces import LLMConfig
-from onyx.llm.llm_provider_options import AZURE_PROVIDER_NAME
-from onyx.llm.llm_provider_options import OLLAMA_API_KEY_CONFIG_KEY
-from onyx.llm.llm_provider_options import OLLAMA_PROVIDER_NAME
-from onyx.llm.llm_provider_options import OPENROUTER_PROVIDER_NAME
+from onyx.db.enums import LLMModelFlowType, ModelRole, Permission
+from onyx.db.llm import (
+    can_user_access_llm_provider,
+    fetch_existing_llm_provider,
+    fetch_first_llm_provider,
+    fetch_model_configuration_by_id,
+    fetch_role_model,
+    fetch_user_group_ids,
+    fixed_azure_chat_model_ids,
+)
+from onyx.db.model_configuration import (
+    fetch_model_configuration_by_provider_id_and_name,
+)
+from onyx.db.models import LLMProvider as LLMProviderModel
+from onyx.db.models import ModelConfiguration, Persona, SearchSettings, User
+from onyx.db.search_settings import get_current_search_settings
+from onyx.error_handling.error_codes import OnyxErrorCode
+from onyx.error_handling.exceptions import OnyxError
+from onyx.llm.api_surfaces import resolve_serving_provider
+from onyx.llm.constants import VOICE_ONLY_PROVIDER_NAMES, LlmProviderNames
+from onyx.llm.decisions.client import DEFAULT_DECISION_TIMEOUT_S, DecisionClient
+from onyx.llm.decisions.factory import build_decision_client
+from onyx.llm.decisions.models import DecisionUsage
+from onyx.llm.interfaces import LLM, LlmRequestPolicy
+from onyx.llm.models import ReasoningEffort, UserChatDefaults
+from onyx.llm.multi_llm import LitellmLLM
 from onyx.llm.override_models import LLMOverride
-from onyx.llm.utils import get_max_input_tokens_from_llm_provider
-from onyx.llm.utils import is_true_openai_model
-from onyx.llm.utils import model_is_reasoning_model
-from onyx.llm.utils import model_supports_image_input
-from onyx.server.manage.llm.models import LLMProviderView
+from onyx.llm.playground_models import is_offered_on_playground
+from onyx.llm.token_budget import TOKEN_COUNT_CACHE_SIZE
+from onyx.llm.utils import (
+    get_max_input_tokens_from_llm_provider,
+    model_supports_image_input,
+)
+from onyx.llm.well_known_providers.constants import (
+    PROVIDERS_WITH_SPECIAL_API_KEY_HANDLING,
+)
+from onyx.llm.well_known_providers.llm_provider_options import get_recommendations
+from onyx.natural_language_processing.utils import get_tokenizer
+from onyx.server.manage.llm.models import LLMProviderView, ModelConfigurationView
+from onyx.server.usage_limits import (
+    check_llm_cost_limit_for_provider,
+    is_onyx_managed_provider,
+)
 from onyx.utils.headers import build_llm_extra_headers
 from onyx.utils.logger import setup_logger
-from onyx.utils.long_term_log import LongTermLogger
+from shared_configs.configs import IS_PLAYGROUND
+from shared_configs.contextvars import get_current_tenant_id
 
 logger = setup_logger()
 
@@ -46,17 +61,20 @@ logger = setup_logger()
 def _build_provider_extra_headers(
     provider: str, custom_config: dict[str, str] | None
 ) -> dict[str, str]:
-    if provider == OLLAMA_PROVIDER_NAME and custom_config:
-        raw_api_key = custom_config.get(OLLAMA_API_KEY_CONFIG_KEY)
-        api_key = raw_api_key.strip() if raw_api_key else None
+    if provider in PROVIDERS_WITH_SPECIAL_API_KEY_HANDLING and custom_config:
+        raw = custom_config.get(PROVIDERS_WITH_SPECIAL_API_KEY_HANDLING[provider])
+        api_key = raw.strip() if raw else None
         if not api_key:
             return {}
-        if not api_key.lower().startswith("bearer "):
-            api_key = f"Bearer {api_key}"
-        return {"Authorization": api_key}
+        return {
+            "Authorization": (
+                api_key
+                if api_key.lower().startswith("bearer ")
+                else f"Bearer {api_key}"
+            )
+        }
 
-    # Passing these will put Onyx on the OpenRouter leaderboard
-    elif provider == OPENROUTER_PROVIDER_NAME:
+    elif provider == LlmProviderNames.OPENROUTER:
         return {
             "HTTP-Referer": "https://onyx.app",
             "X-Title": "Onyx",
@@ -65,285 +83,317 @@ def _build_provider_extra_headers(
     return {}
 
 
-def get_main_llm_from_tuple(
-    llms: tuple[LLM, LLM],
-) -> LLM:
-    return llms[0]
+def _get_model_configuration(
+    llm_provider: LLMProviderView,
+    model_name: str,
+) -> ModelConfigurationView | None:
+    for model_configuration in llm_provider.model_configurations:
+        if model_configuration.name == model_name:
+            return model_configuration
+    return None
 
 
-def get_llm_config_for_persona(
+def _build_model_kwargs(
+    provider: str,
+    configured_max_input_tokens: int | None,
+) -> dict[str, JsonValue]:
+    model_kwargs: dict[str, JsonValue] = {}
+    if (
+        provider == LlmProviderNames.OLLAMA_CHAT
+        and configured_max_input_tokens
+        and configured_max_input_tokens > 0
+    ):
+        model_kwargs["num_ctx"] = configured_max_input_tokens
+    return model_kwargs
+
+
+def _resolve_provider_and_model(
     persona: Persona,
+    provider_name_override: str | None,
+    model_version_override: str | None,
     db_session: Session,
-    llm_override: LLMOverride | None = None,
-) -> LLMConfig:
-    """Get LLM config from persona without access checks.
+    model_configuration_override_id: int | None = None,
+) -> tuple[LLMProviderModel, str, ModelConfiguration | None] | None:
+    """Resolve the provider, model name and that model's saved configuration
+    for get_llm_for_persona. The configuration is None when the provider has no
+    saved row for the name.
 
-    This function assumes access to the persona has already been verified.
-    Use this when you need the LLM config but don't need to create the full LLM object.
+    Returns None when the override provider doesn't exist or the persona's
+    configured model config is missing; the caller falls back to the default.
     """
-    provider_name_override = llm_override.model_provider if llm_override else None
-    model_version_override = llm_override.model_version if llm_override else None
-    temperature_override = llm_override.temperature if llm_override else None
+    # Provider display names are not unique, so an explicit model
+    # configuration id beats name-based resolution. A stale id (deleted
+    # configuration) falls back to the default LLM — never to a name lookup,
+    # which could silently pick a different same-named provider.
+    if model_configuration_override_id is not None:
+        mc = fetch_model_configuration_by_id(
+            db_session, model_configuration_override_id
+        )
+        if mc is not None and mc.llm_provider is not None:
+            return mc.llm_provider, mc.name, mc
+        logger.warning(
+            "llm_override.model_configuration_id=%s not found; falling back to"
+            " the default LLM.",
+            model_configuration_override_id,
+        )
+        return None
 
-    provider_name = provider_name_override or persona.llm_model_provider_override
-    if not provider_name:
-        llm_provider = fetch_default_provider(db_session)
-        if not llm_provider:
-            raise ValueError("No default LLM provider found")
-        model_name: str | None = llm_provider.default_model_name
+    if provider_name_override:
+        provider_model = fetch_existing_llm_provider(
+            provider_name_override, db_session, include_model_configurations=False
+        )
+        if not provider_model:
+            return None
+        if model_version_override:
+            model_name: str | None = model_version_override
+        elif persona.default_model_configuration_id:
+            mc = fetch_model_configuration_by_id(
+                db_session, persona.default_model_configuration_id
+            )
+            model_name = mc.name if mc else None
+        else:
+            model_name = None
     else:
-        llm_provider = fetch_llm_provider_view(db_session, provider_name)
-        if not llm_provider:
-            raise ValueError(f"No LLM provider found with name: {provider_name}")
-        model_name = model_version_override or persona.llm_model_version_override
-        if not model_name:
-            model_name = llm_provider.default_model_name
+        model_config = fetch_model_configuration_by_id(
+            db_session, persona.default_model_configuration_id
+        )
+        if model_config is None:
+            logger.warning(
+                "Persona %s has default_model_configuration_id=%s but config not found."
+                " Falling back to default.",
+                persona.id,
+                persona.default_model_configuration_id,
+            )
+            return None
+        provider_model = model_config.llm_provider
+        if not model_version_override:
+            return provider_model, model_config.name, model_config
+        model_name = model_version_override
 
-    if not model_name:
-        raise ValueError("No model name found")
-
-    max_input_tokens = get_max_input_tokens_from_llm_provider(
-        llm_provider=llm_provider, model_name=model_name
+    if not provider_model or not model_name:
+        return None
+    return (
+        provider_model,
+        model_name,
+        fetch_model_configuration_by_provider_id_and_name(
+            db_session, provider_model.id, model_name
+        ),
     )
 
-    return LLMConfig(
-        model_provider=llm_provider.provider,
-        model_name=model_name,
-        temperature=temperature_override or GEN_AI_TEMPERATURE,
-        api_key=llm_provider.api_key,
-        api_base=llm_provider.api_base,
-        api_version=llm_provider.api_version,
-        deployment_name=llm_provider.deployment_name,
-        max_input_tokens=max_input_tokens,
+
+def _chat_provider_view(
+    db_session: Session, provider: LLMProviderModel, model: ModelConfiguration | None
+) -> LLMProviderView:
+    # Saved chat overrides and defaults can outlive the picker's model list.
+    fixed = fixed_azure_chat_model_ids(db_session, [provider])
+    if provider.id in fixed and (model is None or model.id != fixed[provider.id]):
+        raise OnyxError(
+            OnyxErrorCode.INVALID_INPUT,
+            "The selected model is unavailable on this Azure deployment. Choose another chat model.",
+        )
+    return LLMProviderView.from_model(
+        provider, model_configurations=[model] if model else []
     )
 
 
-def get_llms_for_persona(
-    persona: Persona | PersonaOverrideConfig | None,
-    user: User | None,
+def get_llm_for_persona(
+    persona: Persona | None,
+    user: User,
+    user_defaults: UserChatDefaults | None,
     llm_override: LLMOverride | None = None,
     additional_headers: dict[str, str] | None = None,
-    long_term_logger: LongTermLogger | None = None,
-) -> tuple[LLM, LLM]:
-    if persona is None:
-        logger.warning("No persona provided, using default LLMs")
-        return get_default_llms()
+    policy_fn: Callable[[str], LlmRequestPolicy] | None = None,
+) -> LLM:
+    """Get the appropriate LLM for a persona, with the following priority:
+    1. LLM override (model configuration id, else provider + model version)
+    2. Persona's model configuration override
+    3. Default LLM
 
+    `user_defaults` are the user's own chat defaults
+    (`UserPreferences.chat_defaults`); None applies none.
+    """
+    if persona is None:
+        logger.warning("No persona provided, using default LLM")
+        return get_default_llm(policy_fn=policy_fn, user_defaults=user_defaults)
+
+    mc_id_override = llm_override.model_configuration_id if llm_override else None
     provider_name_override = llm_override.model_provider if llm_override else None
     model_version_override = llm_override.model_version if llm_override else None
     temperature_override = llm_override.temperature if llm_override else None
 
-    provider_name = provider_name_override or persona.llm_model_provider_override
-    if not provider_name:
-        return get_default_llms(
-            temperature=temperature_override or GEN_AI_TEMPERATURE,
+    if (
+        mc_id_override is None
+        and not provider_name_override
+        and not persona.default_model_configuration_id
+    ):
+        return get_default_llm(
+            temperature=temperature_override,
             additional_headers=additional_headers,
-            long_term_logger=long_term_logger,
+            policy_fn=policy_fn,
+            user_defaults=user_defaults,
         )
 
     with get_session_with_current_tenant() as db_session:
-        provider_model = fetch_existing_llm_provider(provider_name, db_session)
-        if not provider_model:
-            raise ValueError("No LLM provider found")
+        resolved = _resolve_provider_and_model(
+            persona,
+            provider_name_override,
+            model_version_override,
+            db_session,
+            model_configuration_override_id=mc_id_override,
+        )
+        if resolved is None:
+            return get_default_llm(
+                temperature=temperature_override,
+                additional_headers=additional_headers,
+                policy_fn=policy_fn,
+                user_defaults=user_defaults,
+            )
+        provider_model, model, model_config = resolved
 
-        # Only check access control for database Persona entities, not PersonaOverrideConfig
-        # PersonaOverrideConfig is used for temporary overrides and doesn't have access restrictions
-        persona_model = persona if isinstance(persona, Persona) else None
-
-        # Fetch user group IDs for access control check
         user_group_ids = fetch_user_group_ids(db_session, user)
 
         if not can_user_access_llm_provider(
             provider_model,
             user_group_ids,
-            persona_model,
+            persona,
+            # must match db/llm.py's gate; a mismatch silently swaps in the default model
+            has_global_permission(user, Permission.MANAGE_LLMS),
         ):
             logger.warning(
                 "User %s with persona %s cannot access provider %s. Falling back to default provider.",
-                getattr(user, "id", None),
-                getattr(persona_model, "id", None),
+                user.id,
+                persona.id,
                 provider_model.name,
             )
-            return get_default_llms(
-                temperature=temperature_override or GEN_AI_TEMPERATURE,
+            return get_default_llm(
+                temperature=temperature_override,
                 additional_headers=additional_headers,
-                long_term_logger=long_term_logger,
+                policy_fn=policy_fn,
+                user_defaults=user_defaults,
             )
 
-        llm_provider = LLMProviderView.from_model(provider_model)
+        # Checked after access so a caller without access learns nothing about
+        # the provider's models. A name with no saved configuration runs outside
+        # visibility, price overrides and usage attribution.
+        if model_version_override and model_config is None:
+            raise OnyxError(
+                OnyxErrorCode.INVALID_INPUT,
+                f"Model '{model}' is not configured on this provider.",
+            )
 
-    model = model_version_override or persona.llm_model_version_override
-    fast_model = llm_provider.fast_default_model_name or llm_provider.default_model_name
-    if not model:
-        raise ValueError("No model name found")
-    if not fast_model:
-        raise ValueError("No fast model name found")
+        llm_provider = _chat_provider_view(db_session, provider_model, model_config)
 
-    def _create_llm(model: str) -> LLM:
-        return get_llm(
-            provider=llm_provider.provider,
-            model=model,
-            deployment_name=llm_provider.deployment_name,
-            api_key=llm_provider.api_key,
-            api_base=llm_provider.api_base,
-            api_version=llm_provider.api_version,
-            custom_config=llm_provider.custom_config,
-            temperature=temperature_override,
-            additional_headers=additional_headers,
-            long_term_logger=long_term_logger,
-            max_input_tokens=get_max_input_tokens_from_llm_provider(
-                llm_provider=llm_provider, model_name=model
-            ),
-        )
-
-    return _create_llm(model), _create_llm(fast_model)
-
-
-def get_llm_model_and_settings_for_persona(
-    persona: Persona,
-    llm_override: LLMOverride | None = None,
-    additional_headers: dict[str, str] | None = None,
-    timeout: int | None = None,
-) -> tuple[Model, ModelSettings]:
-    """Get LitellmModel and settings for a persona.
-
-    Returns a tuple of:
-    - LitellmModel instance
-    - ModelSettings configured with the persona's parameters
-    """
-    provider_name_override = llm_override.model_provider if llm_override else None
-    model_version_override = llm_override.model_version if llm_override else None
-    temperature_override = llm_override.temperature if llm_override else None
-
-    provider_name = provider_name_override or persona.llm_model_provider_override
-    model_name = None
-    if not provider_name:
-        with get_session_with_current_tenant() as db_session:
-            llm_provider = fetch_default_provider(db_session)
-
-        if not llm_provider:
-            raise ValueError("No default LLM provider found")
-
-        model_name = llm_provider.default_model_name
-    else:
-        with get_session_with_current_tenant() as db_session:
-            llm_provider = fetch_llm_provider_view(db_session, provider_name)
-
-    model = model_version_override or persona.llm_model_version_override or model_name
-    if not model:
-        raise ValueError("No model name found")
-    if not llm_provider:
-        raise ValueError("No LLM provider found")
-
-    return _get_llm_model_and_settings(
-        provider=llm_provider.provider,
-        model=model,
-        deployment_name=llm_provider.deployment_name,
-        api_key=llm_provider.api_key,
-        api_base=llm_provider.api_base,
-        custom_config=llm_provider.custom_config,
+    return llm_from_provider(
+        model_name=model,
+        llm_provider=llm_provider,
         temperature=temperature_override,
-        timeout=timeout,
         additional_headers=additional_headers,
+        policy_fn=policy_fn,
+        user_defaults=user_defaults,
     )
 
 
 def get_default_llm_with_vision(
-    timeout: int | None = None,
     temperature: float | None = None,
     additional_headers: dict[str, str] | None = None,
-    long_term_logger: LongTermLogger | None = None,
 ) -> LLM | None:
-    """Get an LLM that supports image input, with the following priority:
-    1. Use the designated default vision provider if it exists and supports image input
-    2. Fall back to the first LLM provider that supports image input
+    """The designated default vision model, or None.
 
-    Returns None if no providers exist or if no provider supports images.
+    There is deliberately no fallback. With no default set, image captioning
+    is off: picking an arbitrary image-capable model would spend money on a
+    model nobody chose.
     """
-    if DISABLE_GENERATIVE_AI:
-        raise GenAIDisabledException()
+    with get_session_with_current_tenant() as db_session:
+        default_model = fetch_role_model(db_session, ModelRole.IMAGE_PROCESSING)
+        if default_model is None:
+            logger.warning(
+                "No default vision model is set — image summarization will be "
+                "disabled. Pick a captioning model under Index Settings."
+            )
+            return None
 
-    def create_vision_llm(provider: LLMProviderView, model: str) -> LLM:
-        """Helper to create an LLM if the provider supports image input."""
-        return get_llm(
-            provider=provider.provider,
-            model=model,
-            deployment_name=provider.deployment_name,
-            api_key=provider.api_key,
-            api_base=provider.api_base,
-            api_version=provider.api_version,
-            custom_config=provider.custom_config,
-            timeout=timeout,
+        if not model_supports_image_input(
+            default_model.name,
+            default_model.llm_provider.provider,
+            default_model.llm_provider.deployment_name,
+            default_model.base_model,
+            default_model.id,
+        ):
+            logger.warning(
+                "Default vision model %s (provider=%s) does not support image "
+                "input — image summarization will be disabled",
+                default_model.name,
+                default_model.llm_provider.provider,
+            )
+            return None
+
+        logger.info(
+            "Using default vision model: %s (provider=%s)",
+            default_model.name,
+            default_model.llm_provider.provider,
+        )
+        return llm_from_provider(
+            model_name=default_model.name,
+            llm_provider=LLMProviderView.from_model(
+                default_model.llm_provider, model_configurations=[default_model]
+            ),
             temperature=temperature,
             additional_headers=additional_headers,
-            long_term_logger=long_term_logger,
-            max_input_tokens=get_max_input_tokens_from_llm_provider(
-                llm_provider=provider, model_name=model
-            ),
         )
 
-    with get_session_with_current_tenant() as db_session:
-        # Try the default vision provider first
-        default_provider = fetch_default_vision_provider(db_session)
-        if default_provider and default_provider.default_vision_model:
-            if model_supports_image_input(
-                default_provider.default_vision_model, default_provider.provider
-            ):
-                return create_vision_llm(
-                    default_provider, default_provider.default_vision_model
-                )
 
-        # Fall back to searching all providers
-        providers = fetch_existing_llm_providers(db_session)
-
-    if not providers:
-        return None
-
-    # Check all providers for viable vision models
-    for provider in providers:
-        provider_view = LLMProviderView.from_model(provider)
-
-        # First priority: Check if provider has a default_vision_model
-        if provider.default_vision_model and model_supports_image_input(
-            provider.default_vision_model, provider.provider
-        ):
-            return create_vision_llm(provider_view, provider.default_vision_model)
-
-        # If no model-configurations are specified, try default models in priority order
-        if not provider.model_configurations:
-            # Try default_model_name
-            if provider.default_model_name and model_supports_image_input(
-                provider.default_model_name, provider.provider
-            ):
-                return create_vision_llm(provider_view, provider.default_model_name)
-
-            # Try fast_default_model_name
-            if provider.fast_default_model_name and model_supports_image_input(
-                provider.fast_default_model_name, provider.provider
-            ):
-                return create_vision_llm(
-                    provider_view, provider.fast_default_model_name
-                )
-
-        # Otherwise, if model-configurations are specified, check each model
-        else:
-            for model_configuration in provider.model_configurations:
-                if model_supports_image_input(
-                    model_configuration.name, provider.provider
-                ):
-                    return create_vision_llm(provider_view, model_configuration.name)
-
-    return None
+def _refuse_models_the_playground_does_not_offer(
+    llm_provider: LLMProviderView, model_name: str
+) -> None:
+    """On the playground, refuse a model on Onyx's keys that its price rule
+    does not offer. Disabled models are not shown, but a request can still name
+    one directly."""
+    if not IS_PLAYGROUND or not is_onyx_managed_provider(
+        llm_provider.provider, llm_provider.api_key, llm_provider.custom_config
+    ):
+        return
+    if not is_offered_on_playground(
+        llm_provider.provider, model_name, get_recommendations()
+    ):
+        raise OnyxError(
+            OnyxErrorCode.PLAYGROUND_RESTRICTED,
+            "This model is not available on the playground.",
+        )
 
 
 def llm_from_provider(
     model_name: str,
     llm_provider: LLMProviderView,
-    timeout: int | None = None,
     temperature: float | None = None,
     additional_headers: dict[str, str] | None = None,
-    long_term_logger: LongTermLogger | None = None,
-) -> LLM:
+    policy_fn: Callable[[str], LlmRequestPolicy] | None = None,
+    user_defaults: UserChatDefaults | None = None,
+) -> LitellmLLM:
+    model_configuration = _get_model_configuration(
+        llm_provider=llm_provider, model_name=model_name
+    )
+    if model_configuration is not None and not model_configuration.supports_chat:
+        raise ValueError("This model does not support chat requests")
+    _refuse_models_the_playground_does_not_offer(llm_provider, model_name)
+    configured_max_input_tokens = (
+        model_configuration.max_input_tokens if model_configuration else None
+    )
+    model_kwargs = _build_model_kwargs(
+        provider=llm_provider.provider,
+        configured_max_input_tokens=configured_max_input_tokens,
+    )
+    max_input_tokens = (
+        configured_max_input_tokens
+        or get_max_input_tokens_from_llm_provider(
+            llm_provider=llm_provider, model_name=model_name
+        )
+    )
+    # Session override wins, else the admin's model default, else the user's
+    # own default, else GEN_AI_TEMPERATURE.
+    if temperature is None and model_configuration:
+        temperature = model_configuration.temperature_default
+    if temperature is None and user_defaults:
+        temperature = user_defaults.temperature_default
     return get_llm(
         provider=llm_provider.provider,
         model=model_name,
@@ -352,62 +402,287 @@ def llm_from_provider(
         api_base=llm_provider.api_base,
         api_version=llm_provider.api_version,
         custom_config=llm_provider.custom_config,
-        timeout=timeout,
         temperature=temperature,
         additional_headers=additional_headers,
-        long_term_logger=long_term_logger,
-        max_input_tokens=get_max_input_tokens_from_llm_provider(
-            llm_provider=llm_provider, model_name=model_name
+        max_input_tokens=max_input_tokens,
+        model_kwargs=model_kwargs,
+        policy_fn=policy_fn,
+        supports_images=(
+            True
+            if model_configuration and model_configuration.supports_image_input
+            else None
         ),
+        reasoning_effort_default=(
+            model_configuration.reasoning_effort_default
+            if model_configuration
+            else None
+        ),
+        reasoning_effort_user_default=(
+            user_defaults.reasoning_effort_default if user_defaults else None
+        ),
+        reasoning_effort_max=(
+            model_configuration.reasoning_effort_max if model_configuration else None
+        ),
+        supports_reasoning=(
+            model_configuration.supports_reasoning if model_configuration else False
+        ),
+        is_router=model_configuration.is_router if model_configuration else False,
+        model_configuration_id=(
+            model_configuration.id if model_configuration else None
+        ),
+        base_model=model_configuration.base_model if model_configuration else None,
     )
 
 
-def get_llm_for_contextual_rag(model_name: str, model_provider: str) -> LLM:
+def get_llm_for_contextual_rag(model_configuration_id: int) -> LLM:
     with get_session_with_current_tenant() as db_session:
-        llm_provider = fetch_llm_provider_view(db_session, model_provider)
-    if not llm_provider:
-        raise ValueError("No LLM provider with name {} found".format(model_provider))
-    return llm_from_provider(
-        model_name=model_name,
-        llm_provider=llm_provider,
-    )
-
-
-def get_default_llms(
-    timeout: int | None = None,
-    temperature: float | None = None,
-    additional_headers: dict[str, str] | None = None,
-    long_term_logger: LongTermLogger | None = None,
-) -> tuple[LLM, LLM]:
-    if DISABLE_GENERATIVE_AI:
-        raise GenAIDisabledException()
-
-    with get_session_with_current_tenant() as db_session:
-        llm_provider = fetch_default_provider(db_session)
-
-    if not llm_provider:
-        raise ValueError("No default LLM provider found")
-
-    model_name = llm_provider.default_model_name
-    fast_model_name = (
-        llm_provider.fast_default_model_name or llm_provider.default_model_name
-    )
-    if not model_name:
-        raise ValueError("No default model name found")
-    if not fast_model_name:
-        raise ValueError("No fast default model name found")
-
-    def _create_llm(model: str) -> LLM:
+        mc = fetch_model_configuration_by_id(db_session, model_configuration_id)
+        if not mc:
+            raise ValueError(
+                f"model_configuration id={model_configuration_id} not found"
+            )
         return llm_from_provider(
-            model_name=model,
-            llm_provider=llm_provider,
-            timeout=timeout,
-            temperature=temperature,
-            additional_headers=additional_headers,
-            long_term_logger=long_term_logger,
+            model_name=mc.name,
+            llm_provider=LLMProviderView.from_model(
+                mc.llm_provider, model_configurations=[mc]
+            ),
         )
 
-    return _create_llm(model_name), _create_llm(fast_model_name)
+
+def get_contextual_rag_llm_for_search_settings(
+    search_settings: SearchSettings,
+) -> LLM | None:
+    """Resolve the contextual-RAG LLM for the given search settings: the explicit
+    model configuration if set, else the current index's, which it keeps while
+    the feature is off (ENABLE_CONTEXTUAL_RAG can still turn it on); None when
+    neither exists."""
+    mc_id = search_settings.contextual_rag_model_configuration_id
+    if mc_id is None:
+        with get_session_with_current_tenant() as db_session:
+            current = get_current_search_settings(db_session)
+            mc_id = current.contextual_rag_model_configuration_id
+    return get_llm_for_contextual_rag(mc_id) if mc_id is not None else None
+
+
+def get_default_llm(
+    temperature: float | None = None,
+    additional_headers: dict[str, str] | None = None,
+    policy_fn: Callable[[str], LlmRequestPolicy] | None = None,
+    user_defaults: UserChatDefaults | None = None,
+) -> LLM:
+    with get_session_with_current_tenant() as db_session:
+        model = fetch_role_model(db_session, ModelRole.CHAT)
+
+        if not model:
+            raise ValueError("No default LLM model found")
+
+        return llm_from_provider(
+            model_name=model.name,
+            llm_provider=_chat_provider_view(db_session, model.llm_provider, model),
+            temperature=temperature,
+            additional_headers=additional_headers,
+            policy_fn=policy_fn,
+            user_defaults=user_defaults,
+        )
+
+
+def _provider_view_within_cost_limit(
+    db_session: Session,
+    llm_provider: LLMProviderModel,
+    model_configurations: list[ModelConfiguration] | None = None,
+) -> LLMProviderView:
+    """The provider as a view an LLM can be built from. Raises when the tenant
+    is over its LLM cost limit on this provider's key."""
+    provider_view = LLMProviderView.from_model(
+        llm_provider, model_configurations=model_configurations
+    )
+    check_llm_cost_limit_for_provider(
+        db_session=db_session,
+        tenant_id=get_current_tenant_id(),
+        llm_provider_api_key=provider_view.api_key,
+        provider=provider_view.provider,
+        custom_config=provider_view.custom_config,
+    )
+    return provider_view
+
+
+def get_default_utility_llm(
+    role: ModelRole,
+    additional_headers: dict[str, str] | None = None,
+    policy_fn: Callable[[str], LlmRequestPolicy] | None = None,
+) -> LLM | None:
+    return _role_llm(role, additional_headers, policy_fn, chat_only=False)
+
+
+def _role_llm(
+    role: ModelRole,
+    additional_headers: dict[str, str] | None,
+    policy_fn: Callable[[str], LlmRequestPolicy] | None,
+    *,
+    chat_only: bool,
+) -> LLM | None:
+    """The role's model as an LLM; None when the role is unset, or, with
+    `chat_only`, held by a decision-only model."""
+    with get_session_with_current_tenant() as db_session:
+        model = fetch_role_model(db_session, role)
+        if model is None or (chat_only and _is_decision_only(model)):
+            return None
+        provider = _provider_view_within_cost_limit(
+            db_session, model.llm_provider, model_configurations=[model]
+        )
+        model_name = model.name
+
+    return llm_from_provider(
+        model_name=model_name,
+        llm_provider=provider,
+        additional_headers=additional_headers,
+        policy_fn=policy_fn,
+    )
+
+
+def get_llm_for_provider(provider: str, model_name: str) -> LLM | None:
+    """An LLM on the tenant's setup of this provider (e.g. "openai"), with a
+    model the caller fixes in code instead of the admin's flow settings."""
+    with get_session_with_current_tenant() as db_session:
+        llm_provider = fetch_first_llm_provider(db_session, provider)
+        if llm_provider is None:
+            return None
+        provider_view = _provider_view_within_cost_limit(db_session, llm_provider)
+    return llm_from_provider(model_name=model_name, llm_provider=provider_view)
+
+
+def _is_decision_only(model: ModelConfiguration) -> bool:
+    """A model that makes decisions and cannot chat."""
+    flows = set(model.llm_model_flow_types)
+    return LLMModelFlowType.DECISION in flows and LLMModelFlowType.CHAT not in flows
+
+
+def get_search_selection_llm(
+    *,
+    fallback: LLM,
+    additional_headers: dict[str, str] | None = None,
+    policy_fn: Callable[[str], LlmRequestPolicy] | None = None,
+) -> LLM:
+    """The Search Selection model as an LLM, or `fallback` when none is set or
+    it is a decision-only model, which `get_search_selection_decision_client`
+    serves instead."""
+    return (
+        _role_llm(
+            ModelRole.SEARCH_SELECTION,
+            additional_headers,
+            policy_fn,
+            chat_only=True,
+        )
+        or fallback
+    )
+
+
+def get_search_selection_decision_client(
+    additional_headers: dict[str, str] | None = None,
+    timeout: float = DEFAULT_DECISION_TIMEOUT_S,
+) -> DecisionClient | None:
+    """A decision client for the Search Selection model when it is a
+    decision-only model; None when it is unset or can chat."""
+    return get_role_decision_client(
+        ModelRole.SEARCH_SELECTION, additional_headers, timeout, decision_only=True
+    )
+
+
+def get_auto_approval_client(
+    additional_headers: dict[str, str] | None = None,
+    timeout: float = DEFAULT_DECISION_TIMEOUT_S,
+) -> DecisionClient | None:
+    """A decision client for the Auto Approve Model; None when it is unset.
+    A model that can also chat, such as an OpenAI chat model with the decision
+    capability, decides through the same client."""
+    return get_role_decision_client(
+        ModelRole.AUTO_APPROVAL, additional_headers, timeout, decision_only=False
+    )
+
+
+def get_role_decision_client(
+    role: ModelRole,
+    additional_headers: dict[str, str] | None = None,
+    timeout: float = DEFAULT_DECISION_TIMEOUT_S,
+    *,
+    decision_only: bool,
+) -> DecisionClient | None:
+    """A decision client for the role's model; None when the role is unset or
+    its model has no decision capability. With `decision_only`, also None
+    when the model can chat, which then serves the role as an LLM."""
+    with get_session_with_current_tenant() as db_session:
+        model = fetch_role_model(db_session, role)
+        if model is None or not (
+            _is_decision_only(model)
+            if decision_only
+            else LLMModelFlowType.DECISION in set(model.llm_model_flow_types)
+        ):
+            return None
+        provider = model.llm_provider
+        api_key = (
+            provider.api_key.get_value(apply_mask=False) if provider.api_key else ""
+        )
+        api_secret = (
+            provider.api_secret.get_value(apply_mask=False)
+            if provider.api_secret
+            else None
+        )
+        check_llm_cost_limit_for_provider(
+            db_session=db_session,
+            tenant_id=get_current_tenant_id(),
+            llm_provider_api_key=api_key,
+            provider=provider.provider,
+            custom_config=provider.custom_config,
+        )
+        return build_decision_client(
+            provider=provider.provider,
+            model=model.name,
+            api_key=api_key,
+            api_secret=api_secret,
+            api_base=provider.api_base,
+            extra_headers={
+                **build_llm_extra_headers(additional_headers),
+                **_build_provider_extra_headers(
+                    provider.provider, provider.custom_config
+                ),
+            },
+            model_configuration_id=model.id,
+            timeout=timeout,
+            on_usage=partial(
+                _track_managed_decision_cost,
+                provider.provider,
+                api_key,
+                provider.custom_config,
+                model.name,
+                model.id,
+            ),
+        )
+
+
+def _track_managed_decision_cost(
+    provider: str,
+    api_key: str,
+    custom_config: dict[str, str] | None,
+    model: str,
+    model_configuration_id: int | None,
+    usage: DecisionUsage,
+    served_model: str,
+) -> None:
+    """Charge a decision call on an Onyx-managed key, as LLM calls are."""
+    # Imported here to avoid circular imports, as LitellmLLM does.
+    from onyx.server.usage_limits import record_managed_llm_cost
+
+    record_managed_llm_cost(
+        key_provider=provider,
+        api_key=api_key,
+        custom_config=custom_config,
+        cost_provider=provider,
+        model=model,
+        served_model=served_model,
+        model_configuration_id=model_configuration_id,
+        prompt_tokens=usage.input_tokens,
+        completion_tokens=usage.output_tokens,
+    )
 
 
 def get_llm(
@@ -420,21 +695,66 @@ def get_llm(
     api_version: str | None = None,
     custom_config: dict[str, str] | None = None,
     temperature: float | None = None,
-    timeout: int | None = None,
     additional_headers: dict[str, str] | None = None,
-    long_term_logger: LongTermLogger | None = None,
-) -> LLM:
+    model_kwargs: dict[str, JsonValue] | None = None,
+    policy_fn: Callable[[str], LlmRequestPolicy] | None = None,
+    reasoning_effort_default: ReasoningEffort | None = None,
+    reasoning_effort_user_default: ReasoningEffort | None = None,
+    reasoning_effort_max: ReasoningEffort | None = None,
+    supports_reasoning: bool = False,
+    supports_images: bool | None = None,
+    is_router: bool = False,
+    model_configuration_id: int | None = None,
+    base_model: str | None = None,
+) -> LitellmLLM:
+    # Every provider-keyed decision below and in LitellmLLM (request policy,
+    # LiteLLM route, prompt caching, custom_config kwargs) follows the provider
+    # that serves the call, which can differ from the row's provider.
+    serving_provider = resolve_serving_provider(
+        provider, model, deployment_name, base_model
+    )
+    if serving_provider != provider and provider == LlmProviderNames.AZURE:
+        # Foundry serves the Anthropic Messages API under the resource's
+        # /anthropic path; LiteLLM appends /v1/messages and sends the key as
+        # x-api-key. Azure's api-version does not apply there. Without a
+        # base, LiteLLM would send the Azure key to api.anthropic.com; without
+        # a key, it would send the server's own Anthropic key, if any.
+        if not api_base:
+            raise OnyxError(
+                OnyxErrorCode.INVALID_INPUT,
+                "An Azure Claude deployment needs the resource endpoint.",
+            )
+        if not api_key:
+            raise OnyxError(
+                OnyxErrorCode.INVALID_INPUT,
+                "An Azure Claude deployment needs an API key.",
+            )
+        api_base = f"{api_base.rstrip('/')}/anthropic"
+        api_version = None
+    provider = serving_provider
+    if provider == LlmProviderNames.TYPESAFE:
+        raise ValueError("TypeSafe AI does not support chat generation")
+    if provider in VOICE_ONLY_PROVIDER_NAMES:
+        raise ValueError(f"{provider} does not support chat generation")
     if temperature is None:
         temperature = GEN_AI_TEMPERATURE
 
     extra_headers = build_llm_extra_headers(additional_headers)
 
-    # NOTE: this is needed since Ollama API key is optional
-    # User may access Ollama cloud via locally hosted instance (logged in)
-    # or just via the cloud API (not logged in, using API key)
+    # Some providers (e.g. LM Studio) carry an optional Bearer token in
+    # custom_config that must be turned into an Authorization header.
     provider_extra_headers = _build_provider_extra_headers(provider, custom_config)
     if provider_extra_headers:
         extra_headers.update(provider_extra_headers)
+
+    # Resolved here, not at the call site: the caller hands policy as a
+    # provider-keyed function because it cannot know which provider serves.
+    # Last on purpose: policy headers (e.g. incognito retention suppression)
+    # must win over request, deployment-env, and provider header sources.
+    policy = policy_fn(provider) if policy_fn else LlmRequestPolicy()
+    extra_headers.update(policy.headers)
+
+    merged_model_kwargs = {**(model_kwargs or {}), **policy.model_kwargs}
 
     return LitellmLLM(
         model_provider=provider,
@@ -443,146 +763,50 @@ def get_llm(
         api_key=api_key,
         api_base=api_base,
         api_version=api_version,
-        timeout=timeout,
         temperature=temperature,
         custom_config=custom_config,
         extra_headers=extra_headers,
-        model_kwargs={},
-        long_term_logger=long_term_logger,
+        model_kwargs=merged_model_kwargs,
         max_input_tokens=max_input_tokens,
+        reasoning_effort_default=reasoning_effort_default,
+        reasoning_effort_user_default=reasoning_effort_user_default,
+        reasoning_effort_max=reasoning_effort_max,
+        supports_reasoning=supports_reasoning,
+        supports_images=supports_images,
+        is_router=is_router,
+        model_configuration_id=model_configuration_id,
+        base_model=base_model,
     )
 
 
-def _get_llm_model_and_settings(
-    provider: str,
-    model: str,
-    deployment_name: str | None = None,
-    api_key: str | None = None,
-    api_base: str | None = None,
-    custom_config: dict[str, str] | None = None,
-    temperature: float | None = None,
-    timeout: int | None = None,
-    additional_headers: dict[str, str] | None = None,
-    model_kwargs: dict[str, Any] | None = None,
-) -> tuple[Model, ModelSettings]:
-    """TODO: clean this up after moving off of Agents SDK.
+def get_llm_tokenizer_encode_func(llm: LLM) -> Callable[[str], list[int]]:
+    """Get the tokenizer encode function for an LLM.
 
-    It is VERY messy atm.
+    Args:
+        llm: The LLM instance to get the tokenizer for
+
+    Returns:
+        A callable that encodes a string into a list of token IDs
     """
-    from onyx.llm.litellm_singleton import LitellmModel
-    from openai.types.shared.reasoning import Reasoning
+    llm_provider = llm.config.model_provider
+    llm_model_name = llm.config.model_name
 
-    if temperature is None:
-        temperature = GEN_AI_TEMPERATURE
-
-    # Configure timeout following the same pattern as DefaultMultiLLM
-    if timeout is None:
-        if model_is_reasoning_model(model, provider):
-            timeout = QA_TIMEOUT * 10  # Reasoning models are slow
-        else:
-            timeout = QA_TIMEOUT
-
-    extra_headers = build_llm_extra_headers(additional_headers)
-
-    # NOTE: this is needed since Ollama API key is optional
-    # User may access Ollama cloud via locally hosted instance (logged in)
-    # or just via the cloud API (not logged in, using API key)
-    provider_extra_headers = _build_provider_extra_headers(provider, custom_config)
-    if provider_extra_headers:
-        extra_headers.update(provider_extra_headers)
-
-    # NOTE: have to set these as environment variables for Litellm since
-    # not all are able to passed in but they always support them set as env
-    # variables. We'll also try passing them in, since litellm just ignores
-    # addtional kwargs (and some kwargs MUST be passed in rather than set as
-    # env variables)
-    model_kwargs = model_kwargs or {}
-    if custom_config:
-        for k, v in custom_config.items():
-            os.environ[k] = v
-    if custom_config and provider == "vertex_ai":
-        for k, v in custom_config.items():
-            if k == VERTEX_CREDENTIALS_FILE_KWARG:
-                model_kwargs[k] = v
-                continue
-            elif k == VERTEX_LOCATION_KWARG:
-                model_kwargs[k] = v
-                continue
-
-    # This is needed for Ollama to do proper function calling
-    if provider == OLLAMA_PROVIDER_NAME and api_base is not None:
-        os.environ["OLLAMA_API_BASE"] = api_base
-
-    # for typing, set below
-    litellm_model: Model
-
-    # Responses API needed to support reasoning streaming for OpenAI models
-    # NOTE: need to check if it's a true OpenAI model since openai provider
-    # is used generically as a catch-all for OpenAI-compatible providers. These
-    # providers may not support the responses API.
-    # TODO: should check if ALL models are OpenAI models to really be sure. If you're
-    # using your own proxy w/ OpenAI provider + support for OpenAI models, this could
-    # cause some issues
-    if is_true_openai_model(provider, model):
-        from openai import AsyncOpenAI
-
-        litellm_model = OpenAIResponsesModel(
-            model=model,
-            openai_client=AsyncOpenAI(
-                api_key=api_key,
-                base_url=api_base or None,
-                timeout=timeout,
-            ),
-        )
-    elif provider == AZURE_PROVIDER_NAME:
-        from openai import AsyncOpenAI
-
-        if not api_base:
-            raise ValueError("API base is required for Azure OpenAI")
-
-        base_url = api_base
-        if not base_url.endswith("/openai/v1/"):
-            base_url = f"{base_url}/openai/v1/"
-
-        azure_model_name = deployment_name or model
-
-        litellm_model = OpenAIResponsesModel(
-            model=azure_model_name,
-            openai_client=AsyncOpenAI(
-                api_key=api_key,
-                base_url=base_url,
-                timeout=timeout,
-            ),
-        )
-    else:
-        # Add timeout to model_kwargs so it gets passed to litellm
-        model_kwargs["timeout"] = timeout
-
-        # Create LitellmModel instance to handle all other models that
-        # don't use the responses API
-        model_name = f"{provider}/{deployment_name or model}"
-        litellm_model = LitellmModel(
-            model=model_name,
-            # NOTE: have to pass in None instead of empty string for these
-            # otherwise litellm can have some issues with bedrock
-            base_url=api_base or None,
-            api_key=api_key or None,
-        )
-
-    # Create ModelSettings with the provided configuration
-    model_settings = ModelSettings(
-        temperature=(
-            temperature if not model_is_reasoning_model(model, provider) else 1.0
-        ),
-        extra_headers=extra_headers if extra_headers else None,
-        extra_args=model_kwargs,
-        reasoning=Reasoning(
-            summary="auto",
-            # TODO: dynamically set this?
-            # It seems like openai sets this as a cap, but anthropic sets this as an
-            # exact value?
-            # effort="medium",
-        ),
+    llm_tokenizer = get_tokenizer(
+        model_name=llm_model_name,
+        provider_type=llm_provider,
     )
+    return llm_tokenizer.encode
 
-    return litellm_model, model_settings
+
+def get_llm_token_counter(llm: LLM) -> Callable[[str], int]:
+    tokenizer_encode_func: Callable[[str], list[int]] | None = None
+
+    # Keep prompt content local to this counter, never in a process-wide cache.
+    @lru_cache(maxsize=TOKEN_COUNT_CACHE_SIZE)
+    def count(text: str) -> int:
+        nonlocal tokenizer_encode_func
+        if tokenizer_encode_func is None:
+            tokenizer_encode_func = get_llm_tokenizer_encode_func(llm)
+        return len(tokenizer_encode_func(text))
+
+    return count

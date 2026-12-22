@@ -1,16 +1,50 @@
 import os
-from dataclasses import dataclass
+import re
 from typing import Any
+
+from pydantic import BaseModel, ConfigDict
 
 NAME_FIELD = "Name"
 MODIFIED_FIELD = "LastModifiedDate"
+CREATED_FIELD = "CreatedDate"
 ID_FIELD = "Id"
 ACCOUNT_OBJECT_TYPE = "Account"
 USER_OBJECT_TYPE = "User"
 
+# Salesforce object and field API names must start with a letter and contain
+# only letters, digits, and underscores (custom objects/fields end in `__c`,
+# namespaces use `__`). This regex covers all valid SF identifiers and rejects
+# the characters needed for SOQL injection (`'`, `"`, `;`, whitespace, etc.).
+_SF_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 
-@dataclass
-class SalesforceObject:
+
+def resolve_parent_object_types(requested_objects: list[str] | None) -> list[str]:
+    """The parent object types to index when no custom query config is set."""
+    if not requested_objects:
+        return [ACCOUNT_OBJECT_TYPE]
+    return [obj.strip().capitalize() for obj in requested_objects]
+
+
+def is_valid_sf_identifier(name: str) -> bool:
+    """True iff `name` is a syntactically valid Salesforce object/field name.
+
+    SOQL has no way to bind table/column identifiers, so any identifier that
+    is interpolated into a query string must be validated against this pattern
+    first to prevent SOQL injection.
+    """
+    return bool(_SF_IDENTIFIER_PATTERN.match(name))
+
+
+def validate_sf_identifier(name: str) -> str:
+    """Return `name` if it is a valid SF identifier, else raise ValueError."""
+    if not is_valid_sf_identifier(name):
+        raise ValueError(f"Invalid Salesforce identifier: {name!r}")
+    return name
+
+
+class SalesforceObject(BaseModel):
+    model_config = ConfigDict(strict=True)
+
     id: str
     type: str
     data: dict[str, Any]
@@ -41,11 +75,25 @@ def get_sqlite_db_path(directory: str) -> str:
     return os.path.join(directory, "salesforce_db.sqlite")
 
 
-def get_object_type_path(object_type: str) -> str:
-    """Get the directory path for a specific object type."""
-    type_dir = os.path.join(BASE_DATA_PATH, object_type)
-    os.makedirs(type_dir, exist_ok=True)
-    return type_dir
+def remove_sqlite_db_files(db_path: str) -> None:
+    """Remove SQLite database and all associated files (WAL, SHM).
+
+    SQLite in WAL mode creates additional files:
+    - .sqlite-wal: Write-ahead log
+    - .sqlite-shm: Shared memory file
+
+    If these files become stale (e.g., after a crash), they can cause
+    'disk I/O error' when trying to open the database. This function
+    ensures all related files are removed.
+    """
+    files_to_remove = [
+        db_path,
+        f"{db_path}-wal",
+        f"{db_path}-shm",
+    ]
+    for file_path in files_to_remove:
+        if os.path.exists(file_path):
+            os.remove(file_path)
 
 
 _CHECKSUM_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"

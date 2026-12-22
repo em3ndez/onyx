@@ -1,46 +1,57 @@
-from collections.abc import Sequence
-from datetime import datetime
+import re
+from datetime import UTC, datetime
 from typing import cast
+from zoneinfo import ZoneInfo
 
 from langchain_core.messages import BaseMessage
 
-from onyx.chat.models import LlmDoc
-from onyx.chat.models import PromptConfig
-from onyx.configs.chat_configs import LANGUAGE_HINT
+from onyx.auth.login_claims_capture import IDP_PLACEHOLDER_KEYS
 from onyx.configs.constants import DocumentSource
-from onyx.context.search.models import InferenceChunk
-from onyx.db.models import Persona
-from onyx.prompts.chat_prompts import ADDITIONAL_INFO
-from onyx.prompts.chat_prompts import CITATION_REMINDER
-from onyx.prompts.chat_prompts import LONG_CONVERSATION_REMINDER_TAG_CLOSED
-from onyx.prompts.chat_prompts import LONG_CONVERSATION_REMINDER_TAG_OPEN
-from onyx.prompts.chat_prompts import OPEN_URL_REMINDER
-from onyx.prompts.constants import CODE_BLOCK_PAT
-from onyx.prompts.direct_qa_prompts import COMPANY_DESCRIPTION_BLOCK
-from onyx.prompts.direct_qa_prompts import COMPANY_NAME_BLOCK
+from onyx.prompts.chat_prompts import (
+    ADDITIONAL_INFO,
+    CITATION_GUIDANCE_REPLACEMENT_PAT,
+    COMPANY_DESCRIPTION_BLOCK,
+    COMPANY_NAME_BLOCK,
+    DATETIME_REPLACEMENT_PAT,
+    DIAGRAM_GUIDANCE,
+    DIAGRAM_GUIDANCE_REPLACEMENT_PAT,
+    REMINDER_TAG_REPLACEMENT_PAT,
+    REQUIRE_CITATION_GUIDANCE,
+)
+from onyx.prompts.constants import CODE_BLOCK_PAT, REMINDER_TAG_DESCRIPTION
 from onyx.server.settings.store import load_settings
 from onyx.utils.logger import setup_logger
-
 
 logger = setup_logger()
 
 
-_DANSWER_DATETIME_REPLACEMENT_PAT = "[[CURRENT_DATETIME]]"
 _BASIC_TIME_STR = "The current date is {datetime_info}."
 
 
 def get_current_llm_day_time(
-    include_day_of_week: bool = True, full_sentence: bool = True
+    include_day_of_week: bool = True,
+    full_sentence: bool = True,
+    include_hour_min: bool = False,
+    timezone: str = "UTC",
 ) -> str:
-    current_datetime = datetime.now()
-    # Format looks like: "October 16, 2023 14:30"
-    formatted_datetime = current_datetime.strftime("%B %d, %Y %H:%M")
+    """The current date on the clock of `timezone`, which follows it. A
+    prompt with no user time zone uses UTC, as the chat's new tasks do."""
+    current_datetime = datetime.now(UTC).astimezone(ZoneInfo(timezone))
+    # Format looks like: "October 16, 2023 14:30" if include_hour_min, otherwise "October 16, 2023"
+    formatted_datetime = (
+        current_datetime.strftime("%B %d, %Y %H:%M")
+        if include_hour_min
+        else current_datetime.strftime("%B %d, %Y")
+    )
     day_of_week = current_datetime.strftime("%A")
     if full_sentence:
-        return f"The current day and time is {day_of_week} {formatted_datetime}"
+        return (
+            f"The current day and time is {day_of_week} {formatted_datetime} "
+            f"({timezone})"
+        )
     if include_day_of_week:
-        return f"{day_of_week} {formatted_datetime}"
-    return f"{formatted_datetime}"
+        return f"{day_of_week} {formatted_datetime} ({timezone})"
+    return f"{formatted_datetime} ({timezone})"
 
 
 def replace_current_datetime_tag(
@@ -48,64 +59,170 @@ def replace_current_datetime_tag(
     *,
     full_sentence: bool = False,
     include_day_of_week: bool = True,
+    timezone: str = "UTC",
 ) -> str:
-    if _DANSWER_DATETIME_REPLACEMENT_PAT not in prompt_str:
-        return prompt_str
-
-    return prompt_str.replace(
-        _DANSWER_DATETIME_REPLACEMENT_PAT,
-        get_current_llm_day_time(
-            full_sentence=full_sentence,
-            include_day_of_week=include_day_of_week,
-        ),
+    datetime_str = get_current_llm_day_time(
+        full_sentence=full_sentence,
+        include_day_of_week=include_day_of_week,
+        timezone=timezone,
     )
 
+    if DATETIME_REPLACEMENT_PAT in prompt_str:
+        prompt_str = prompt_str.replace(DATETIME_REPLACEMENT_PAT, datetime_str)
 
-def build_date_time_string() -> str:
-    return ADDITIONAL_INFO.format(
-        datetime_info=_BASIC_TIME_STR.format(datetime_info=get_current_llm_day_time())
-    )
-
-
-def handle_onyx_date_awareness(
-    prompt_str: str,
-    prompt_config: PromptConfig,
-    add_additional_info_if_no_tag: bool = False,
-) -> str:
-    """
-    If there is a [[CURRENT_DATETIME]] tag, replace it with the current date and time no matter what.
-    If the prompt is datetime aware, and there are no [[CURRENT_DATETIME]] tags, add it to the prompt.
-    do nothing otherwise.
-    This can later be expanded to support other tags.
-    """
-
-    prompt_with_datetime = replace_current_datetime_tag(
-        prompt_str,
-        full_sentence=False,
-        include_day_of_week=True,
-    )
-    if prompt_with_datetime != prompt_str:
-        return prompt_with_datetime
-    any_tag_present = any(
-        _DANSWER_DATETIME_REPLACEMENT_PAT in text
-        for text in [
-            prompt_str,
-            prompt_config.default_behavior_system_prompt,
-            prompt_config.custom_instructions,
-            prompt_config.reminder,
-        ]
-        if text
-    )
-    if add_additional_info_if_no_tag and not any_tag_present:
-        return prompt_str + build_date_time_string()
     return prompt_str
 
 
-def handle_company_awareness(prompt_str: str) -> str:
+def replace_citation_guidance_tag(
+    prompt_str: str,
+    *,
+    should_cite_documents: bool = False,
+    include_all_guidance: bool = False,
+    append_citation_if_missing: bool = True,
+) -> tuple[str, bool]:
+    """
+    Replace {{CITATION_GUIDANCE}} placeholder with citation guidance if needed.
+
+    Returns:
+        tuple[str, bool]: (prompt_with_replacement, should_append_fallback)
+        - prompt_with_replacement: The prompt with placeholder replaced (or unchanged if not present)
+        - should_append_fallback: True if citation guidance should be appended
+            (placeholder is not present and citations are needed)
+    """
+    placeholder_was_present = CITATION_GUIDANCE_REPLACEMENT_PAT in prompt_str
+
+    if not placeholder_was_present:
+        should_append = (
+            append_citation_if_missing
+            and (should_cite_documents or include_all_guidance)
+            and REQUIRE_CITATION_GUIDANCE not in prompt_str
+        )
+        return prompt_str, should_append
+
+    citation_guidance = (
+        REQUIRE_CITATION_GUIDANCE
+        if should_cite_documents or include_all_guidance
+        else ""
+    )
+
+    prompt_str = prompt_str.replace(
+        CITATION_GUIDANCE_REPLACEMENT_PAT,
+        citation_guidance,
+    )
+
+    return prompt_str, False
+
+
+def replace_reminder_tag(prompt_str: str) -> str:
+    """Replace {{REMINDER_TAG_DESCRIPTION}} with the reminder tag content."""
+    if REMINDER_TAG_REPLACEMENT_PAT in prompt_str:
+        prompt_str = prompt_str.replace(
+            REMINDER_TAG_REPLACEMENT_PAT, REMINDER_TAG_DESCRIPTION
+        )
+
+    return prompt_str
+
+
+def apply_prompt_placeholders(
+    prompt_str: str,
+    *,
+    datetime_aware: bool = False,
+    append_datetime_if_aware: bool = False,
+    should_cite_documents: bool = False,
+    include_all_guidance: bool = False,
+    append_citation_if_missing: bool = False,
+    renders_diagrams: bool = False,
+    timezone: str = "UTC",
+) -> tuple[str, bool]:
+    """Apply standard Onyx prompt placeholders to any prompt string. The date
+    is on the clock of `timezone`. `renders_diagrams`: the turn's client
+    renders Mermaid code blocks; `include_all_guidance` (a token estimate)
+    also counts that guidance.
+
+    Supported placeholders:
+    - {{CURRENT_DATETIME}}
+    - {{CITATION_GUIDANCE}}
+    - {{REMINDER_TAG_DESCRIPTION}}
+    - {{DIAGRAM_GUIDANCE}}
+
+    Returns:
+        tuple[str, bool]: (processed prompt, whether citation guidance should be appended)
+    """
+    prompt_str = replace_reminder_tag(prompt_str)
+    prompt_str = prompt_str.replace(
+        DIAGRAM_GUIDANCE_REPLACEMENT_PAT,
+        DIAGRAM_GUIDANCE if renders_diagrams or include_all_guidance else "",
+    )
+
+    original_prompt = prompt_str
+    prompt_str = replace_current_datetime_tag(
+        prompt_str,
+        full_sentence=False,
+        include_day_of_week=True,
+        timezone=timezone,
+    )
+    if prompt_str == original_prompt and append_datetime_if_aware and datetime_aware:
+        prompt_str = prompt_str + ADDITIONAL_INFO.format(
+            datetime_info=_BASIC_TIME_STR.format(
+                datetime_info=get_current_llm_day_time(timezone=timezone)
+            )
+        )
+
+    return replace_citation_guidance_tag(
+        prompt_str,
+        should_cite_documents=should_cite_documents,
+        include_all_guidance=include_all_guidance,
+        append_citation_if_missing=append_citation_if_missing,
+    )
+
+
+_IDENTITY_PLACEHOLDER_KEYS: frozenset[str] = frozenset({"email", "name", "role"})
+
+# Full allow-list of recognized `{{user.<key>}}` placeholder keys. A key in this
+# set always resolves (to its value, or "" when unavailable) so a non-Entra user
+# never leaks a raw placeholder to the LLM; an unknown key (e.g. a typo) is left
+# literal so the agent author notices it.
+USER_PLACEHOLDER_KEYS: frozenset[str] = (
+    IDP_PLACEHOLDER_KEYS | _IDENTITY_PLACEHOLDER_KEYS
+)
+
+# Matches `{{user.<key>}}` with optional inner whitespace, e.g. `{{ user.city }}`.
+# Deliberately a literal-tag regex (not str.format) so user prompts full of
+# `{...}` (JSON, code, LaTeX) are never touched and can never raise.
+_USER_PLACEHOLDER_RE = re.compile(r"\{\{\s*user\.([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}")
+
+
+def substitute_user_placeholders(
+    prompt_str: str, placeholder_values: dict[str, str]
+) -> str:
+    """Replace `{{user.<key>}}` placeholders in ``prompt_str`` with the current
+    user's attribute values (Entra directory profile + basic identity).
+
+    - Recognized key (in ``USER_PLACEHOLDER_KEYS``) -> its value, or "" when the
+      user has no captured value for it (avoids leaking the raw token).
+    - Unrecognized key -> left untouched so the author can spot the mistake.
+    """
+
+    def _replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key in USER_PLACEHOLDER_KEYS:
+            return placeholder_values.get(key, "")
+        return match.group(0)
+
+    return _USER_PLACEHOLDER_RE.sub(_replace, prompt_str)
+
+
+def get_company_context() -> str | None:
+    prompt_str = None
     try:
         workspace_settings = load_settings()
         company_name = workspace_settings.company_name
         company_description = workspace_settings.company_description
+
+        if not company_name and not company_description:
+            return None
+
+        prompt_str = ""
         if company_name:
             prompt_str += COMPANY_NAME_BLOCK.format(company_name=company_name)
         if company_description:
@@ -114,89 +231,12 @@ def handle_company_awareness(prompt_str: str) -> str:
             )
         return prompt_str
     except Exception as e:
-        logger.error(f"Error handling company awareness: {e}")
-        return prompt_str
+        logger.error("Error handling company awareness: %s", e)
+        return None
 
 
-def handle_memories(prompt_str: str, memories: list[str]) -> str:
-    if not memories:
-        return prompt_str
-    memories_str = "\n".join(memories)
-    prompt_str += f"Information about the user asking the question:\n{memories_str}\n"
-    return prompt_str
-
-
-def build_task_prompt_reminders(
-    prompt: Persona | PromptConfig,
-    use_language_hint: bool,
-    citation_str: str = CITATION_REMINDER,
-    language_hint_str: str = LANGUAGE_HINT,
-) -> str:
-    base_task = (
-        prompt.reminder
-        if isinstance(prompt, PromptConfig)
-        else prompt.task_prompt or ""
-    )
-    citation_or_nothing = citation_str
-    language_hint_or_nothing = language_hint_str.lstrip() if use_language_hint else ""
-    return base_task + citation_or_nothing + language_hint_or_nothing
-
-
-def build_task_prompt_reminders_v2(
-    prompt: Persona | PromptConfig,
-    use_language_hint: bool,
-    should_cite: bool,
-    last_iteration_included_web_search: bool = False,
-    language_hint_str: str = LANGUAGE_HINT,
-) -> str | None:
-    """V2 version that conditionally includes citation requirements.
-
-    Args:
-        chat_turn_user_message: The user's message for this chat turn
-        prompt: Persona or PromptConfig with task_prompt
-        use_language_hint: Whether to include language hint
-        should_cite: Whether to include citation requirement statement
-        last_iteration_included_web_search: Whether the last iteration included web_search calls
-        language_hint_str: Language hint string to use
-
-    Returns:
-        Task prompt with optional citation statement and language hint
-    """
-    base_task = (
-        prompt.reminder
-        if isinstance(prompt, PromptConfig)
-        else prompt.task_prompt or ""
-    )
-
-    open_url_or_nothing = (
-        OPEN_URL_REMINDER if last_iteration_included_web_search else ""
-    )
-    citation_or_nothing = CITATION_REMINDER if should_cite else ""
-
-    language_hint_or_nothing = language_hint_str.lstrip() if use_language_hint else ""
-    lines = []
-    if base_task:
-        lines.append(base_task)
-    if open_url_or_nothing:
-        lines.append(open_url_or_nothing)
-    if citation_or_nothing:
-        lines.append(citation_or_nothing)
-    if language_hint_or_nothing:
-        lines.append(language_hint_or_nothing)
-    if lines:
-        return "\n".join(
-            [LONG_CONVERSATION_REMINDER_TAG_OPEN]
-            + lines
-            + [LONG_CONVERSATION_REMINDER_TAG_CLOSED]
-        )
-    return None
-
-
-# Maps connector enum string to a more natural language representation for the LLM
-# If not on the list, uses the original but slightly cleaned up, see below
 CONNECTOR_NAME_MAP = {
     "web": "Website",
-    "requesttracker": "Request Tracker",
     "github": "GitHub",
     "file": "File Upload",
 }
@@ -236,25 +276,6 @@ def build_doc_context_str(
     return context_str
 
 
-def build_complete_context_str(
-    context_docs: Sequence[LlmDoc | InferenceChunk],
-    include_metadata: bool = True,
-) -> str:
-    context_str = ""
-    for ind, doc in enumerate(context_docs, start=1):
-        context_str += build_doc_context_str(
-            semantic_identifier=doc.semantic_identifier,
-            source_type=doc.source_type,
-            content=doc.content,
-            metadata_dict=doc.metadata,
-            updated_at=doc.updated_at,
-            ind=ind,
-            include_metadata=include_metadata,
-        )
-
-    return context_str.strip()
-
-
 _PER_MESSAGE_TOKEN_BUFFER = 7
 
 
@@ -276,7 +297,9 @@ def find_last_index(lst: list[int], max_prompt_tokens: int) -> int:
 
     if last_ind >= len(lst):
         logger.error(
-            f"Last message alone is too large! max_prompt_tokens: {max_prompt_tokens}, message_token_counts: {lst}"
+            "Last message alone is too large! max_prompt_tokens: %s, message_token_counts: %s",
+            max_prompt_tokens,
+            lst,
         )
         raise ValueError("Last message alone is too large!")
 
@@ -293,7 +316,7 @@ def drop_messages_history_overflow(
 
     final_messages: list[BaseMessage] = []
     messages, token_counts = cast(
-        tuple[list[BaseMessage], list[int]], zip(*messages_with_token_cnts)
+        tuple[list[BaseMessage], list[int]], zip(*messages_with_token_cnts, strict=True)
     )
     system_msg = (
         final_messages[0]
@@ -312,7 +335,6 @@ def drop_messages_history_overflow(
     else:
         final_msgs = [final_msg]
 
-    # Start dropping from the history if necessary
     ind_prev_msg_start = find_last_index(
         token_counts, max_prompt_tokens=max_allowed_tokens
     )

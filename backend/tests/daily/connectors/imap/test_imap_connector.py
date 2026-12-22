@@ -7,18 +7,20 @@ from onyx.configs.constants import DocumentSource
 from onyx.connectors.credentials_provider import OnyxStaticCredentialsProvider
 from onyx.connectors.imap.connector import ImapConnector
 from tests.daily.connectors.imap.models import EmailDoc
-from tests.daily.connectors.utils import (
-    load_all_docs_from_checkpoint_connector_with_perm_sync,
-)
-from tests.daily.connectors.utils import to_documents
+from tests.daily.connectors.utils import load_all_from_connector
+from tests.utils.secret_names import TestSecret
+
+pytestmark = pytest.mark.secrets(TestSecret.IMAP_PASSWORD)
 
 
 @pytest.fixture
-def imap_connector() -> ImapConnector:
+def imap_connector(
+    test_secrets: dict[TestSecret, str],
+) -> ImapConnector:
     host = os.environ.get("IMAP_HOST")
     mailboxes_str = os.environ.get("IMAP_MAILBOXES")
     username = os.environ.get("IMAP_USERNAME")
-    password = os.environ.get("IMAP_PASSWORD")
+    password = test_secrets[TestSecret.IMAP_PASSWORD]
 
     assert host
     mailboxes = (
@@ -51,12 +53,12 @@ def imap_connector() -> ImapConnector:
         [
             EmailDoc(
                 subject="Testing",
-                recipients=set(["admin@onyx-test.com", "raunak@onyx.app"]),
+                recipients={"admin@onyx-test.com", "raunak@onyx.app"},
                 body="Hello, testing.",
             ),
             EmailDoc(
                 subject="Hello world",
-                recipients=set(["admin@onyx-test.com", "r@rabh.io", "raunak@onyx.app"]),
+                recipients={"admin@onyx-test.com", "r@rabh.io", "raunak@onyx.app"},
                 body='Hello world, this is an email that contains multiple "To" recipients.',
             ),
         ]
@@ -68,15 +70,12 @@ def test_imap_connector(
 ) -> None:
     actual_email_docs = [
         EmailDoc.from_doc(document=document)
-        for document in to_documents(
-            iterator=iter(
-                load_all_docs_from_checkpoint_connector_with_perm_sync(
-                    connector=imap_connector,
-                    start=0,
-                    end=time.time(),
-                )
-            )
-        )
+        for document in load_all_from_connector(
+            connector=imap_connector,
+            start=0,
+            end=time.time(),
+            include_permissions=True,
+        ).documents
     ]
 
     assert actual_email_docs == expected_email_docs

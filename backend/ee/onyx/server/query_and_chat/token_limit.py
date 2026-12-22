@@ -1,184 +1,175 @@
-from collections import defaultdict
-from collections.abc import Sequence
-from datetime import datetime
-from itertools import groupby
-from typing import Dict
-from typing import List
-from typing import Tuple
+"""EE spending limit strategy. Three checks run in parallel, and each must pass:
+
+- workspace pool (GLOBAL): every budget must have room.
+- group pools (USER_GROUP): the user passes if any of their groups with an
+  applicable pool has room; pools never block across groups.
+- per-user allowance: for each (period, unit), the largest USER_GROUP_MEMBER
+  budget among the user's groups, else the workspace default (USER). Only the
+  user's own usage counts against it.
+
+A check on one model reads the limits that include it. Each check reads usage
+once, by day and model, and each limit sums its own models."""
+
+from datetime import datetime, timezone
 from uuid import UUID
 
-from fastapi import HTTPException
-from sqlalchemy import func
-from sqlalchemy import select
-from sqlalchemy.orm import Session
-
-from onyx.db.api_key import is_api_key_email_address
+from onyx.configs.constants import TokenRateLimitAction, TokenRateLimitScope
 from onyx.db.engine.sql_engine import get_session_with_current_tenant
-from onyx.db.models import ChatMessage
-from onyx.db.models import ChatSession
-from onyx.db.models import TokenRateLimit
-from onyx.db.models import TokenRateLimit__UserGroup
 from onyx.db.models import User
-from onyx.db.models import User__UserGroup
-from onyx.db.models import UserGroup
-from onyx.db.token_limit import fetch_all_user_token_rate_limits
-from onyx.server.query_and_chat.token_limit import _get_cutoff_time
-from onyx.server.query_and_chat.token_limit import _is_rate_limited
-from onyx.server.query_and_chat.token_limit import _user_is_rate_limited_by_global
+from onyx.db.token_limit import (
+    fetch_pool_usage_baselines,
+    fetch_user_group_enforced_token_rate_limits,
+)
+from onyx.db.user_usage import get_model_usage_buckets_since
+from onyx.server.query_and_chat.token_limit import (
+    BudgetWindow,
+    _user_is_rate_limited_by_global,
+    alert_only,
+    blocking,
+    budget_windows,
+    check_budget_windows,
+    checked_windows,
+    exhausted_windows,
+    fetch_member_allowance,
+    is_shared_spend_principal,
+    latest_reset,
+    notify_reached_alerts,
+    raise_rate_limited,
+    read_usage_for_windows,
+    usage_scope,
+)
+from onyx.utils.logger import setup_logger
 from onyx.utils.threadpool_concurrency import run_functions_tuples_in_parallel
 
-
-def _check_token_rate_limits(user: User | None) -> None:
-    if user is None:
-        # Unauthenticated users are only rate limited by global settings
-        _user_is_rate_limited_by_global()
-
-    elif is_api_key_email_address(user.email):
-        # API keys are only rate limited by global settings
-        _user_is_rate_limited_by_global()
-
-    else:
-        run_functions_tuples_in_parallel(
-            [
-                (_user_is_rate_limited, (user.id,)),
-                (_user_is_rate_limited_by_group, (user.id,)),
-                (_user_is_rate_limited_by_global, ()),
-            ]
-        )
+logger = setup_logger()
 
 
-"""
-User rate limits
-"""
+def _check_spend_limits(user: User, model_configuration_id: int | None) -> None:
+    if is_shared_spend_principal(user):
+        _user_is_rate_limited_by_global(model_configuration_id)
+        return
 
-
-def _user_is_rate_limited(user_id: UUID) -> None:
-    with get_session_with_current_tenant() as db_session:
-        user_rate_limits = fetch_all_user_token_rate_limits(
-            db_session=db_session, enabled_only=True, ordered=False
-        )
-
-        if user_rate_limits:
-            user_cutoff_time = _get_cutoff_time(user_rate_limits)
-            user_usage = _fetch_user_usage(user_id, user_cutoff_time, db_session)
-
-            if _is_rate_limited(user_rate_limits, user_usage):
-                raise HTTPException(
-                    status_code=429,
-                    detail="Token budget exceeded for user. Try again later.",
-                )
-
-
-def _fetch_user_usage(
-    user_id: UUID, cutoff_time: datetime, db_session: Session
-) -> Sequence[tuple[datetime, int]]:
-    """
-    Fetch user usage within the cutoff time, grouped by minute
-    """
-    result = db_session.execute(
-        select(
-            func.date_trunc("minute", ChatMessage.time_sent),
-            func.sum(ChatMessage.token_count),
-        )
-        .join(ChatSession, ChatMessage.chat_session_id == ChatSession.id)
-        .where(ChatSession.user_id == user_id, ChatMessage.time_sent >= cutoff_time)
-        .group_by(func.date_trunc("minute", ChatMessage.time_sent))
-    ).all()
-
-    return [(row[0], row[1]) for row in result]
-
-
-"""
-User Group rate limits
-"""
-
-
-def _user_is_rate_limited_by_group(user_id: UUID) -> None:
-    with get_session_with_current_tenant() as db_session:
-        group_rate_limits = _fetch_all_user_group_rate_limits(user_id, db_session)
-
-        if group_rate_limits:
-            # Group cutoff time is the same for all groups.
-            # This could be optimized to only fetch the maximum cutoff time for
-            # a specific group, but seems unnecessary for now.
-            group_cutoff_time = _get_cutoff_time(
-                [e for sublist in group_rate_limits.values() for e in sublist]
-            )
-
-            user_group_ids = list(group_rate_limits.keys())
-            group_usage = _fetch_user_group_usage(
-                user_group_ids, group_cutoff_time, db_session
-            )
-
-            has_at_least_one_untriggered_limit = False
-            for user_group_id, rate_limits in group_rate_limits.items():
-                usage = group_usage.get(user_group_id, [])
-
-                if not _is_rate_limited(rate_limits, usage):
-                    has_at_least_one_untriggered_limit = True
-                    break
-
-            if not has_at_least_one_untriggered_limit:
-                raise HTTPException(
-                    status_code=429,
-                    detail="Token budget exceeded for user's groups. Try again later.",
-                )
-
-
-def _fetch_all_user_group_rate_limits(
-    user_id: UUID, db_session: Session
-) -> Dict[int, List[TokenRateLimit]]:
-    group_limits = (
-        select(TokenRateLimit, User__UserGroup.user_group_id)
-        .join(
-            TokenRateLimit__UserGroup,
-            TokenRateLimit.id == TokenRateLimit__UserGroup.rate_limit_id,
-        )
-        .join(
-            UserGroup,
-            UserGroup.id == TokenRateLimit__UserGroup.user_group_id,
-        )
-        .join(
-            User__UserGroup,
-            User__UserGroup.user_group_id == UserGroup.id,
-        )
-        .where(
-            User__UserGroup.user_id == user_id,
-            TokenRateLimit.enabled.is_(True),
-        )
+    run_functions_tuples_in_parallel(
+        [
+            (_user_is_rate_limited, (user.id, model_configuration_id)),
+            (_user_is_rate_limited_by_group, (user.id, model_configuration_id)),
+            (_user_is_rate_limited_by_global, (model_configuration_id,)),
+        ]
     )
 
-    raw_rate_limits = db_session.execute(group_limits).all()
 
-    group_rate_limits = defaultdict(list)
-    for rate_limit, user_group_id in raw_rate_limits:
-        group_rate_limits[user_group_id].append(rate_limit)
-
-    return group_rate_limits
+"""
+Per-user allowance
+"""
 
 
-def _fetch_user_group_usage(
-    user_group_ids: list[int], cutoff_time: datetime, db_session: Session
-) -> dict[int, list[Tuple[datetime, int]]]:
-    """
-    Fetch user group usage within the cutoff time, grouped by minute
-    """
-    user_group_usage = db_session.execute(
-        select(
-            func.sum(ChatMessage.token_count),
-            func.date_trunc("minute", ChatMessage.time_sent),
-            UserGroup.id,
+def _user_is_rate_limited(user_id: UUID, model_configuration_id: int | None) -> None:
+    with get_session_with_current_tenant() as db_session:
+        windows = checked_windows(
+            fetch_member_allowance(
+                db_session,
+                user_id,
+                model_configuration_id,
+                any_model=model_configuration_id is None,
+            ),
+            model_configuration_id,
         )
-        .join(ChatSession, ChatMessage.chat_session_id == ChatSession.id)
-        .join(User__UserGroup, User__UserGroup.user_id == ChatSession.user_id)
-        .join(UserGroup, UserGroup.id == User__UserGroup.user_group_id)
-        .filter(UserGroup.id.in_(user_group_ids), ChatMessage.time_sent >= cutoff_time)
-        .group_by(func.date_trunc("minute", ChatMessage.time_sent), UserGroup.id)
-    ).all()
+        now = datetime.now(timezone.utc)
+        exhausted = check_budget_windows(db_session, windows, now, str(user_id))
 
-    return {
-        user_group_id: [(usage, time_sent) for time_sent, usage, _ in group_usage]
-        for user_group_id, group_usage in groupby(
-            user_group_usage, key=lambda row: row[2]
+    notify_reached_alerts(exhausted, now, user_id)
+    exhausted = blocking(exhausted)
+    if reset := latest_reset(exhausted):
+        from_group = any(window.user_group_id is not None for window, _ in exhausted)
+        raise_rate_limited(
+            (
+                TokenRateLimitScope.USER_GROUP_MEMBER
+                if from_group
+                else TokenRateLimitScope.USER
+            ),
+            reset,
+            model_configuration_id,
+            shared_model_budget=any(
+                len(window.model_ids) > 1 for window, _ in exhausted
+            ),
         )
+
+
+"""
+Group pools
+"""
+
+
+def _user_is_rate_limited_by_group(
+    user_id: UUID, model_configuration_id: int | None
+) -> None:
+    with get_session_with_current_tenant() as db_session:
+        limits_by_group = fetch_user_group_enforced_token_rate_limits(
+            db_session,
+            user_id,
+            TokenRateLimitScope.USER_GROUP,
+            model_configuration_id,
+            any_model=model_configuration_id is None,
+        )
+        group_limits = [
+            limit for limits in limits_by_group.values() for limit in limits
+        ]
+        try:
+            baselines = fetch_pool_usage_baselines(db_session, group_limits)
+        except Exception:
+            if not alert_only(group_limits):
+                raise
+            logger.exception("Failed to read spending limit alert baselines")
+            return
+        windows = checked_windows(
+            [
+                window
+                for group, limits in limits_by_group.items()
+                for window in budget_windows(limits, group, baselines)
+            ],
+            model_configuration_id,
+        )
+        now = datetime.now(timezone.utc)
+        scope = usage_scope(windows, now)
+        usage = (
+            read_usage_for_windows(
+                windows,
+                lambda: get_model_usage_buckets_since(
+                    db_session,
+                    scope.cutoff,
+                    scope.model_ids,
+                    user_group_ids=list(limits_by_group),
+                ),
+                {},
+            )
+            if scope
+            else {}
+        )
+        reached: list[tuple[BudgetWindow, datetime]] = []
+        resets: dict[int, datetime] = {}
+        shared_model_budget = False
+        for group in limits_by_group:
+            group_windows = [w for w in windows if w.user_group_id == group]
+            exhausted = exhausted_windows(group_windows, usage.get(group, []), now)
+            reached.extend(exhausted)
+            exhausted = blocking(exhausted)
+            if reset := latest_reset(exhausted):
+                resets[group] = reset
+                shared_model_budget |= any(
+                    len(window.model_ids) > 1 for window, _ in exhausted
+                )
+
+    notify_reached_alerts(reached, now)
+    # A group with only alert limits has no say in blocking.
+    blocking_groups = {
+        window.user_group_id
+        for window in windows
+        if window.action == TokenRateLimitAction.BLOCK
     }
+    if resets and blocking_groups <= set(resets):
+        raise_rate_limited(
+            TokenRateLimitScope.USER_GROUP,
+            min(resets.values()),
+            model_configuration_id,
+            shared_model_budget=shared_model_budget,
+        )

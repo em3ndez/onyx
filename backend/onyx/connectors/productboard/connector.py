@@ -1,24 +1,21 @@
 from collections.abc import Generator
 from itertools import chain
-from typing import Any
-from typing import cast
+from typing import Any, cast
 
 import requests
 from bs4 import BeautifulSoup
-from dateutil import parser
-from retry import retry
 
-from onyx.configs.app_configs import INDEX_BATCH_SIZE
+from onyx.configs.app_configs import INDEX_BATCH_SIZE, REQUEST_TIMEOUT_SECONDS
 from onyx.configs.constants import DocumentSource
 from onyx.connectors.cross_connector_utils.miscellaneous_utils import time_str_to_utc
-from onyx.connectors.interfaces import GenerateDocumentsOutput
-from onyx.connectors.interfaces import PollConnector
-from onyx.connectors.interfaces import SecondsSinceUnixEpoch
-from onyx.connectors.models import BasicExpertInfo
-from onyx.connectors.models import Document
-from onyx.connectors.models import TextSection
+from onyx.connectors.interfaces import (
+    GenerateDocumentsOutput,
+    PollConnector,
+    SecondsSinceUnixEpoch,
+)
+from onyx.connectors.models import BasicExpertInfo, Document, HierarchyNode, TextSection
 from onyx.utils.logger import setup_logger
-
+from onyx.utils.retry_wrapper import retry_builder
 
 logger = setup_logger()
 
@@ -66,16 +63,17 @@ class ProductboardConnector(PollConnector):
     ) -> Generator[dict[str, Any], None, None]:
         headers = self._build_headers()
 
-        @retry(tries=3, delay=1, backoff=2)
+        @retry_builder(tries=3, delay=1, backoff=2)
         def fetch(link: str) -> dict[str, Any]:
-            response = requests.get(link, headers=headers)
+            response = requests.get(
+                link, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS
+            )
             if not response.ok:
                 # rate-limiting is at 50 requests per second.
                 # The delay in this retry should handle this while this is
                 # not parallelized.
                 raise ProductboardApiError(
-                    "Failed to fetch from productboard - status code:"
-                    f" {response.status_code} - response: {response.text}"
+                    f"Failed to fetch from productboard - status code: {response.status_code} - response: {response.text}"
                 )
 
             return response.json()
@@ -118,6 +116,7 @@ class ProductboardConnector(PollConnector):
                 semantic_identifier=feature["name"],
                 source=DocumentSource.PRODUCTBOARD,
                 doc_updated_at=time_str_to_utc(feature["updatedAt"]),
+                doc_created_at=time_str_to_utc(feature["createdAt"]),
                 primary_owners=experts,
                 metadata=metadata,
             )
@@ -141,6 +140,7 @@ class ProductboardConnector(PollConnector):
                 semantic_identifier=component["name"],
                 source=DocumentSource.PRODUCTBOARD,
                 doc_updated_at=time_str_to_utc(component["updatedAt"]),
+                doc_created_at=time_str_to_utc(component["createdAt"]),
                 primary_owners=experts,
                 metadata={
                     "entity_type": "component",
@@ -167,6 +167,7 @@ class ProductboardConnector(PollConnector):
                 semantic_identifier=product["name"],
                 source=DocumentSource.PRODUCTBOARD,
                 doc_updated_at=time_str_to_utc(product["updatedAt"]),
+                doc_created_at=time_str_to_utc(product["createdAt"]),
                 primary_owners=experts,
                 metadata={
                     "entity_type": "product",
@@ -197,28 +198,22 @@ class ProductboardConnector(PollConnector):
                 semantic_identifier=objective["name"],
                 source=DocumentSource.PRODUCTBOARD,
                 doc_updated_at=time_str_to_utc(objective["updatedAt"]),
+                doc_created_at=time_str_to_utc(objective["createdAt"]),
                 primary_owners=experts,
                 metadata=metadata,
             )
 
-    def _is_updated_at_out_of_time_range(
+    def _is_out_of_time_range(
         self,
         document: Document,
         start: SecondsSinceUnixEpoch,
         end: SecondsSinceUnixEpoch,
     ) -> bool:
-        updated_at = cast(str, document.metadata.get("updated_at", ""))
-        if updated_at:
-            updated_at_datetime = parser.parse(updated_at)
-            if (
-                updated_at_datetime.timestamp() < start
-                or updated_at_datetime.timestamp() > end
-            ):
-                return True
-        else:
-            logger.debug(f"Unable to find updated_at for document '{document.id}'")
+        if document.doc_updated_at is None:
+            logger.debug("Unable to find updated_at for document '%s'", document.id)
+            return False
 
-        return False
+        return not (start <= document.doc_updated_at.timestamp() <= end)
 
     def poll_source(
         self, start: SecondsSinceUnixEpoch, end: SecondsSinceUnixEpoch
@@ -228,7 +223,7 @@ class ProductboardConnector(PollConnector):
                 "Access token is not set up, was load_credentials called?"
             )
 
-        document_batch: list[Document] = []
+        document_batch: list[Document | HierarchyNode] = []
 
         # NOTE: there is a concept of a "Note" in productboard, however
         # there is no read API for it atm. Additionally, comments are not
@@ -244,8 +239,7 @@ class ProductboardConnector(PollConnector):
             product_documents,
             objective_documents,
         ):
-            # skip documents that are not in the time range
-            if self._is_updated_at_out_of_time_range(document, start, end):
+            if self._is_out_of_time_range(document, start, end):
                 continue
 
             document_batch.append(document)

@@ -1,76 +1,88 @@
 import time
 from collections.abc import Callable
-from http import HTTPStatus
-from typing import Any
-from typing import cast
+from datetime import datetime
+from typing import Any, cast
 
-import httpx
-from celery import Celery
-from celery import shared_task
-from celery import Task
+from celery import Celery, Task, shared_task
 from celery.exceptions import SoftTimeLimitExceeded
-from redis import Redis
 from redis.lock import Lock as RedisLock
 from sqlalchemy.orm import Session
-from tenacity import RetryError
 
 from onyx.access.access import get_access_for_document
 from onyx.background.celery.apps.app_base import task_logger
-from onyx.background.celery.tasks.shared.RetryDocumentIndex import RetryDocumentIndex
-from onyx.background.celery.tasks.shared.tasks import LIGHT_SOFT_TIME_LIMIT
-from onyx.background.celery.tasks.shared.tasks import LIGHT_TIME_LIMIT
-from onyx.background.celery.tasks.shared.tasks import OnyxCeleryTaskCompletionStatus
-from onyx.background.celery.tasks.vespa.document_sync import DOCUMENT_SYNC_FENCE_KEY
-from onyx.background.celery.tasks.vespa.document_sync import get_document_sync_payload
-from onyx.background.celery.tasks.vespa.document_sync import get_document_sync_remaining
-from onyx.background.celery.tasks.vespa.document_sync import reset_document_sync
+from onyx.background.celery.tasks.shared.tasks import (
+    LIGHT_SOFT_TIME_LIMIT,
+    LIGHT_TIME_LIMIT,
+    OnyxCeleryTaskCompletionStatus,
+)
 from onyx.background.celery.tasks.vespa.document_sync import (
+    DOCUMENT_SYNC_FENCE_KEY,
+    get_document_sync_payload,
+    get_document_sync_remaining,
+    reset_document_sync,
     try_generate_stale_document_sync_tasks,
 )
-from onyx.configs.app_configs import JOB_TIMEOUT
-from onyx.configs.app_configs import VESPA_SYNC_MAX_TASKS
-from onyx.configs.constants import CELERY_VESPA_SYNC_BEAT_LOCK_TIMEOUT
-from onyx.configs.constants import OnyxCeleryTask
-from onyx.configs.constants import OnyxRedisConstants
-from onyx.configs.constants import OnyxRedisLocks
-from onyx.db.document import get_document
-from onyx.db.document import mark_document_as_synced
-from onyx.db.document_set import delete_document_set
-from onyx.db.document_set import fetch_document_sets
-from onyx.db.document_set import fetch_document_sets_for_document
-from onyx.db.document_set import get_document_set_by_id
-from onyx.db.document_set import mark_document_set_as_synced
-from onyx.db.engine.sql_engine import get_session_with_current_tenant
-from onyx.db.enums import SyncStatus
-from onyx.db.enums import SyncType
-from onyx.db.models import DocumentSet
-from onyx.db.models import UserGroup
-from onyx.db.search_settings import get_active_search_settings
-from onyx.db.sync_record import cleanup_sync_records
-from onyx.db.sync_record import insert_sync_record
-from onyx.db.sync_record import update_sync_record_status
-from onyx.document_index.factory import get_default_document_index
-from onyx.document_index.interfaces import VespaDocumentFields
-from onyx.httpx.httpx_pool import HttpxPool
-from onyx.redis.redis_document_set import RedisDocumentSet
-from onyx.redis.redis_pool import get_redis_client
-from onyx.redis.redis_pool import get_redis_replica_client
-from onyx.redis.redis_pool import redis_lock_dump
-from onyx.redis.redis_usergroup import RedisUserGroup
-from onyx.utils.logger import setup_logger
-from onyx.utils.variable_functionality import fetch_versioned_implementation
-from onyx.utils.variable_functionality import (
-    fetch_versioned_implementation_with_fallback,
+from onyx.configs.app_configs import DOCUMENT_INDEX_SYNC_MAX_TASKS, JOB_TIMEOUT
+from onyx.configs.constants import (
+    CELERY_DOCUMENT_SYNC_BEAT_LOCK_TIMEOUT,
+    OnyxCeleryTask,
+    OnyxRedisConstants,
+    OnyxRedisLocks,
 )
-from onyx.utils.variable_functionality import global_version
-from onyx.utils.variable_functionality import noop_fallback
+from onyx.db.document import (
+    document_has_indexable_cc_pair,
+    get_cc_pair_ids_for_documents,
+    get_document,
+    get_document_source_types,
+    mark_document_as_synced,
+    mark_document_synced_secondary_pending,
+)
+from onyx.db.document_set import (
+    delete_document_set,
+    fetch_document_sets,
+    fetch_document_sets_for_document,
+    get_document_set_by_id,
+    mark_document_set_as_synced,
+)
+from onyx.db.engine.sql_engine import get_session_with_current_tenant
+from onyx.db.enums import SyncStatus, SyncType
+from onyx.db.models import DocumentSet, UserGroup
+from onyx.db.port_attempt import port_backfill_has_pending_work
+from onyx.db.search_settings import get_active_search_settings
+from onyx.db.sync_record import (
+    cleanup_sync_records,
+    insert_sync_record,
+    update_sync_record_status,
+)
+from onyx.document_index.factory import get_default_document_index
+from onyx.document_index.interfaces import (
+    MetadataUpdateRequest,
+    SecondaryIndexDocumentMissingError,
+)
+from onyx.redis.redis_document_set import RedisDocumentSet
+from onyx.redis.redis_pool import (
+    get_redis_client,
+    get_redis_replica_client,
+    redis_lock_dump,
+)
+from onyx.redis.redis_usergroup import RedisUserGroup
+from onyx.redis.tenant_redis_client import TenantRedisClient
+from onyx.utils.logger import setup_logger
+from onyx.utils.variable_functionality import (
+    fetch_versioned_implementation,
+    fetch_versioned_implementation_with_fallback,
+    global_version,
+    noop_fallback,
+)
 
 logger = setup_logger()
 
 
 # celery auto associates tasks created inside another task,
 # which bloats the result metadata considerably. trail=False prevents this.
-@shared_task(
+# TODO(andrei): Rename all these kinds of functions from *vespa* to a more
+# generic *document_index*.
+@shared_task(  # ty: ignore[invalid-argument-type]
     name=OnyxCeleryTask.CHECK_FOR_VESPA_SYNC_TASK,
     ignore_result=True,
     soft_time_limit=JOB_TIMEOUT,
@@ -92,7 +104,7 @@ def check_for_vespa_sync_task(self: Task, *, tenant_id: str) -> bool | None:
 
     lock_beat: RedisLock = r.lock(
         OnyxRedisLocks.CHECK_VESPA_SYNC_BEAT_LOCK,
-        timeout=CELERY_VESPA_SYNC_BEAT_LOCK_TIMEOUT,
+        timeout=CELERY_DOCUMENT_SYNC_BEAT_LOCK_TIMEOUT,
     )
 
     # these tasks should never overlap
@@ -103,7 +115,12 @@ def check_for_vespa_sync_task(self: Task, *, tenant_id: str) -> bool | None:
         # 1/3: KICKOFF
         with get_session_with_current_tenant() as db_session:
             try_generate_stale_document_sync_tasks(
-                self.app, VESPA_SYNC_MAX_TASKS, db_session, r, lock_beat, tenant_id
+                self.app,
+                DOCUMENT_INDEX_SYNC_MAX_TASKS,
+                db_session,
+                r,
+                lock_beat,
+                tenant_id,
             )
 
         # region document set scan
@@ -144,8 +161,7 @@ def check_for_vespa_sync_task(self: Task, *, tenant_id: str) -> bool | None:
                         db_session=db_session, only_up_to_date=False
                     )
 
-                    for usergroup in user_groups:
-                        usergroup_ids.append(usergroup.id)
+                    usergroup_ids.extend(usergroup.id for usergroup in user_groups)
 
                 for usergroup_id in usergroup_ids:
                     lock_beat.reacquire()
@@ -197,8 +213,7 @@ def check_for_vespa_sync_task(self: Task, *, tenant_id: str) -> bool | None:
             lock_beat.release()
         else:
             task_logger.error(
-                "check_for_vespa_sync_task - Lock not owned on completion: "
-                f"tenant={tenant_id}"
+                f"check_for_vespa_sync_task - Lock not owned on completion: tenant={tenant_id}"
             )
             redis_lock_dump(lock_beat, r)
 
@@ -211,7 +226,7 @@ def try_generate_document_set_sync_tasks(
     celery_app: Celery,
     document_set_id: int,
     db_session: Session,
-    r: Redis,
+    r: TenantRedisClient,
     lock_beat: RedisLock,
     tenant_id: str,
 ) -> int | None:
@@ -251,7 +266,7 @@ def try_generate_document_set_sync_tasks(
 
     # Add all documents that need to be updated into the queue
     result = rds.generate_tasks(
-        VESPA_SYNC_MAX_TASKS, celery_app, db_session, r, lock_beat, tenant_id
+        DOCUMENT_INDEX_SYNC_MAX_TASKS, celery_app, db_session, r, lock_beat, tenant_id
     )
     if result is None:
         return None
@@ -264,8 +279,7 @@ def try_generate_document_set_sync_tasks(
     #     return 0
 
     task_logger.info(
-        f"RedisDocumentSet.generate_tasks finished. "
-        f"document_set={document_set.id} tasks_generated={tasks_generated}"
+        f"RedisDocumentSet.generate_tasks finished. document_set={document_set.id} tasks_generated={tasks_generated}"
     )
 
     # create before setting fence to avoid race condition where the monitoring
@@ -288,7 +302,7 @@ def try_generate_user_group_sync_tasks(
     celery_app: Celery,
     usergroup_id: int,
     db_session: Session,
-    r: Redis,
+    r: TenantRedisClient,
     lock_beat: RedisLock,
     tenant_id: str,
 ) -> int | None:
@@ -327,7 +341,7 @@ def try_generate_user_group_sync_tasks(
         f"RedisUserGroup.generate_tasks starting. usergroup_id={usergroup.id}"
     )
     result = rug.generate_tasks(
-        VESPA_SYNC_MAX_TASKS, celery_app, db_session, r, lock_beat, tenant_id
+        DOCUMENT_INDEX_SYNC_MAX_TASKS, celery_app, db_session, r, lock_beat, tenant_id
     )
     if result is None:
         return None
@@ -340,8 +354,7 @@ def try_generate_user_group_sync_tasks(
     #     return 0
 
     task_logger.info(
-        f"RedisUserGroup.generate_tasks finished. "
-        f"usergroup={usergroup.id} tasks_generated={tasks_generated}"
+        f"RedisUserGroup.generate_tasks finished. usergroup={usergroup.id} tasks_generated={tasks_generated}"
     )
 
     # create before setting fence to avoid race condition where the monitoring
@@ -361,7 +374,7 @@ def try_generate_user_group_sync_tasks(
     return tasks_generated
 
 
-def monitor_document_sync_taskset(r: Redis) -> None:
+def monitor_document_sync_taskset(r: TenantRedisClient) -> None:
     initial_count = get_document_sync_payload(r)
     if initial_count is None:
         return
@@ -376,7 +389,7 @@ def monitor_document_sync_taskset(r: Redis) -> None:
 
 
 def monitor_document_set_taskset(
-    tenant_id: str, key_bytes: bytes, r: Redis, db_session: Session
+    tenant_id: str, key_bytes: bytes, r: TenantRedisClient, db_session: Session
 ) -> None:
     fence_key = key_bytes.decode("utf-8")
     document_set_id_str = RedisDocumentSet.get_id_from_fence_key(fence_key)
@@ -394,10 +407,9 @@ def monitor_document_set_taskset(
     if initial_count is None:
         return
 
-    count = cast(int, r.scard(rds.taskset_key))
+    count = r.scard(rds.taskset_key)
     task_logger.info(
-        f"Document set sync progress: document_set={document_set_id} "
-        f"remaining={count} initial={initial_count}"
+        f"Document set sync progress: document_set={document_set_id} remaining={count} initial={initial_count}"
     )
     if count > 0:
         update_sync_record_status(
@@ -411,13 +423,17 @@ def monitor_document_set_taskset(
 
     document_set = cast(
         DocumentSet,
-        get_document_set_by_id(db_session=db_session, document_set_id=document_set_id),
+        get_document_set_by_id(
+            db_session=db_session,
+            document_set_id=document_set_id,
+            prefetch_relationships=True,
+        ),
     )  # casting since we "know" a document set with this ID exists
     if document_set:
         has_connector_pairs = bool(document_set.connector_credential_pairs)
         # Federated connectors should keep a document set alive even without cc pairs.
         has_federated_connectors = bool(
-            getattr(document_set, "federated_connectors", [])
+            getattr(document_set, "federated_connectors", [])  # ods: ignore[getattr]
         )
 
         if not has_connector_pairs and not has_federated_connectors:
@@ -442,47 +458,53 @@ def monitor_document_set_taskset(
             )
         except Exception:
             task_logger.exception(
-                "update_sync_record_status exceptioned. "
-                f"document_set_id={document_set_id} "
-                "Resetting document set regardless."
+                f"update_sync_record_status exceptioned. document_set_id={document_set_id} Resetting document set regardless."
             )
 
     rds.reset()
 
 
-@shared_task(
-    name=OnyxCeleryTask.VESPA_METADATA_SYNC_TASK,
+@shared_task(  # ty: ignore[invalid-argument-type]
+    name=OnyxCeleryTask.DOCUMENT_INDEX_METADATA_SYNC_TASK,
     bind=True,
     soft_time_limit=LIGHT_SOFT_TIME_LIMIT,
     time_limit=LIGHT_TIME_LIMIT,
     max_retries=3,
 )
-def vespa_metadata_sync_task(self: Task, document_id: str, *, tenant_id: str) -> bool:
+def document_index_metadata_sync_task(
+    self: Task,
+    document_id: str,
+    *,
+    tenant_id: str,  # noqa: ARG001 — kept on the celery task signature
+) -> bool:
     start = time.monotonic()
 
     completion_status = OnyxCeleryTaskCompletionStatus.UNDEFINED
 
     try:
+        # Phase 1: read DB state, then release the connection — holding a pg
+        # transaction across the index I/O pins it for the full retry window
+        # and blocks other document writers.
+        update_request: MetadataUpdateRequest | None = None
+        doc_last_modified: datetime | None = None
         with get_session_with_current_tenant() as db_session:
             active_search_settings = get_active_search_settings(db_session)
-            doc_index = get_default_document_index(
-                search_settings=active_search_settings.primary,
-                secondary_search_settings=active_search_settings.secondary,
-                httpx_client=HttpxPool.get("vespa"),
+            primary_search_settings = active_search_settings.primary
+            secondary_search_settings = active_search_settings.secondary
+            # INSTANT reindex-port: the promoted primary is still backfilling. Flag it so
+            # an update to a not-yet-copied doc defers below instead of clearing needs_sync
+            # (which would let the create-only port reinstall a stale ACL). See update().
+            primary_backfill_in_progress = (
+                primary_search_settings.port_backfill_source_id is not None
+                and port_backfill_has_pending_work(
+                    db_session, primary_search_settings.id
+                )
             )
 
-            retry_index = RetryDocumentIndex(doc_index)
-
             doc = get_document(document_id, db_session)
-            if not doc:
-                elapsed = time.monotonic() - start
-                task_logger.info(
-                    f"doc={document_id} "
-                    f"action=no_operation "
-                    f"elapsed={elapsed:.2f}"
-                )
-                completion_status = OnyxCeleryTaskCompletionStatus.SKIPPED
-            else:
+            if doc:
+                doc_last_modified = doc.last_modified
+
                 # document set sync
                 doc_sets = fetch_document_sets_for_document(document_id, db_session)
                 update_doc_sets: set[str] = set(doc_sets)
@@ -491,86 +513,102 @@ def vespa_metadata_sync_task(self: Task, document_id: str, *, tenant_id: str) ->
                 doc_access = get_access_for_document(
                     document_id=document_id, db_session=db_session
                 )
+                source_types = get_document_source_types(
+                    db_session=db_session,
+                    document_ids=[document_id],
+                ).get(document_id)
 
-                fields = VespaDocumentFields(
-                    document_sets=update_doc_sets,
+                update_request = MetadataUpdateRequest(
+                    document_ids=[document_id],
+                    doc_id_to_chunk_cnt={
+                        document_id: (
+                            doc.chunk_count if doc.chunk_count is not None else -1
+                        )
+                    },
                     access=doc_access,
+                    cc_pair_ids=set(
+                        get_cc_pair_ids_for_documents(
+                            db_session=db_session, document_ids=[document_id]
+                        ).get(document_id, [])
+                    ),
+                    document_sets=update_doc_sets,
                     boost=doc.boost,
                     hidden=doc.hidden,
-                    # aggregated_boost_factor=doc.aggregated_boost_factor,
+                    source_types=source_types,
+                    created_at=doc.doc_created_at,
                 )
 
-                # update Vespa. OK if doc doesn't exist. Raises exception otherwise.
-                chunks_affected = retry_index.update_single(
-                    document_id,
-                    tenant_id=tenant_id,
-                    chunk_count=doc.chunk_count,
-                    fields=fields,
-                    user_fields=None,
-                )
+        if update_request is None:
+            elapsed = time.monotonic() - start
+            task_logger.info(
+                f"doc={document_id} action=no_operation elapsed={elapsed:.2f}"
+            )
+            completion_status = OnyxCeleryTaskCompletionStatus.SKIPPED
+        else:
+            # Client construction can be slow, so it also stays outside the
+            # session.
+            document_index = get_default_document_index(
+                search_settings=primary_search_settings,
+                secondary_search_settings=secondary_search_settings,
+                primary_backfill_in_progress=primary_backfill_in_progress,
+            )
 
-                # update db last. Worst case = we crash right before this and
-                # the sync might repeat again later
-                mark_document_as_synced(document_id, db_session)
-
-                elapsed = time.monotonic() - start
-                task_logger.info(
-                    f"doc={document_id} "
-                    f"action=sync "
-                    f"chunks={chunks_affected} "
-                    f"elapsed={elapsed:.2f}"
+            # Phase 2: document-index I/O — no DB connection held.
+            # Reindex-port: doc missing from a still-populating index (FUTURE, or the
+            # INSTANT-promoted primary) — defer rather than fail; the fully-populated
+            # index's write already committed in the pair.
+            port_index_missing = False
+            try:
+                # TODO(andrei): Previously there was a comment here saying
+                # it was ok if a doc did not exist in the document index. I
+                # don't agree with that claim, so keep an eye on this task
+                # to see if this raises.
+                document_index.update([update_request])
+            except SecondaryIndexDocumentMissingError:
+                task_logger.debug(
+                    f"doc={document_id} not in a still-porting index; deferring sync."
                 )
-                completion_status = OnyxCeleryTaskCompletionStatus.SUCCEEDED
+                port_index_missing = True
+
+            # Phase 3: write back to PG in a fresh transaction.
+            # update db last. Worst case = we crash right before this and
+            # the sync might repeat again later.
+            # Defer only if the doc can still be ported; an INVALID/DELETING-only
+            # doc's flag would never clear -> swap deadlock, so mark it synced.
+            # The phase-1 watermark keeps a concurrently-modified doc stale.
+            with get_session_with_current_tenant() as db_session:
+                if port_index_missing and document_has_indexable_cc_pair(
+                    db_session, document_id
+                ):
+                    mark_document_synced_secondary_pending(
+                        document_id, db_session, synced_as_of=doc_last_modified
+                    )
+                else:
+                    mark_document_as_synced(
+                        document_id, db_session, synced_as_of=doc_last_modified
+                    )
+
+            elapsed = time.monotonic() - start
+            task_logger.info(f"doc={document_id} action=sync elapsed={elapsed:.2f}")
+            completion_status = OnyxCeleryTaskCompletionStatus.SUCCEEDED
     except SoftTimeLimitExceeded:
         task_logger.info(f"SoftTimeLimitExceeded exception. doc={document_id}")
         completion_status = OnyxCeleryTaskCompletionStatus.SOFT_TIME_LIMIT
-    except Exception as ex:
-        e: Exception | None = None
-        while True:
-            if isinstance(ex, RetryError):
-                task_logger.warning(
-                    f"Tenacity retry failed: num_attempts={ex.last_attempt.attempt_number}"
-                )
+    except Exception as e:
+        task_logger.exception(
+            f"document_index_metadata_sync_task exceptioned: doc={document_id}"
+        )
 
-                # only set the inner exception if it is of type Exception
-                e_temp = ex.last_attempt.exception()
-                if isinstance(e_temp, Exception):
-                    e = e_temp
-            else:
-                e = ex
+        completion_status = OnyxCeleryTaskCompletionStatus.RETRYABLE_EXCEPTION
+        if self.max_retries is not None and self.request.retries >= self.max_retries:
+            completion_status = OnyxCeleryTaskCompletionStatus.NON_RETRYABLE_EXCEPTION
 
-            if isinstance(e, httpx.HTTPStatusError):
-                if e.response.status_code == HTTPStatus.BAD_REQUEST:
-                    task_logger.exception(
-                        f"Non-retryable HTTPStatusError: "
-                        f"doc={document_id} "
-                        f"status={e.response.status_code}"
-                    )
-                completion_status = (
-                    OnyxCeleryTaskCompletionStatus.NON_RETRYABLE_EXCEPTION
-                )
-                break
-
-            task_logger.exception(
-                f"vespa_metadata_sync_task exceptioned: doc={document_id}"
-            )
-
-            completion_status = OnyxCeleryTaskCompletionStatus.RETRYABLE_EXCEPTION
-            if (
-                self.max_retries is not None
-                and self.request.retries >= self.max_retries
-            ):
-                completion_status = (
-                    OnyxCeleryTaskCompletionStatus.NON_RETRYABLE_EXCEPTION
-                )
-
-            # Exponential backoff from 2^4 to 2^6 ... i.e. 16, 32, 64
-            countdown = 2 ** (self.request.retries + 4)
-            self.retry(exc=e, countdown=countdown)  # this will raise a celery exception
-            break  # we won't hit this, but it looks weird not to have it
+        # Exponential backoff from 2^4 to 2^6 ... i.e. 16, 32, 64
+        countdown = 2 ** (self.request.retries + 4)
+        self.retry(exc=e, countdown=countdown)  # this will raise a celery exception
     finally:
         task_logger.info(
-            f"vespa_metadata_sync_task completed: status={completion_status.value} doc={document_id}"
+            f"document_index_metadata_sync_task completed: status={completion_status.value} doc={document_id}"
         )
 
     return completion_status == OnyxCeleryTaskCompletionStatus.SUCCEEDED

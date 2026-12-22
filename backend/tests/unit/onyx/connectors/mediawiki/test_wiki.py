@@ -5,18 +5,18 @@ import tempfile
 from collections.abc import Iterable
 
 import pytest
-import pywikibot  # type: ignore[import-untyped]
+import pywikibot.config
 from pytest_mock import MockFixture
 
 from onyx.connectors.mediawiki import wiki
-
-# Some of these tests are disabled for now due to flakiness with wikipedia as the backend
 
 pywikibot.config.base_dir = tempfile.TemporaryDirectory().name
 
 
 @pytest.fixture
-def site() -> pywikibot.Site:
+def site(
+    offline_wiki: None,  # noqa: ARG001
+) -> pywikibot.Site:  # ty: ignore[invalid-type-form]
     return pywikibot.Site("en", "wikipedia")
 
 
@@ -37,7 +37,10 @@ def test_pywikibot_timestamp_to_utc_datetime() -> None:
 
 class MockPage(pywikibot.Page):
     def __init__(
-        self, site: pywikibot.Site, title: str, _has_categories: bool = False
+        self,
+        site: pywikibot.Site,  # ty: ignore[invalid-type-form]
+        title: str,
+        _has_categories: bool = False,
     ) -> None:
         super().__init__(site, title)
         self._has_categories = _has_categories
@@ -67,9 +70,9 @@ class MockPage(pywikibot.Page):
 
     def categories(
         self,
-        with_sort_key: bool = False,
-        total: int | None = None,
-        content: bool = False,
+        with_sort_key: bool = False,  # noqa: ARG002
+        total: int | None = None,  # noqa: ARG002
+        content: bool = False,  # noqa: ARG002
     ) -> Iterable[pywikibot.Page]:
         if not self._has_categories:
             return []
@@ -85,8 +88,9 @@ class MockPage(pywikibot.Page):
         )
 
 
-@pytest.mark.skip(reason="Test disabled")
-def test_get_doc_from_page(site: pywikibot.Site) -> None:
+def test_get_doc_from_page(
+    site: pywikibot.Site,  # ty: ignore[invalid-type-form]
+) -> None:
     test_page = MockPage(site, "Test Page", _has_categories=True)
     doc = wiki.get_doc_from_page(test_page, site, wiki.DocumentSource.MEDIAWIKI)
     assert doc.source == wiki.DocumentSource.MEDIAWIKI
@@ -96,7 +100,7 @@ def test_get_doc_from_page(site: pywikibot.Site) -> None:
     )
     assert len(doc.sections) == 3
     for section, expected_section in zip(
-        doc.sections, test_page._sections_helper + [test_page.header]
+        doc.sections, test_page._sections_helper + [test_page.header], strict=True
     ):
         assert (
             section.text is not None
@@ -110,7 +114,7 @@ def test_get_doc_from_page(site: pywikibot.Site) -> None:
     assert doc.id == f"MEDIAWIKI_{test_page.pageid}_{test_page.full_url()}"
 
 
-@pytest.mark.skip(reason="Test disabled")
+@pytest.mark.usefixtures("offline_wiki")
 def test_mediawiki_connector_recurse_depth() -> None:
     """Test that the recurse_depth parameter is parsed correctly.
 
@@ -124,23 +128,20 @@ def test_mediawiki_connector_recurse_depth() -> None:
     categories: list[str] = []
     pages = ["Test Page"]
 
-    # Recurse depth less than -1 raises ValueError
     with pytest.raises(ValueError):
         recurse_depth = -2
         wiki.MediaWikiConnector(hostname, categories, pages, recurse_depth)
 
-    # Recurse depth of -1 gets parsed as `True`
     recurse_depth = -1
     connector = wiki.MediaWikiConnector(hostname, categories, pages, recurse_depth)
     assert connector.recurse_depth is True
 
-    # Recurse depth of 0 or greater gets parsed as an integer
     recurse_depth = 0
     connector = wiki.MediaWikiConnector(hostname, categories, pages, recurse_depth)
     assert connector.recurse_depth == recurse_depth
 
 
-@pytest.mark.skip(reason="Test disabled")
+@pytest.mark.usefixtures("offline_wiki")
 def test_load_from_state_calls_poll_source_with_nones(mocker: MockFixture) -> None:
     connector = wiki.MediaWikiConnector("wikipedia.org", [], [], 0, "test")
     poll_source = mocker.patch.object(connector, "poll_source")

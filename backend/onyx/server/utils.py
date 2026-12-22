@@ -1,15 +1,17 @@
 import base64
 import json
 import os
+from collections.abc import Callable, Coroutine
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
-from fastapi import HTTPException
-from fastapi import status
+from fastapi import HTTPException, Request, Response, status
+from fastapi.routing import APIRoute
+from starlette.types import Message
 
-from onyx.connectors.google_utils.shared_constants import (
-    DB_CREDENTIALS_AUTHENTICATION_METHOD,
-)
+from onyx.error_handling.error_codes import OnyxErrorCode
+from onyx.error_handling.exceptions import OnyxError
 
 
 class BasicAuthenticationError(HTTPException):
@@ -17,24 +19,26 @@ class BasicAuthenticationError(HTTPException):
         super().__init__(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
 
-class DateTimeEncoder(json.JSONEncoder):
-    """Custom JSON encoder that converts datetime objects to ISO format strings."""
+class OnyxJSONEncoder(json.JSONEncoder):
+    """Custom JSON encoder that converts datetime and UUID objects to strings."""
 
-    def default(self, obj: Any) -> Any:
+    def default(self, obj: Any) -> Any:  # ty: ignore[invalid-method-override]
         if isinstance(obj, datetime):
             return obj.isoformat()
+        if isinstance(obj, UUID):
+            return str(obj)
         return super().default(obj)
 
 
 def get_json_line(
-    json_dict: dict[str, Any], encoder: type[json.JSONEncoder] = DateTimeEncoder
+    json_dict: dict[str, Any], encoder: type[json.JSONEncoder] = OnyxJSONEncoder
 ) -> str:
     """
-    Convert a dictionary to a JSON string with datetime handling, and add a newline.
+    Convert a dictionary to a JSON string with custom type handling, and add a newline.
 
     Args:
         json_dict: The dictionary to be converted to JSON.
-        encoder: JSON encoder class to use, defaults to DateTimeEncoder.
+        encoder: JSON encoder class to use, defaults to OnyxJSONEncoder.
 
     Returns:
         A JSON string representation of the input dictionary with a newline character.
@@ -42,44 +46,53 @@ def get_json_line(
     return json.dumps(json_dict, cls=encoder) + "\n"
 
 
-def mask_string(sensitive_str: str) -> str:
-    return "****...**" + sensitive_str[-4:]
-
-
-MASK_CREDENTIALS_WHITELIST = {
-    DB_CREDENTIALS_AUTHENTICATION_METHOD,
-    "wiki_base",
-    "cloud_name",
-    "cloud_id",
-}
-
-
-def mask_credential_dict(credential_dict: dict[str, Any]) -> dict[str, str]:
-    masked_creds = {}
-    for key, val in credential_dict.items():
-        if isinstance(val, str):
-            # we want to pass the authentication_method field through so the frontend
-            # can disambiguate credentials created by different methods
-            if key in MASK_CREDENTIALS_WHITELIST:
-                masked_creds[key] = val
-            else:
-                masked_creds[key] = mask_string(val)
-            continue
-
-        if isinstance(val, int):
-            masked_creds[key] = "*****"
-            continue
-
-        raise ValueError(
-            f"Unable to mask credentials of type other than string or int, cannot process request."
-            f"Received type: {type(val)}"
-        )
-
-    return masked_creds
-
-
 def make_short_id() -> str:
     """Fast way to generate a random 8 character id ... useful for tagging data
     to trace it through a flow. This is definitely not guaranteed to be unique and is
     targeted at the stated use case."""
     return base64.b32encode(os.urandom(5)).decode("utf-8")[:8]  # 5 bytes → 8 chars
+
+
+async def read_bounded_body(request: Request, max_bytes: int) -> bytes:
+    """The request body. Refuses a body over ``max_bytes`` with
+    ``PAYLOAD_TOO_LARGE`` before it reads more than that."""
+    declared = request.headers.get("Content-Length", "")
+    if declared.isdigit() and int(declared) > max_bytes:
+        raise OnyxError(OnyxErrorCode.PAYLOAD_TOO_LARGE, "request body is too large")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > max_bytes:
+            raise OnyxError(
+                OnyxErrorCode.PAYLOAD_TOO_LARGE, "request body is too large"
+            )
+        body.extend(chunk)
+    return bytes(body)
+
+
+def bounded_body_route(max_bytes: int) -> type[APIRoute]:
+    """A route class that refuses a body over ``max_bytes`` before FastAPI
+    reads and parses it. A check of a parsed field is too late: the full body
+    is already in memory."""
+
+    class BoundedBodyRoute(APIRoute):
+        def get_route_handler(
+            self,
+        ) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+            handler = super().get_route_handler()
+
+            async def bounded_handler(request: Request) -> Response:
+                body = await read_bounded_body(request, max_bytes)
+                sent = False
+
+                async def receive() -> Message:
+                    nonlocal sent
+                    if sent:
+                        return {"type": "http.disconnect"}
+                    sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+
+                return await handler(Request(request.scope, receive=receive))
+
+            return bounded_handler
+
+    return BoundedBodyRoute

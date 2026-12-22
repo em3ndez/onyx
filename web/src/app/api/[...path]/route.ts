@@ -1,8 +1,16 @@
-import { INTERNAL_URL } from "@/lib/constants";
+import { isFixtureRoute } from "@/lib/dev/fixtureIds";
+import {
+  INTERNAL_URL,
+  SERVER_SIDE_ONLY__AUTH_COOKIE_NAME,
+} from "@/lib/constants";
 import { NextRequest, NextResponse } from "next/server";
 
-/* NextJS is annoying and makes use use a separate function for 
-each request type >:( */
+const UNFORWARDED_REQUEST_HEADERS = [
+  "expect",
+  "keep-alive",
+  "transfer-encoding",
+  "upgrade",
+];
 
 export async function GET(
   request: NextRequest,
@@ -63,8 +71,6 @@ export async function OPTIONS(
 async function handleRequest(request: NextRequest, path: string[]) {
   if (
     process.env.NODE_ENV !== "development" &&
-    // NOTE: Set this environment variable to 'true' for preview environments
-    // Where you want finer-grained control over API access
     process.env.OVERRIDE_API_PRODUCTION !== "true"
   ) {
     return NextResponse.json(
@@ -76,44 +82,93 @@ async function handleRequest(request: NextRequest, path: string[]) {
     );
   }
 
+  if (process.env.NODE_ENV === "development" && isFixtureRoute(path)) {
+    if (path.join("/") === "chat/file/dev-file-4" && request.method === "GET")
+      return NextResponse.redirect(new URL("/logo-dark.png", request.url));
+    const { fixtureResponse } = await import("@/lib/dev/fixtureRoutes");
+    return fixtureResponse(
+      "/api/" + path.join("/") + request.nextUrl.search,
+      request.method
+    );
+  }
+
   try {
     const backendUrl = new URL(`${INTERNAL_URL}/${path.join("/")}`);
 
-    // Get the URL parameters from the request
     const urlParams = new URLSearchParams(request.url.split("?")[1]);
 
-    // Append the URL parameters to the backend URL
     urlParams.forEach((value, key) => {
       backendUrl.searchParams.append(key, value);
     });
 
+    // Build headers, optionally injecting debug auth cookie
+    const headers = new Headers(request.headers);
+    for (const name of UNFORWARDED_REQUEST_HEADERS) {
+      headers.delete(name);
+    }
+    if (
+      process.env.DEBUG_AUTH_COOKIE &&
+      process.env.NODE_ENV === "development"
+    ) {
+      // Inject the debug auth cookie for local development against remote backend
+      // Get from cloud site: DevTools → Application → Cookies → <AUTH_COOKIE_NAME, default: fastapiusersauth>
+      const existingCookies = headers.get("cookie") || "";
+      const debugCookie = `${SERVER_SIDE_ONLY__AUTH_COOKIE_NAME}=${process.env.DEBUG_AUTH_COOKIE}`;
+      headers.set(
+        "cookie",
+        existingCookies ? `${existingCookies}; ${debugCookie}` : debugCookie
+      );
+    }
+
     const response = await fetch(backendUrl, {
       method: request.method,
-      headers: request.headers,
+      headers: headers,
       body: request.body,
       signal: request.signal,
-      // @ts-ignore
+      redirect: "manual",
+      // @ts-expect-error -- RequestInit lacks `duplex`; Node fetch needs it to stream the request body.
       duplex: "half",
     });
 
-    // Check if the response is a stream
+    const setCookies =
+      // @ts-ignore - undici provides getSetCookie in Node.
+      response.headers.getSetCookie?.() ??
+      (response.headers.get("set-cookie")
+        ? [response.headers.get("set-cookie")]
+        : []);
+
+    const responseHeaders = new Headers(response.headers);
+    responseHeaders.delete("set-cookie");
+
     if (
       response.headers.get("Transfer-Encoding") === "chunked" ||
       response.headers.get("Content-Type")?.includes("stream")
     ) {
-      // If it's a stream, create a TransformStream to pass the data through
-      const { readable, writable } = new TransformStream();
-      response.body?.pipeTo(writable);
+      responseHeaders.set("Cache-Control", "no-cache, no-transform");
+      responseHeaders.set("X-Accel-Buffering", "no");
+      responseHeaders.delete("content-length");
 
-      return new NextResponse(readable, {
+      const proxyResponse = new NextResponse(response.body, {
         status: response.status,
-        headers: response.headers,
+        headers: responseHeaders,
       });
+      for (const cookie of setCookies) {
+        if (cookie) {
+          proxyResponse.headers.append("set-cookie", cookie);
+        }
+      }
+      return proxyResponse;
     } else {
-      return new NextResponse(response.body, {
+      const proxyResponse = new NextResponse(response.body, {
         status: response.status,
-        headers: response.headers,
+        headers: responseHeaders,
       });
+      for (const cookie of setCookies) {
+        if (cookie) {
+          proxyResponse.headers.append("set-cookie", cookie);
+        }
+      }
+      return proxyResponse;
     }
   } catch (error: unknown) {
     console.error("Proxy error:", error);

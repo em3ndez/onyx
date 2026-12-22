@@ -1,29 +1,19 @@
 "use client";
 
-import { useContext, useState } from "react";
-import { Modal } from "@/components/Modal";
-import Button from "@/refresh-components/buttons/Button";
-import { SourceIcon } from "@/components/SourceIcon";
-import { ValidSources } from "@/lib/types";
-import { SettingsContext } from "@/components/settings/SettingsProvider";
-import { getSourceMetadata } from "@/lib/sources";
-import { useRouter } from "next/navigation";
-import { useFederatedOAuthStatus } from "@/lib/hooks/useFederatedOAuthStatus";
-import Text from "@/refresh-components/texts/Text";
-
-export interface FederatedConnectorOAuthStatus {
-  federated_connector_id: number;
-  source: string;
-  name: string;
-  has_oauth_token: boolean;
-  oauth_token_expires_at?: string;
-  authorize_url?: string;
-}
+import { useState } from "react";
+import { getSourceMetadata } from "@/lib/connectors/utils";
+import { useTranslations } from "next-intl";
+import { Card, Modal } from "@opal/components";
+import { Button } from "@opal/components";
+import { ValidSources } from "@/lib/connectors/types/source";
+import { useSettings } from "@/lib/settings/hooks";
+import useFederatedOAuthStatus from "@/hooks/useFederatedOAuthStatus";
+import { SvgLink } from "@opal/icons";
+import { ContentAction, Section } from "@opal/layouts";
 
 const MAX_SKIP_COUNT = 2;
 
 function useFederatedOauthModal() {
-  // Check localStorage for previous skip preference and count
   const [oAuthModalState, setOAuthModalState] = useState<{
     hidden: boolean;
     skipCount: number;
@@ -33,7 +23,6 @@ function useFederatedOauthModal() {
       if (skipData) {
         try {
           const parsed = JSON.parse(skipData);
-          // Check if we're still within the hide duration (1 hour)
           const now = Date.now();
           const hideUntil = parsed.hideUntil || 0;
           const isWithinHideDuration = now < hideUntil;
@@ -54,16 +43,26 @@ function useFederatedOauthModal() {
     if (typeof window !== "undefined") {
       const newSkipCount = oAuthModalState.skipCount + 1;
 
-      // If we've reached the max skip count, show the "No problem!" modal first
       if (newSkipCount >= MAX_SKIP_COUNT) {
-        // Don't hide immediately - let the "No problem!" modal show
+        // Permanently hide the modal after max skips
+        const skipData = {
+          skipCount: newSkipCount,
+          hideUntil: 0,
+          permanentlyHidden: true,
+        };
+
+        localStorage.setItem(
+          "federatedOAuthModalSkipData",
+          JSON.stringify(skipData)
+        );
+
         setOAuthModalState({
-          hidden: false,
+          hidden: true,
           skipCount: newSkipCount,
         });
       } else {
-        // For first skip, hide after a delay to show "No problem!" modal
-        const oneHourFromNow = Date.now() + 60 * 60 * 1000; // 1 hour in milliseconds
+        // Hide for 1 hour after first skip
+        const oneHourFromNow = Date.now() + 60 * 60 * 1000;
 
         const skipData = {
           skipCount: newSkipCount,
@@ -84,50 +83,20 @@ function useFederatedOauthModal() {
     }
   };
 
-  // Handle the final dismissal of the "No problem!" modal
-  const handleOAuthModalFinalDismiss = () => {
-    if (typeof window !== "undefined") {
-      const oneHourFromNow = Date.now() + 60 * 60 * 1000; // 1 hour in milliseconds
-
-      const skipData = {
-        skipCount: oAuthModalState.skipCount,
-        hideUntil: oneHourFromNow,
-        permanentlyHidden: false,
-      };
-
-      localStorage.setItem(
-        "federatedOAuthModalSkipData",
-        JSON.stringify(skipData)
-      );
-
-      setOAuthModalState({
-        hidden: true,
-        skipCount: oAuthModalState.skipCount,
-      });
-    }
-  };
-
   return {
     oAuthModalState,
     handleOAuthModalSkip,
-    handleOAuthModalFinalDismiss,
   };
 }
 
-export function FederatedOAuthModal() {
-  const settings = useContext(SettingsContext);
-  const router = useRouter();
+export default function FederatedOAuthModal() {
+  const t = useTranslations("chat.federatedOAuth");
+  const { appName: applicationName } = useSettings();
 
   const {
-    oAuthModalState: { skipCount, hidden },
+    oAuthModalState: { hidden },
     handleOAuthModalSkip,
-    handleOAuthModalFinalDismiss,
   } = useFederatedOauthModal();
-
-  const onSkip =
-    skipCount >= MAX_SKIP_COUNT
-      ? handleOAuthModalFinalDismiss
-      : handleOAuthModalSkip;
 
   const { connectors: federatedConnectors, hasUnauthenticatedConnectors } =
     useFederatedOAuthStatus();
@@ -138,89 +107,53 @@ export function FederatedOAuthModal() {
     return null;
   }
 
-  const handleAuthorize = (authorizeUrl: string) => {
-    // Redirect to OAuth URL in the same window
-    router.push(authorizeUrl);
-  };
-
-  const applicationName =
-    settings?.enterpriseSettings?.application_name || "Onyx";
-
-  if (skipCount >= MAX_SKIP_COUNT) {
-    return (
-      <Modal
-        onOutsideClick={() => {}}
-        hideCloseButton={true}
-        width="w-full max-w-xl"
-      >
-        <div className="space-y-4 mt-4">
-          <div className="text-center">
-            <Text headingH3>Heads Up!</Text>
-            <Text>
-              You can always connect your apps later by going to the{" "}
-              <strong>User Settings</strong> menu (click your profile icon) and
-              selecting <strong>Connectors</strong>.
-            </Text>
-          </div>
-
-          <div className="flex justify-center pt-2">
-            <Button onClick={onSkip}>Got it</Button>
-          </div>
-        </div>
-      </Modal>
-    );
-  }
-
   return (
-    <Modal hideCloseButton={true} width="w-full max-w-xl">
-      <div className="space-y-4 mt-4">
-        <Text>
-          Improve answer quality by letting {applicationName} search all your
-          connected data.
-        </Text>
-
-        <div className="space-y-3">
+    <Modal open>
+      <Modal.Content width="sm" height="sm">
+        <Modal.Header
+          icon={SvgLink}
+          title={t("header.title")}
+          description={t("header.description", { appName: applicationName })}
+        />
+        <Modal.Body>
           {needsAuth.map((connector) => {
             const sourceMetadata = getSourceMetadata(
               connector.source as ValidSources
             );
 
             return (
-              <div
+              <Card
+                border="solid"
                 key={connector.federated_connector_id}
-                className="flex items-center justify-between p-3 rounded-lg border border-border"
+                rounding={4}
               >
-                <div className="flex items-center gap-3">
-                  <SourceIcon
-                    sourceType={sourceMetadata.internalName}
-                    iconSize={20}
-                  />
-                  <span className="font-medium">
-                    {sourceMetadata.displayName}
-                  </span>
-                </div>
-                <Button
-                  onClick={() => {
-                    if (connector.authorize_url) {
-                      handleAuthorize(connector.authorize_url);
+                <Section alignItems="start" height="fit">
+                  <ContentAction
+                    font="main-content-emphasis"
+                    icon={sourceMetadata.icon}
+                    title={sourceMetadata.displayName}
+                    description={sourceMetadata.category}
+                    rightChildren={
+                      <Button
+                        prominence="secondary"
+                        target="_blank"
+                        href={connector.authorize_url}
+                      >
+                        {t("connectButton.label")}
+                      </Button>
                     }
-                  }}
-                  disabled={!connector.authorize_url}
-                >
-                  Connect
-                </Button>
-              </div>
+                  />
+                </Section>
+              </Card>
             );
           })}
-        </div>
-
-        {/* Add visual separation and center modal actions */}
-        <div className="pt-4 mt-2">
-          <div className="flex justify-center gap-3">
-            <Button onClick={onSkip}>Skip for now</Button>
-          </div>
-        </div>
-      </div>
+        </Modal.Body>
+        <Modal.Footer>
+          <Button onClick={handleOAuthModalSkip}>
+            {t("skipButton.label")}
+          </Button>
+        </Modal.Footer>
+      </Modal.Content>
     </Modal>
   );
 }

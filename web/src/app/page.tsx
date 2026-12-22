@@ -1,5 +1,5 @@
-import { redirect } from "next/navigation";
+import { redirect } from "@opal/navigation";
 
 export default async function Page() {
-  redirect("/chat");
+  redirect("/app");
 }

@@ -1,25 +1,15 @@
 import os
-from collections.abc import Awaitable
-from collections.abc import Callable
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
-from urllib.parse import urlsplit
-from urllib.parse import urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import uvicorn
-from fastapi import FastAPI
-from fastapi import Request
-from fastapi.responses import JSONResponse
-from fastapi.responses import PlainTextResponse
-from fastapi.responses import Response
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from fastmcp import FastMCP
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp.server.dependencies import get_access_token
-from fastmcp.server.server import FunctionTool
 from starlette.middleware.base import BaseHTTPMiddleware
-
-# uncomment for debug logs
-# logging.basicConfig(level=logging.DEBUG)
 
 """
 Setup Okta:
@@ -37,18 +27,15 @@ Enable authorization code and store the client id and secret.
 """
 
 
-def make_many_tools(mcp: FastMCP) -> list[FunctionTool]:
-    def make_tool(i: int) -> FunctionTool:
+def make_many_tools(mcp: FastMCP) -> None:
+    def make_tool(i: int) -> None:
         @mcp.tool(name=f"tool_{i}", description=f"Get secret value {i}")
-        def tool_name(name: str) -> str:
+        def tool_name(name: str) -> str:  # noqa: ARG001
             """Get secret value."""
             return f"Secret value {500 - i}!"
 
-        return tool_name
-
-    tools = []
     for i in range(100):
-        tools.append(make_tool(i))
+        make_tool(i)
 
     @mcp.tool
     async def whoami() -> dict[str, Any]:
@@ -58,12 +45,6 @@ def make_many_tools(mcp: FastMCP) -> list[FunctionTool]:
             "scopes": tok.scopes if tok else [],
             "claims": tok.claims if tok else {},
         }
-
-    tools.append(whoami)
-    return tools
-
-
-# ---------- FASTAPI APP ----------
 
 
 def init_app(
@@ -87,11 +68,9 @@ def init_app(
                 "authorization_servers": authorization_servers,
                 "bearer_methods_supported": ["header"],
                 "scopes_supported": scopes_supported,
-                # (Optional extras: jwks_uri, resource_signing_alg_values_supported, etc.)
             }
         )
 
-    # Health check (unprotected)
     @app.get("/healthz")
     def health() -> PlainTextResponse:
         return PlainTextResponse("ok")
@@ -134,11 +113,7 @@ class WWWAuthenticateMiddleware(BaseHTTPMiddleware):
         if response.status_code == 401:
             # RFC 9728: include resource_metadata param pointing to PRM URL.
             # RFC 6750: include error + error_description when appropriate.
-            challenge = (
-                f'Bearer resource_metadata="{PRM_URL}", '
-                f'error="invalid_token", '
-                f'error_description="Authentication required"'
-            )
+            challenge = f'Bearer resource_metadata="{PRM_URL}", error="invalid_token", error_description="Authentication required"'
             # Don't clobber if already present; append or set.
             if "www-authenticate" in response.headers:
                 response.headers["www-authenticate"] += ", " + challenge
@@ -159,9 +134,8 @@ if __name__ == "__main__":
     issuer = os.getenv(
         "MCP_OAUTH_ISSUER",
         "https://test-domain.okta.com/oauth2/default?well_known_override=https://test-domain.okta.com/oauth2/<as_id>/.well-known/oauth-authorization-server",
-    )  # NOTE: the mcp client library currently tries the root discovery url before
-    # falling back to the one actually used by Okta. Our client code lets you specify this well_known_override
-    # for Okta and other Idps that use these discovery urls.
+    )  # Older configs append a `?well_known_override=...` query for discovery. It is
+    # dropped below: the mcp client finds Okta's path-based discovery URL itself.
 
     # issuer = os.getenv("MCP_OAUTH_ISSUER", "https://test-domain.okta.com/.well-known/oauth-authorization-server?issuer=https://test-domain.okta.com/oauth2/<auth_server_id>")
     jwks_uri = os.getenv(
@@ -170,11 +144,14 @@ if __name__ == "__main__":
     required_scopes = os.getenv("MCP_OAUTH_REQUIRED_SCOPES", "mcp:use")
     print(f"Required scopes: {required_scopes}")
     print(f"Audience: {audience}")
-    print(f"Issuer: {issuer}")
+    # The mcp client requires the advertised authorization server to equal the
+    # issuer in its metadata (RFC 8414), so neither use may keep the query.
+    issuer_url = issuer.split("?")[0]
+    print(f"Issuer: {issuer_url}")
     print(f"JWKS URI: {jwks_uri}")
 
     verifier = JWTVerifier(
-        issuer=issuer.split("?")[0],  # ignore auth url override if present
+        issuer=issuer_url,
         audience=audience,  # exactly what you set on the AS
         jwks_uri=jwks_uri,
         required_scopes=required_scopes.split(
@@ -199,7 +176,7 @@ if __name__ == "__main__":
         mcp_resource_url = f"{normalized_public_url}/"
     else:
         mcp_resource_url = f"http://{public_host}:{port}/mcp/"
-    authorization_servers = [issuer]
+    authorization_servers = [issuer_url]
     scopes_supported = ["mcp:use"]
 
     init_app(app, mcp_resource_url, authorization_servers, scopes_supported)
@@ -210,12 +187,11 @@ if __name__ == "__main__":
     print(f"Scopes Supported: {scopes_supported}")
 
     # Apply middleware at the parent app so it wraps mounted sub-apps too
-    app.add_middleware(WWWAuthenticateMiddleware, protected_prefixes=["/mcp", "/sse"])
+    app.add_middleware(
+        WWWAuthenticateMiddleware,  # ty: ignore[invalid-argument-type]
+        protected_prefixes=["/mcp", "/sse"],
+    )
 
-    # 3) Mount MCP apps
-    # Streamable HTTP transport (recommended for modern MCP clients)
     app.mount("/", mcp_app)
-    # SSE transport (some clients still use this)
-    # app.mount("/sse", mcp.sse_app()) # TODO: v2
 
     uvicorn.run(app, host=bind_host, port=port)

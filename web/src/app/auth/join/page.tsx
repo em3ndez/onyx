@@ -1,20 +1,17 @@
-import { HealthCheckBanner } from "@/components/health/healthcheck";
+import { redirect } from "@opal/navigation";
 import { User } from "@/lib/types";
-import {
-  getCurrentUserSS,
-  getAuthTypeMetadataSS,
-  AuthTypeMetadata,
-  getAuthUrlSS,
-} from "@/lib/userSS";
-import { redirect } from "next/navigation";
-import EmailPasswordForm from "../login/EmailPasswordForm";
-import SignInButton from "@/app/auth/login/SignInButton";
+import { getCurrentUserSS } from "@/lib/users/svcSS";
+import { getAuthTypeMetadataSS, getAuthUrlSS } from "@/lib/auth/svcSS";
+import { AuthTypeMetadata } from "@/lib/auth/types";
+import { EmailPasswordForm, SignInButton } from "@/lib/auth/components";
 import AuthFlowContainer from "@/components/auth/AuthFlowContainer";
 import AuthErrorDisplay from "@/components/auth/AuthErrorDisplay";
+import { getTranslations } from "next-intl/server";
 
 const Page = async (props: {
   searchParams?: Promise<{ [key: string]: string | string[] | undefined }>;
 }) => {
+  const t = await getTranslations("auth");
   const searchParams = await props.searchParams;
   const nextUrl = Array.isArray(searchParams?.next)
     ? searchParams?.next[0]
@@ -42,57 +39,50 @@ const Page = async (props: {
     console.log(`Some fetch failed for the login page - ${e}`);
   }
 
-  // simply take the user to the home page if Auth is disabled
-  if (authTypeMetadata?.authType === "disabled") {
-    return redirect("/chat");
-  }
-
-  // if user is already logged in, take them to the main app page
   if (currentUser && currentUser.is_active && !currentUser.is_anonymous_user) {
     if (!authTypeMetadata?.requiresVerification || currentUser.is_verified) {
-      return redirect("/chat");
+      return redirect("/app");
     }
     return redirect("/auth/waiting-on-verification");
   }
-  const cloud = authTypeMetadata?.authType === "cloud";
+  const cloud = authTypeMetadata?.multiTenant === true;
 
-  // only enable this page if basic login is enabled
-  if (authTypeMetadata?.authType !== "basic" && !cloud) {
-    return redirect("/chat");
+  if (authTypeMetadata?.multiTenant !== false && !cloud) {
+    return redirect("/app");
   }
 
   let authUrl: string | null = null;
   if (cloud && authTypeMetadata) {
-    authUrl = await getAuthUrlSS(authTypeMetadata.authType, null);
+    authUrl = await getAuthUrlSS(authTypeMetadata.multiTenant, null);
   }
   const emailDomain = defaultEmail?.split("@")[1];
 
   return (
     <AuthFlowContainer authState="join">
-      <HealthCheckBanner />
       <AuthErrorDisplay searchParams={searchParams} />
 
       <>
         <div className="absolute top-10x w-full"></div>
         <div className="flex w-full flex-col justify-center">
           <h2 className="text-center text-xl text-strong font-bold">
-            Re-authenticate to join team
+            {t("join.heading.title")}
           </h2>
 
           {cloud && authUrl && (
             <div className="w-full justify-center">
-              <SignInButton authorizeUrl={authUrl} authType="cloud" />
+              <SignInButton authorizeUrl={authUrl} />
               <div className="flex items-center w-full my-4">
-                <div className="flex-grow border-t border-background-300"></div>
-                <span className="px-4 text-text-500">or</span>
-                <div className="flex-grow border-t border-background-300"></div>
+                <div className="grow border-t border-background-300"></div>
+                <span className="px-4 text-text-500">
+                  {t("join.orDivider.text")}
+                </span>
+                <div className="grow border-t border-background-300"></div>
               </div>
             </div>
           )}
 
           <EmailPasswordForm
-            isSignup
-            isJoin
+            label="join"
             shouldVerify={authTypeMetadata?.requiresVerification}
             nextUrl={nextUrl}
             defaultEmail={defaultEmail}

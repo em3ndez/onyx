@@ -1,5 +1,6 @@
 "use client";
 
+import { Section } from "@opal/layouts";
 import {
   ArrayHelpers,
   ErrorMessage,
@@ -9,43 +10,30 @@ import {
   useField,
   useFormikContext,
 } from "formik";
-import { FileUpload } from "@/components/admin/connectors/FileUpload";
 import * as Yup from "yup";
 import { FormBodyBuilder } from "./admin/connectors/types";
-import { StringOrNumberOption } from "@/components/Dropdown";
-import {
-  Select,
-  SelectItem,
-  SelectContent,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { InputSingleSelect, type TooltipSide } from "@opal/components";
 import { FiInfo, FiX } from "react-icons/fi";
+import { useTranslations } from "next-intl";
 import ReactMarkdown from "react-markdown";
 import { FaMarkdown } from "react-icons/fa";
-import { useState, useEffect, memo, JSX } from "react";
+import { useState, memo, JSX } from "react";
 import remarkGfm from "remark-gfm";
-import Checkbox from "@/refresh-components/inputs/Checkbox";
+import {
+  Button,
+  InputCheckbox,
+  InputDatePicker,
+  InputTextArea,
+  type InputTextAreaProps,
+  Text,
+  Tooltip,
+} from "@opal/components";
 
 import { transformLinkUri } from "@/lib/utils";
-import FileInput from "@/app/admin/connectors/[connector]/pages/ConnectorInput/FileInput";
-import { DatePicker } from "./ui/datePicker";
+import { cn } from "@opal/utils";
 import { RichTextSubtext } from "./RichTextSubtext";
-import {
-  TypedFile,
-  createTypedFile,
-  getFileTypeDefinitionForField,
-  FILE_TYPE_DEFINITIONS,
-} from "@/lib/connectors/fileTypes";
-import Text from "@/refresh-components/texts/Text";
-import CreateButton from "@/refresh-components/buttons/CreateButton";
 
-import SvgEye from "@/icons/eye";
-import SvgEyeClosed from "@/icons/eye-closed";
-import SimpleTooltip from "@/refresh-components/SimpleTooltip";
-import InputTextArea, {
-  InputTextAreaProps,
-} from "@/refresh-components/inputs/InputTextArea";
+import { SvgEye, SvgEyeClosed, SvgPlusCircle } from "@opal/icons";
 
 export function SectionHeader({
   children,
@@ -94,10 +82,8 @@ export function LabelWithTooltip({
 }
 
 export function SubLabel({ children }: { children: string | JSX.Element }) {
-  // Add whitespace-pre-wrap for multiline descriptions (when children is a string with newlines)
   const hasNewlines = typeof children === "string" && children.includes("\n");
 
-  // If children is a string, use RichTextSubtext to parse and render links
   if (typeof children === "string") {
     return (
       <span className="block text-sm text-text-03 mb-2">
@@ -140,7 +126,7 @@ export function ExplanationText({
       {text}
     </a>
   ) : (
-    <Text text03 secondaryBody>
+    <Text as="p" font="secondary-body" color="text-03">
       {text}
     </Text>
   );
@@ -148,9 +134,9 @@ export function ExplanationText({
 
 export function ToolTipDetails({ children }: { children: string }) {
   return (
-    <SimpleTooltip tooltip={children} side="top" align="center">
+    <Tooltip tooltip={children} side="top" align="center">
       <FiInfo size={12} />
-    </SimpleTooltip>
+    </Tooltip>
   );
 }
 
@@ -174,33 +160,40 @@ export const FieldLabel = ({
   label: string;
   removeLabel?: boolean;
   vertical?: boolean;
-}) => (
-  <>
-    <div
-      className={`flex ${
-        vertical ? "flex-col" : "flex-row"
-      } gap-x-2 items-start`}
-    >
-      <div className="flex gap-x-2 items-center">
-        {!removeLabel && <Label small={false}>{label}</Label>}
-        {optional ? <span>(optional) </span> : ""}
-        {tooltip && <ToolTipDetails>{tooltip}</ToolTipDetails>}
+}) => {
+  const t = useTranslations("common.field");
+  return (
+    <>
+      <div
+        className={`flex ${
+          vertical ? "flex-col" : "flex-row"
+        } gap-x-2 items-start`}
+      >
+        <div className="flex gap-x-2 items-center">
+          {!removeLabel && (
+            <Label small={false} htmlFor={name}>
+              {label}
+            </Label>
+          )}
+          {optional ? <span>{t("optionalIndicator.text")} </span> : ""}
+          {tooltip && <ToolTipDetails>{tooltip}</ToolTipDetails>}
+        </div>
+        {error ? (
+          <ManualErrorMessage>{error}</ManualErrorMessage>
+        ) : (
+          !hideError && (
+            <ErrorMessage
+              name={name}
+              component="div"
+              className="text-action-danger-05 my-auto text-sm"
+            />
+          )
+        )}
       </div>
-      {error ? (
-        <ManualErrorMessage>{error}</ManualErrorMessage>
-      ) : (
-        !hideError && (
-          <ErrorMessage
-            name={name}
-            component="div"
-            className="text-action-danger-05 my-auto text-sm"
-          />
-        )
-      )}
-    </div>
-    {subtext && <SubLabel>{subtext}</SubLabel>}
-  </>
-);
+      {subtext && <SubLabel>{subtext}</SubLabel>}
+    </>
+  );
+};
 
 export function TextFormField({
   name,
@@ -212,7 +205,7 @@ export function TextFormField({
   includeRevert,
   isTextArea = false,
   disabled = false,
-  autoCompleteDisabled = true,
+  autoCompleteEnabled = false,
   error,
   defaultHeight,
   isCode = false,
@@ -241,7 +234,7 @@ export function TextFormField({
   type?: string;
   isTextArea?: boolean;
   disabled?: boolean;
-  autoCompleteDisabled?: boolean;
+  autoCompleteEnabled?: boolean;
   error?: string;
   defaultHeight?: string;
   isCode?: boolean;
@@ -259,6 +252,7 @@ export function TextFormField({
   className?: string;
   showPasswordToggle?: boolean;
 }) {
+  const t = useTranslations("common.field");
   let heightString = defaultHeight || "";
   if (isTextArea && !heightString) {
     heightString = "h-28";
@@ -340,7 +334,7 @@ export function TextFormField({
             placeholder:font-description
             placeholder:${sizeClass.placeholder}
             caret-accent
-            focus-visible:outline-none
+            focus-visible:outline-hidden
             focus-visible:ring-1
             focus-visible:ring-lighter-agent
             focus-visible:ring-offset-1
@@ -358,17 +352,21 @@ export function TextFormField({
             ${isCode ? "font-mono" : ""}
             ${className}
             bg-background-neutral-00
-            ${isPasswordField && showPasswordToggle ? "pr-10" : ""}
+            ${isPasswordField && showPasswordToggle ? "pe-10" : ""}
           `}
           disabled={disabled}
           placeholder={placeholder}
-          autoComplete={autoCompleteDisabled ? "off" : undefined}
+          autoComplete={autoCompleteEnabled ? undefined : "off"}
         />
         {!isTextArea && isPasswordField && showPasswordToggle && (
           <button
             type="button"
-            aria-label={isPasswordVisible ? "Hide password" : "Show password"}
-            className="absolute right-3 top-1/2 -translate-y-1/2 stroke-text-02 hover:stroke-text-03 mt-0.5"
+            aria-label={
+              isPasswordVisible
+                ? t("passwordToggle.hideAriaLabel")
+                : t("passwordToggle.showAriaLabel")
+            }
+            className="absolute end-3 top-1/2 -translate-y-1/2 stroke-text-02 hover:stroke-text-03 mt-0.5"
             onClick={() => setIsPasswordVisible((v) => !v)}
             tabIndex={0}
           >
@@ -383,155 +381,6 @@ export function TextFormField({
 
       {explanationText && (
         <ExplanationText link={explanationLink} text={explanationText} />
-      )}
-    </div>
-  );
-}
-
-export function FileUploadFormField({
-  name,
-  label,
-  subtext,
-}: {
-  name: string;
-  label: string;
-  subtext?: string | JSX.Element;
-}) {
-  // We create a *temporary* field inside of `Formik` to throw the `File` object into.
-  // The actual *contents* of the file will be thrown into the field called `name`.
-  const fileName = `temporary.filename-${name}`;
-  const [fileField] = useField<File>(fileName);
-  const [, , contentsHelper] = useField<string>(name);
-
-  useEffect(() => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      contentsHelper.setValue(e.target?.result as string);
-    };
-    if (fileField.value instanceof File) {
-      reader.readAsText(fileField.value);
-    }
-  }, [contentsHelper, fileField.value]);
-
-  return (
-    <div className="w-full">
-      <FieldLabel name={name} label={label} subtext={subtext} />
-      <FileInput name={fileName} multiple={false} hideError />
-    </div>
-  );
-}
-
-export function TypedFileUploadFormField({
-  name,
-  label,
-  subtext,
-}: {
-  name: string;
-  label: string;
-  subtext?: string | JSX.Element;
-}) {
-  const [field, , helpers] = useField<TypedFile | null>(name);
-  const [customError, setCustomError] = useState<string>("");
-  const [isValidating, setIsValidating] = useState(false);
-  const [description, setDescription] = useState<string>("");
-
-  useEffect(() => {
-    const typeDefinitionKey = getFileTypeDefinitionForField(name);
-    if (typeDefinitionKey) {
-      setDescription(
-        FILE_TYPE_DEFINITIONS[typeDefinitionKey].description || ""
-      );
-    }
-  }, [name]);
-
-  useEffect(() => {
-    const validateFile = async () => {
-      if (!field.value) {
-        setIsValidating(false);
-        return;
-      }
-
-      setIsValidating(true);
-
-      try {
-        const validation = await field.value.validate();
-        if (validation?.isValid) {
-          setCustomError("");
-        } else {
-          setCustomError(validation?.errors.join(", ") || "Unknown error");
-          helpers.setValue(null);
-        }
-      } catch (error) {
-        setCustomError(
-          error instanceof Error ? error.message : "Validation error"
-        );
-        helpers.setValue(null);
-      } finally {
-        setIsValidating(false);
-      }
-    };
-
-    validateFile();
-  }, [field.value, helpers]);
-
-  const handleFileSelection = async (files: File[]) => {
-    if (files.length === 0) {
-      helpers.setValue(null);
-      setCustomError("");
-      return;
-    }
-
-    const file = files[0];
-    if (!file) {
-      setCustomError("File selection error");
-      return;
-    }
-
-    const typeDefinitionKey = getFileTypeDefinitionForField(name);
-
-    if (!typeDefinitionKey) {
-      setCustomError(`No file type definition found for field: ${name}`);
-      return;
-    }
-
-    try {
-      const typedFile = createTypedFile(file, name, typeDefinitionKey);
-      helpers.setValue(typedFile);
-      setCustomError("");
-    } catch (error) {
-      setCustomError(error instanceof Error ? error.message : "Unknown error");
-      helpers.setValue(null);
-    } finally {
-      setIsValidating(false);
-    }
-  };
-
-  return (
-    <div className="w-full">
-      <FieldLabel name={name} label={label} subtext={subtext} />
-      {description && (
-        <div className="text-sm text-text-03 mb-2">{description}</div>
-      )}
-      <FileUpload
-        selectedFiles={field.value ? [field.value.file] : []}
-        setSelectedFiles={handleFileSelection}
-        multiple={false}
-      />
-      {/* Validation feedback */}
-      {isValidating && (
-        <div className="text-status-info-05 text-sm mt-1">
-          Validating file...
-        </div>
-      )}
-
-      {customError ? (
-        <div className="text-action-danger-05 text-sm mt-1">{customError}</div>
-      ) : (
-        <ErrorMessage
-          name={name}
-          component="div"
-          className="text-action-danger-05 text-sm mt-1"
-        />
       )}
     </div>
   );
@@ -599,7 +448,7 @@ export function MultiSelectField({
               value={option.value}
               checked={selectedOptions.includes(option.value)}
               onChange={() => handleCheckboxChange(option.value)}
-              className="mr-2"
+              className="me-2"
             />
             {option.label}
           </label>
@@ -619,8 +468,9 @@ export const MarkdownFormField = ({
   name,
   label,
   error,
-  placeholder = "Enter your markdown here...",
+  placeholder,
 }: MarkdownPreviewProps) => {
+  const t = useTranslations("common.field");
   const [field] = useField(name);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
 
@@ -635,14 +485,16 @@ export const MarkdownFormField = ({
         <div className="flex items-center justify-between px-4 py-2 bg-background-neutral-02 rounded-t-md">
           <div className="flex items-center space-x-2">
             <FaMarkdown className="text-text-03" />
-            <span className="text-sm font-semibold text-text-04">Markdown</span>
+            <span className="text-sm font-semibold text-text-04">
+              {t("markdown.editorLabel")}
+            </span>
           </div>
           <button
             type="button"
             onClick={togglePreview}
-            className="text-sm font-semibold text-text-04 hover:text-text-05 focus:outline-none"
+            className="text-sm font-semibold text-text-04 hover:text-text-05 focus:outline-hidden"
           >
-            {isPreviewOpen ? "Write" : "Preview"}
+            {isPreviewOpen ? t("markdown.writeTab") : t("markdown.previewTab")}
           </button>
         </div>
         {isPreviewOpen ? (
@@ -660,7 +512,7 @@ export const MarkdownFormField = ({
             <textarea
               {...field}
               rows={2}
-              placeholder={placeholder}
+              placeholder={placeholder ?? t("markdown.placeholder")}
               className={`w-full p-2 border border-border-02 rounded-md`}
             />
           </div>
@@ -690,6 +542,7 @@ interface BooleanFormFieldProps {
   optional?: boolean;
   tooltip?: string;
   disabledTooltip?: string;
+  disabledTooltipSide?: TooltipSide;
   onChange?: (checked: boolean) => void;
 }
 
@@ -704,55 +557,82 @@ export const BooleanFormField = memo(function BooleanFormField({
   disabled,
   tooltip,
   disabledTooltip,
+  disabledTooltipSide,
   onChange,
 }: BooleanFormFieldProps) {
-  // Generate a stable, valid id from the field name for label association
+  const t = useTranslations("common.field");
   const checkboxId = `checkbox-${name.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
 
   return (
     <div>
-      <div className="flex items-center text-sm">
-        <FastField name={name} type="checkbox">
-          {({ field, form }: any) => (
-            <SimpleTooltip
-              // This may seem confusing, but we only want to show the `disabledTooltip` if and only if the `BooleanFormField` is disabled.
-              // If it disabled, then we "enable" the showing of the tooltip. Thus, `disabled={!disabled}` is not a mistake.
-              disabled={!disabled}
-              tooltip={disabledTooltip}
+      <FastField
+        name={name}
+        type="checkbox"
+        disabled={disabled}
+        shouldUpdate={(next: any, prev: any) =>
+          next.disabled !== prev.disabled ||
+          next.formik.values !== prev.formik.values
+        }
+      >
+        {({ field, form }: any) => {
+          const toggle = () => {
+            if (!disabled) {
+              const newValue = !field.value;
+              form.setFieldValue(name, newValue);
+              if (onChange) onChange(newValue);
+            }
+          };
+
+          return (
+            <Tooltip
+              tooltip={disabled ? disabledTooltip : undefined}
+              side={disabledTooltipSide}
             >
-              <Checkbox
-                aria-label={`${label.toLowerCase().replace(" ", "-")}-checkbox`}
-                id={checkboxId}
-                className={`
-                     ${disabled ? "opacity-50" : ""}
-                     ${removeIndent ? "mr-2" : "mx-3"}`}
-                checked={Boolean(field.value)}
-                onCheckedChange={(checked) => {
-                  if (!disabled) form.setFieldValue(name, checked === true);
-                  if (onChange) onChange(checked === true);
-                }}
-              />
-            </SimpleTooltip>
-          )}
-        </FastField>
-        {!noLabel && (
-          <div>
-            <div className="flex items-center gap-x-2">
-              <Label
-                htmlFor={checkboxId}
-                small={small}
-                className="cursor-pointer"
-              >{`${label}${optional ? " (Optional)" : ""}`}</Label>
-              {tooltip && <ToolTipDetails>{tooltip}</ToolTipDetails>}
-            </div>
-            {subtext && (
-              <label htmlFor={checkboxId} className="cursor-pointer">
-                <SubLabel>{subtext}</SubLabel>
-              </label>
-            )}
-          </div>
-        )}
-      </div>
+              <Section flexDirection="row" width="fit" height="fit" gap={0}>
+                <div
+                  className={cn(
+                    disabled && "opacity-50",
+                    removeIndent ? "me-2" : "mx-3"
+                  )}
+                >
+                  <InputCheckbox
+                    aria-label={`${label
+                      .toLowerCase()
+                      .replace(" ", "-")}-checkbox`}
+                    id={checkboxId}
+                    checked={Boolean(field.value)}
+                    onCheckedChange={(checked) => {
+                      if (!disabled) {
+                        form.setFieldValue(name, checked === true);
+                        if (onChange) onChange(checked === true);
+                      }
+                    }}
+                  />
+                </div>
+                {!noLabel && (
+                  // Pointer convenience only — the checkbox itself is
+                  // keyboard reachable.
+                  <div
+                    role="presentation"
+                    className={disabled ? "" : "cursor-pointer"}
+                    onClick={toggle}
+                  >
+                    <div className="flex items-center gap-x-2">
+                      <Label small={small}>
+                        {optional
+                          ? t("booleanField.optionalLabel", { label })
+                          : label}
+                      </Label>
+                      {tooltip && <ToolTipDetails>{tooltip}</ToolTipDetails>}
+                    </div>
+                    {subtext && <SubLabel>{subtext}</SubLabel>}
+                  </div>
+                )}
+              </Section>
+            </Tooltip>
+          );
+        }}
+      </FastField>
 
       <ErrorMessage
         name={name}
@@ -786,6 +666,7 @@ export function TextArrayField<T extends Yup.AnyObject>({
   placeholder = "",
   disabled = false,
 }: TextArrayFieldProps<T>) {
+  const t = useTranslations("common.field");
   return (
     <div className="mb-4">
       <div className="flex gap-x-2 items-center">
@@ -815,7 +696,7 @@ export function TextArrayField<T extends Yup.AnyObject>({
                       w-full
                       py-2
                       px-3
-                      mr-4
+                      me-4
                       disabled:cursor-not-allowed
                       `}
                       // Disable autocomplete since the browser doesn't know how to handle an array of text fields
@@ -826,7 +707,7 @@ export function TextArrayField<T extends Yup.AnyObject>({
                     <div className="my-auto">
                       {index >= minFields ? (
                         <FiX
-                          className="my-auto w-10 h-10 cursor-pointer hover:bg-background-neutral-02 rounded p-2"
+                          className="my-auto w-10 h-10 cursor-pointer hover:bg-background-neutral-02 rounded-sm p-2"
                           onClick={() => {
                             if (!disabled) {
                               arrayHelpers.remove(index);
@@ -846,7 +727,9 @@ export function TextArrayField<T extends Yup.AnyObject>({
                 </div>
               ))}
 
-            <CreateButton
+            <Button
+              icon={SvgPlusCircle}
+              prominence="secondary"
               onClick={() => {
                 if (!disabled) {
                   arrayHelpers.push("");
@@ -855,8 +738,8 @@ export function TextArrayField<T extends Yup.AnyObject>({
               type="button"
               disabled={disabled}
             >
-              Add New
-            </CreateButton>
+              {t("arrayField.addButton")}
+            </Button>
           </div>
         )}
       />
@@ -881,14 +764,23 @@ export function TextArrayFieldBuilder<T extends Yup.AnyObject>(
   return _TextArrayField;
 }
 
+export interface Option<T> {
+  name: string;
+  value: T;
+  description?: string;
+  icon?: (props: { size?: number; className?: string }) => JSX.Element;
+  disabled?: boolean;
+  disabledReason?: string;
+}
+
+export type StringOrNumberOption = Option<string | number>;
+
 interface SelectorFormFieldProps {
   name: string;
   label?: string;
   options: StringOrNumberOption[];
   subtext?: string | JSX.Element;
   includeDefault?: boolean;
-  side?: "top" | "right" | "bottom" | "left";
-  maxHeight?: string;
   onSelect?: (selected: string | number | null) => void;
   defaultValue?: string;
   tooltip?: string;
@@ -898,13 +790,13 @@ interface SelectorFormFieldProps {
   disabled?: boolean;
 }
 
+const NONE_VALUE = "__none__";
+
 export function SelectorFormField({
   name,
   label,
   options,
   subtext,
-  side = "bottom",
-  maxHeight,
   onSelect,
   defaultValue,
   tooltip,
@@ -913,13 +805,9 @@ export function SelectorFormField({
   small = false,
   disabled = false,
 }: SelectorFormFieldProps) {
+  const t = useTranslations("common.field");
   const [field] = useField<string>(name);
   const { setFieldValue } = useFormikContext();
-  const [container, setContainer] = useState<HTMLDivElement | null>(null);
-
-  const currentlySelected = options.find(
-    (option) => option.value?.toString() === field.value?.toString()
-  );
 
   const textSizeClasses = {
     sm: {
@@ -952,61 +840,32 @@ export function SelectorFormField({
         </div>
       )}
       {subtext && <SubLabel>{subtext}</SubLabel>}
-      <div className="mt-2" ref={setContainer}>
-        <Select
-          value={field.value || defaultValue}
-          onValueChange={
-            onSelect ||
-            ((selected) =>
-              selected == "__none__"
-                ? setFieldValue(name, null)
-                : setFieldValue(name, selected))
-          }
-          defaultValue={defaultValue}
+      <div className="mt-2">
+        <InputSingleSelect
+          value={field.value?.toString() ?? defaultValue ?? ""}
+          onValueChange={(selected) => {
+            if (selected === "") return;
+            const value = selected === NONE_VALUE ? null : selected;
+            if (onSelect) onSelect(value);
+            else setFieldValue(name, value);
+          }}
+          placeholder={t("selector.placeholder")}
           disabled={disabled}
-        >
-          <SelectTrigger className={sizeClass.input} disabled={disabled}>
-            <SelectValue placeholder="Select...">
-              {currentlySelected?.name || defaultValue || ""}
-            </SelectValue>
-          </SelectTrigger>
-
-          {container && (
-            <SelectContent
-              side={side}
-              className={`
-               ${maxHeight ? `${maxHeight}` : "max-h-72"}
-               overflow-y-scroll
-               ${sizeClass.input}
-              `}
-              container={container}
-            >
-              {options.length === 0 ? (
-                <SelectItem value="default">Select...</SelectItem>
-              ) : (
-                options.map((option) => (
-                  <SelectItem
-                    hideCheck
-                    icon={option.icon}
-                    key={option.value}
-                    value={String(option.value)}
-                    selected={field.value === option.value}
-                  >
-                    {option.name}
-                  </SelectItem>
-                ))
-              )}
-              {includeReset && (
-                <SelectItem
-                  value={"__none__"}
-                  onSelect={() => setFieldValue(name, null)}
-                >
-                  None
-                </SelectItem>
-              )}
-            </SelectContent>
-          )}
-        </Select>
+          options={[
+            {
+              options: [
+                ...options.map((option) => ({
+                  value: String(option.value),
+                  title: option.name,
+                  ...(option.icon && { icon: option.icon }),
+                })),
+                ...(includeReset
+                  ? [{ value: NONE_VALUE, title: t("selector.noneOption") }]
+                  : []),
+              ],
+            },
+          ]}
+        />
       </div>
 
       <ErrorMessage
@@ -1038,10 +897,11 @@ export function DatePickerField({
   return (
     <div>
       <FieldLabel label={label} name={name} subtext={subtext} />
-      <DatePicker
-        selectedDate={field.value}
-        setSelectedDate={helper.setValue}
-        startYear={startYear}
+      <InputDatePicker
+        id={name}
+        value={field.value}
+        onChange={helper.setValue}
+        minDate={new Date(startYear, 0, 1)}
         disabled={disabled}
       />
     </div>

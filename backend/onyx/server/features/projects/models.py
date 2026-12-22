@@ -1,11 +1,10 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from onyx.db.enums import UserFileStatus
-from onyx.db.models import UserFile
-from onyx.db.models import UserProject
+from onyx.db.models import UserFile, UserProject
 from onyx.db.projects import CategorizedFilesResult
 from onyx.file_store.models import ChatFileType
 from onyx.server.query_and_chat.chat_utils import mime_type_to_chat_file_type
@@ -29,8 +28,10 @@ class UserFileSnapshot(BaseModel):
 
     @classmethod
     def from_model(
-        cls, model: UserFile, temp_id_map: dict[str, str] = {}
+        cls, model: UserFile, temp_id_map: dict[str, str] | None = None
     ) -> "UserFileSnapshot":
+        if temp_id_map is None:
+            temp_id_map = {}
         return cls(
             id=model.id,
             temp_id=temp_id_map.get(str(model.id)),
@@ -52,10 +53,14 @@ class TokenCountResponse(BaseModel):
     total_tokens: int
 
 
+class RejectedFile(BaseModel):
+    file_name: str
+    reason: str
+
+
 class CategorizedFilesSnapshot(BaseModel):
     user_files: list[UserFileSnapshot]
-    non_accepted_files: list[str]
-    unsupported_files: list[str]
+    rejected_files: list[RejectedFile]
 
     @classmethod
     def from_result(cls, result: CategorizedFilesResult) -> "CategorizedFilesSnapshot":
@@ -64,8 +69,13 @@ class CategorizedFilesSnapshot(BaseModel):
                 UserFileSnapshot.from_model(user_file, temp_id_map=result.id_to_temp_id)
                 for user_file in result.user_files
             ],
-            non_accepted_files=result.non_accepted_files,
-            unsupported_files=result.unsupported_files,
+            rejected_files=[
+                RejectedFile(
+                    file_name=rejected_file.filename,
+                    reason=rejected_file.reason,
+                )
+                for rejected_file in result.rejected_files
+            ],
         )
 
 
@@ -87,12 +97,24 @@ class UserProjectSnapshot(BaseModel):
             created_at=model.created_at,
             user_id=model.user_id,
             instructions=model.instructions,
+            # A project lists its sessions by title, so an incognito chat would
+            # surface here the same way it would in the sidebar.
             chat_sessions=[
                 ChatSessionDetails.from_model(chat)
                 for chat in model.chat_sessions
-                if not chat.deleted
+                if not chat.deleted and chat.incognito_record_mode is None
             ],
         )
+
+
+class ProjectOrderRequest(BaseModel):
+    project_ids: list[int] = Field(
+        description=(
+            "The ids of all your projects, first to last. The list replaces the "
+            "whole order: a project that it leaves out loses its place and comes "
+            "after the listed ones, oldest first. An empty list clears the order."
+        )
+    )
 
 
 class ChatSessionRequest(BaseModel):

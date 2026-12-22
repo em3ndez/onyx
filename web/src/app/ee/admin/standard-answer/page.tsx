@@ -1,12 +1,13 @@
 "use client";
 
-import { AdminPageTitle } from "@/components/admin/Title";
-import { ClipboardIcon, EditIcon, TrashIcon } from "@/components/icons/icons";
-import { PopupSpec, usePopup } from "@/components/admin/connectors/Popup";
+import type { StandardAnswerCategory } from "@onyx-ai/shared/api";
+import { NavLink, useNavigation } from "@opal/navigation";
+import { useAdminRouteTitle } from "@/lib/adminNavLabels";
+import { useTranslations } from "next-intl";
+import { SettingsLayouts, toast } from "@opal/layouts";
 import { useStandardAnswers, useStandardAnswerCategories } from "./hooks";
-import { ThreeDotsLoader } from "@/components/Loading";
 import { ErrorCallout } from "@/components/ErrorCallout";
-import Separator from "@/refresh-components/Separator";
+import { Divider } from "@opal/components";
 import {
   Table,
   TableHead,
@@ -15,21 +16,26 @@ import {
   TableCell,
 } from "@/components/ui/table";
 
-import Link from "next/link";
-import { StandardAnswer, StandardAnswerCategory } from "@/lib/types";
-import { MagnifyingGlass } from "@phosphor-icons/react";
+import type { Route } from "next";
+import { StandardAnswer } from "@/lib/types";
+import { SvgSearch } from "@opal/icons";
 import { useState, JSX } from "react";
+import { useFocusOnMount } from "@opal/hooks";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { deleteStandardAnswer } from "./lib";
 import { FilterDropdown } from "@/components/search/filtering/FilterDropdown";
-import { FiTag } from "react-icons/fi";
 import { PageSelector } from "@/components/PageSelector";
-import Text from "@/components/ui/text";
+import { Text } from "@opal/components";
+import { cn, clickOnKeyDown, markdown } from "@opal/utils";
+import { Spacer } from "@opal/components";
 import { TableHeader } from "@/components/ui/table";
-import CreateButton from "@/refresh-components/buttons/CreateButton";
-
+import { SvgEdit, SvgPlusCircle, SvgTag, SvgTrash } from "@opal/icons";
+import { Button } from "@opal/components";
+import { ADMIN_ROUTES } from "@/lib/admin-routes";
 const NUM_RESULTS_PER_PAGE = 10;
+
+const route = ADMIN_ROUTES.STANDARD_ANSWERS;
 
 type Displayable = JSX.Element | string;
 
@@ -65,36 +71,36 @@ const CategoryBubble = ({
 }: {
   name: string;
   onDelete?: () => void;
-}) => (
-  <span
-    className={`
-      inline-block
-      px-2
-      py-1
-      mr-1
-      mb-1
-      text-xs
-      font-semibold
-      text-emphasis
-      bg-accent-background-hovered
-      rounded-full
-      items-center
-      w-fit
-      ${onDelete ? "cursor-pointer" : ""}
-    `}
-    onClick={onDelete}
-  >
-    {name}
-    {onDelete && (
+}) => {
+  const t = useTranslations("admin.standardAnswers");
+  const className = cn(
+    "inline-block px-2 py-1 me-1 mb-1 text-xs font-semibold text-emphasis bg-accent-background-hovered rounded-full items-center w-fit",
+    onDelete && "cursor-pointer"
+  );
+
+  if (!onDelete) return <span className={className}>{name}</span>;
+
+  return (
+    // The bubble holds its own remove button, so it stays a span with button
+    // semantics rather than a <button> wrapping a <button>.
+    <span
+      className={className}
+      role="button"
+      tabIndex={0}
+      aria-label={t("categoryBubble.remove.ariaLabel", { name })}
+      onKeyDown={clickOnKeyDown(onDelete)}
+      onClick={onDelete}
+    >
+      {name}
       <button
-        className="ml-1 text-subtle hover:text-emphasis"
-        aria-label="Remove category"
+        className="ms-1 text-subtle hover:text-emphasis"
+        aria-label={t("categoryBubble.removeButton.ariaLabel")}
       >
         &times;
       </button>
-    )}
-  </span>
-);
+    </span>
+  );
+};
 
 const StandardAnswersTableRow = ({
   standardAnswer,
@@ -103,16 +109,17 @@ const StandardAnswersTableRow = ({
   standardAnswer: StandardAnswer;
   handleDelete: (id: number) => void;
 }) => {
+  const t = useTranslations("admin.standardAnswers");
   return (
     <RowTemplate
       id={standardAnswer.id}
       entries={[
-        <Link
+        <NavLink
           key={`edit-${standardAnswer.id}`}
-          href={`/admin/standard-answer/${standardAnswer.id}`}
+          href={`/ee/admin/standard-answer/${standardAnswer.id}`}
         >
-          <EditIcon />
-        </Link>,
+          <SvgEdit size={16} />
+        </NavLink>,
         <div key={`categories-${standardAnswer.id}`}>
           {standardAnswer.categories.map((category) => (
             <CategoryBubble key={category.id} name={category.name} />
@@ -128,9 +135,13 @@ const StandardAnswersTableRow = ({
           className="flex items-center"
         >
           {standardAnswer.match_regex ? (
-            <span className="text-green-500 font-medium">Yes</span>
+            <span className="text-green-500 font-medium">
+              {t("table.matchRegexYes.label")}
+            </span>
           ) : (
-            <span className="text-gray-500">No</span>
+            <span className="text-gray-500">
+              {t("table.matchRegexNo.label")}
+            </span>
           )}
         </div>,
         <ReactMarkdown
@@ -140,13 +151,11 @@ const StandardAnswersTableRow = ({
         >
           {standardAnswer.answer}
         </ReactMarkdown>,
-        <div
+        <Button
           key={`delete-${standardAnswer.id}`}
-          className="cursor-pointer"
+          icon={SvgTrash}
           onClick={() => handleDelete(standardAnswer.id)}
-        >
-          <TrashIcon />
-        </div>,
+        />,
       ]}
     />
   );
@@ -156,24 +165,24 @@ const StandardAnswersTable = ({
   standardAnswers,
   standardAnswerCategories,
   refresh,
-  setPopup,
 }: {
   standardAnswers: StandardAnswer[];
   standardAnswerCategories: StandardAnswerCategory[];
   refresh: () => void;
-  setPopup: (popup: PopupSpec | null) => void;
 }) => {
+  const t = useTranslations("admin.standardAnswers");
   const [query, setQuery] = useState("");
   const [currentPage, setCurrentPage] = useState(1);
   const [selectedCategories, setSelectedCategories] = useState<
     StandardAnswerCategory[]
   >([]);
+  const focusOnMount = useFocusOnMount<HTMLTextAreaElement>();
   const columns = [
     { name: "", key: "edit" },
-    { name: "Categories", key: "category" },
-    { name: "Keywords/Pattern", key: "keyword" },
-    { name: "Match regex?", key: "match_regex" },
-    { name: "Answer", key: "answer" },
+    { name: t("table.categories.header"), key: "category" },
+    { name: t("table.keywords.header"), key: "keyword" },
+    { name: t("table.matchRegex.header"), key: "match_regex" },
+    { name: t("table.answer.header"), key: "answer" },
     { name: "", key: "delete" },
   ];
 
@@ -215,16 +224,10 @@ const StandardAnswersTable = ({
   const handleDelete = async (id: number) => {
     const response = await deleteStandardAnswer(id);
     if (response.ok) {
-      setPopup({
-        message: `Standard answer ${id} deleted`,
-        type: "success",
-      });
+      toast.success(t("toasts.deleted.message", { id }));
     } else {
       const errorMsg = await response.text();
-      setPopup({
-        message: `Failed to delete standard answer - ${errorMsg}`,
-        type: "error",
-      });
+      toast.error(t("toasts.deleteFailed.message", { error: errorMsg }));
     }
     refresh();
   };
@@ -242,13 +245,11 @@ const StandardAnswersTable = ({
   return (
     <div className="justify-center py-2">
       <div className="flex items-center w-full border-2 border-border rounded-lg px-4 py-2 focus-within:border-accent">
-        <MagnifyingGlass />
+        <SvgSearch className="w-4 h-4" />
         <textarea
-          autoFocus
-          className="flex-grow ml-2 h-6 bg-transparent outline-none placeholder-subtle overflow-hidden whitespace-normal resize-none"
-          role="textarea"
-          aria-multiline
-          placeholder="Find standard answers by keyword/phrase..."
+          ref={focusOnMount}
+          className="grow ms-2 h-6 bg-transparent outline-hidden placeholder-subtle overflow-hidden whitespace-normal resize-none"
+          placeholder={t("search.placeholder")}
           value={query}
           onChange={(event) => {
             setQuery(event.target.value);
@@ -279,11 +280,11 @@ const StandardAnswersTable = ({
             );
           }}
           icon={
-            <div className="my-auto mr-2 w-[16px] h-[16px]">
-              <FiTag size={16} />
+            <div className="my-auto me-2 w-[16px] h-[16px]">
+              <SvgTag size={16} />
             </div>
           }
-          defaultDisplay="All Categories"
+          defaultDisplay={t("filter.allCategories.label")}
         />
         <div className="flex flex-wrap pb-4 mt-3">
           {selectedCategories.map((category) => (
@@ -322,27 +323,20 @@ const StandardAnswersTable = ({
         <div>
           {paginatedStandardAnswers.length === 0 && (
             <div className="flex justify-center">
-              <Text>No matching standard answers found...</Text>
+              <Text as="p">{t("table.empty.message")}</Text>
             </div>
           )}
         </div>
         {paginatedStandardAnswers.length > 0 && (
           <>
             <div className="mt-4">
-              <Text>
-                Ensure that you have added the category to the relevant{" "}
-                <a className="text-link" href="/admin/bots">
-                  Slack Bot
-                </a>
-                .
-              </Text>
+              <Text as="p">{markdown(t("table.slackNote.message"))}</Text>
             </div>
             <div className="mt-4 flex justify-center">
               <PageSelector
                 currentPage={currentPage}
                 totalPages={totalPages}
                 onPageChange={handlePageChange}
-                shouldScroll={true}
               />
             </div>
           </>
@@ -352,31 +346,26 @@ const StandardAnswersTable = ({
   );
 };
 
-const Main = () => {
-  const { popup, setPopup } = usePopup();
+function Main() {
+  const t = useTranslations("admin.standardAnswers");
+  const navigation = useNavigation();
   const {
     data: standardAnswers,
     error: standardAnswersError,
-    isLoading: standardAnswersIsLoading,
     refreshStandardAnswers,
   } = useStandardAnswers();
   const {
     data: standardAnswerCategories,
     error: standardAnswerCategoriesError,
-    isLoading: standardAnswerCategoriesIsLoading,
   } = useStandardAnswerCategories();
-
-  if (standardAnswersIsLoading || standardAnswerCategoriesIsLoading) {
-    return <ThreeDotsLoader />;
-  }
 
   if (standardAnswersError || !standardAnswers) {
     return (
       <ErrorCallout
-        errorTitle="Error loading standard answers"
+        errorTitle={t("errors.loadAnswersFailed.title")}
         errorMsg={
-          standardAnswersError.info?.message ||
-          standardAnswersError.message.info?.detail
+          standardAnswersError.info?.detail ||
+          standardAnswersError.info?.message
         }
       />
     );
@@ -385,10 +374,10 @@ const Main = () => {
   if (standardAnswerCategoriesError || !standardAnswerCategories) {
     return (
       <ErrorCallout
-        errorTitle="Error loading standard answer categories"
+        errorTitle={t("errors.loadCategoriesFailed.title")}
         errorMsg={
-          standardAnswerCategoriesError.info?.message ||
-          standardAnswerCategoriesError.message.info?.detail
+          standardAnswerCategoriesError.info?.detail ||
+          standardAnswerCategoriesError.info?.message
         }
       />
     );
@@ -396,47 +385,52 @@ const Main = () => {
 
   return (
     <div className="mb-8">
-      {popup}
-
-      <Text className="mb-2">
-        Manage the standard answers for pre-defined questions.
-        <br />
-        Note: Currently, only questions asked from Slack can receive standard
-        answers.
-      </Text>
+      <Text as="p">{markdown(t("intro.description"))}</Text>
+      <Spacer rem={0.5} />
       {standardAnswers.length == 0 && (
-        <Text className="mb-2">Add your first standard answer below!</Text>
+        <>
+          <Text as="p">{t("intro.addFirst.message")}</Text>
+          <Spacer rem={0.5} />
+        </>
       )}
       <div className="mb-2"></div>
 
-      <CreateButton href="/admin/standard-answer/new">
-        New Standard Answer
-      </CreateButton>
+      <Button
+        icon={SvgPlusCircle}
+        prominence="secondary"
+        // SAFETY: the proxy rewrites this path to `/ee/admin/standard-answer/new`.
+        {...navigation.linkTo("/admin/standard-answer/new" as Route)}
+      >
+        {t("newStandardAnswer.label")}
+      </Button>
 
-      <Separator />
+      <Divider />
 
       <div>
         <StandardAnswersTable
           standardAnswers={standardAnswers}
           standardAnswerCategories={standardAnswerCategories}
           refresh={refreshStandardAnswers}
-          setPopup={setPopup}
         />
       </div>
     </div>
   );
-};
+}
 
-const Page = () => {
+export default function Page() {
+  const adminRouteTitle = useAdminRouteTitle();
+  const { isLoading: answersLoading } = useStandardAnswers();
+  const { isLoading: categoriesLoading } = useStandardAnswerCategories();
   return (
-    <div className="container mx-auto">
-      <AdminPageTitle
-        icon={<ClipboardIcon size={32} />}
-        title="Standard Answers"
+    <SettingsLayouts.Root loading={answersLoading || categoriesLoading}>
+      <SettingsLayouts.Header
+        icon={route.icon}
+        title={adminRouteTitle(route)}
+        divider
       />
-      <Main />
-    </div>
+      <SettingsLayouts.Body>
+        <Main />
+      </SettingsLayouts.Body>
+    </SettingsLayouts.Root>
   );
-};
-
-export default Page;
+}

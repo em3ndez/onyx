@@ -1,12 +1,11 @@
-from abc import ABC
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 
 from celery import Celery
-from redis import Redis
 from redis.lock import Lock as RedisLock
 from sqlalchemy.orm import Session
 
 from onyx.redis.redis_pool import get_redis_client
+from onyx.redis.tenant_redis_client import TenantRedisClient
 
 
 class RedisObjectHelper(ABC):
@@ -25,12 +24,10 @@ class RedisObjectHelper(ABC):
 
     @property
     def fence_key(self) -> str:
-        # example: documentset_fence_1
         return f"{self.FENCE_PREFIX}_{self._id}"
 
     @property
     def taskset_key(self) -> str:
-        # example: documentset_taskset_1
         return f"{self.TASKSET_PREFIX}_{self._id}"
 
     @staticmethod
@@ -71,7 +68,6 @@ class RedisObjectHelper(ABC):
         Returns:
             str | None: The extracted object ID if the task ID is in the correct format, otherwise None.
         """
-        # example: task_id=documentset_1_cbfdc96a-80ca-4312-a242-0bb68da3c1dc
         parts = task_id.split("_")
         if len(parts) != 3:
             return None
@@ -85,7 +81,7 @@ class RedisObjectHelper(ABC):
         max_tasks: int,
         celery_app: Celery,
         db_session: Session,
-        redis_client: Redis,
+        redis_client: TenantRedisClient,
         lock: RedisLock,
         tenant_id: str,
     ) -> tuple[int, int] | None:

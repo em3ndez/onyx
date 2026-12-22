@@ -36,27 +36,35 @@ def update_slack_bot(
     app_token: str,
     user_token: str | None = None,
 ) -> SlackBot:
-    slack_bot = db_session.scalar(select(SlackBot).where(SlackBot.id == slack_bot_id))
-    if slack_bot is None:
-        raise ValueError(f"Unable to find Slack Bot with ID {slack_bot_id}")
+    slack_bot: SlackBot = fetch_slack_bot(
+        db_session=db_session, slack_bot_id=slack_bot_id
+    )
 
-    # update the app
     slack_bot.name = name
     slack_bot.enabled = enabled
-    slack_bot.bot_token = bot_token
-    slack_bot.app_token = app_token
-    slack_bot.user_token = user_token
+    slack_bot.bot_token = bot_token  # ty: ignore[invalid-assignment]
+    slack_bot.app_token = app_token  # ty: ignore[invalid-assignment]
+    slack_bot.user_token = user_token  # ty: ignore[invalid-assignment]
 
     db_session.commit()
 
     return slack_bot
 
 
+def fetch_slack_bot_or_none(
+    db_session: Session,
+    slack_bot_id: int,
+) -> SlackBot | None:
+    return db_session.scalar(select(SlackBot).where(SlackBot.id == slack_bot_id))
+
+
 def fetch_slack_bot(
     db_session: Session,
     slack_bot_id: int,
 ) -> SlackBot:
-    slack_bot = db_session.scalar(select(SlackBot).where(SlackBot.id == slack_bot_id))
+    slack_bot: SlackBot | None = fetch_slack_bot_or_none(
+        db_session=db_session, slack_bot_id=slack_bot_id
+    )
     if slack_bot is None:
         raise ValueError(f"Unable to find Slack Bot with ID {slack_bot_id}")
 

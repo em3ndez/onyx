@@ -2,32 +2,35 @@ import json
 import re
 from pathlib import Path
 from textwrap import indent
-from typing import Any
-from typing import TextIO
+from typing import Any, TextIO, cast
 
-from ragas import evaluate  # type: ignore
-from ragas import EvaluationDataset  # type: ignore
-from ragas import SingleTurnSample  # type: ignore
-from ragas.dataset_schema import EvaluationResult  # type: ignore
-from ragas.metrics import FactualCorrectness  # type: ignore
-from ragas.metrics import Faithfulness  # type: ignore
-from ragas.metrics import ResponseRelevancy  # type: ignore
+from ragas import (  # ty: ignore[unresolved-import]
+    EvaluationDataset,
+    SingleTurnSample,
+    evaluate,
+)
+from ragas.dataset_schema import EvaluationResult  # ty: ignore[unresolved-import]
+from ragas.metrics import (  # ty: ignore[unresolved-import]
+    FactualCorrectness,
+    Faithfulness,
+    ResponseRelevancy,
+)
 from sqlalchemy.orm import Session
 
 from onyx.configs.constants import DocumentSource
-from onyx.context.search.models import IndexFilters
-from onyx.context.search.models import SavedSearchDoc
+from onyx.context.search.models import IndexFilters, SavedSearchDoc
 from onyx.db.engine.sql_engine import get_session_with_tenant
-from onyx.db.models import Document
-from onyx.db.models import FederatedConnector
+from onyx.db.models import Document, FederatedConnector
 from onyx.db.search_settings import get_current_search_settings
 from onyx.document_index.factory import get_default_document_index
-from onyx.document_index.interfaces import VespaChunkRequest
+from onyx.document_index.interfaces import DocumentSectionRequest
 from onyx.prompts.prompt_utils import build_doc_context_str
 from onyx.utils.logger import setup_logger
-from tests.regression.search_quality.models import CombinedMetrics
-from tests.regression.search_quality.models import GroundTruth
-from tests.regression.search_quality.models import RetrievedDocument
+from tests.regression.search_quality.models import (
+    CombinedMetrics,
+    GroundTruth,
+    RetrievedDocument,
+)
 
 logger = setup_logger(__name__)
 
@@ -47,7 +50,6 @@ def find_document_id(
     db_session: Session,
 ) -> str | None:
     """Find a document by its link and return its id if found."""
-    # handle federated sources TODO: maybe make handler dictionary by source if this gets complex
     if ground_truth.doc_source in federated_sources:
         if ground_truth.doc_source == DocumentSource.SLACK:
             groups = re.search(
@@ -58,7 +60,6 @@ def find_document_id(
                 message_id = groups.group(2)
                 return f"{channel_id}__{message_id[:-6]}.{message_id[-6:]}"
 
-    # preprocess links
     doc_link = ground_truth.doc_link
     if ground_truth.doc_source == DocumentSource.GOOGLE_DRIVE:
         if "/edit" in doc_link:
@@ -90,8 +91,8 @@ def get_doc_contents(
 
     filters = IndexFilters(access_control_list=None, tenant_id=tenant_id)
 
-    reqs: list[VespaChunkRequest] = [
-        VespaChunkRequest(
+    reqs: list[DocumentSectionRequest] = [
+        DocumentSectionRequest(
             document_id=doc.document_id,
             min_chunk_ind=doc.chunk_ind,
             max_chunk_ind=doc.chunk_ind,
@@ -142,24 +143,26 @@ def ragas_evaluate(
         reference=reference_answer,
     )
     dataset = EvaluationDataset([sample])
-    return evaluate(
-        dataset,
-        metrics=[
-            ResponseRelevancy(),
-            Faithfulness(),
-            *(
-                [FactualCorrectness(mode="recall")]
-                if reference_answer is not None
-                else []
-            ),
-        ],
+    return cast(
+        EvaluationResult,
+        evaluate(
+            dataset,
+            metrics=[
+                ResponseRelevancy(),
+                Faithfulness(),
+                *(
+                    [FactualCorrectness(mode="recall")]
+                    if reference_answer is not None
+                    else []
+                ),
+            ],
+        ),
     )
 
 
 def compute_overall_scores(metrics: CombinedMetrics) -> tuple[float, float]:
     """Compute the overall search and answer quality scores.
     The scores are subjective and may require tuning."""
-    # search score
     FOUND_RATIO_WEIGHT = 0.4
     TOP_IMPORTANCE = 0.7  # 0-inf, how important is it to be no. 1 over other ranks
 
@@ -173,7 +176,6 @@ def compute_overall_scores(metrics: CombinedMetrics) -> tuple[float, float]:
         FOUND_RATIO_WEIGHT * found_ratio + (1.0 - FOUND_RATIO_WEIGHT) * weighted_topk
     )
 
-    # answer score
     mets = [
         *([metrics.response_relevancy] if metrics.n_response_relevancy > 0 else []),
         *([metrics.faithfulness] if metrics.n_faithfulness > 0 else []),

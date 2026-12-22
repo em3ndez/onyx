@@ -1,8 +1,10 @@
 "use client";
 
+import { NavLink, useNavigation } from "@opal/navigation";
 import { PageSelector } from "@/components/PageSelector";
-import { PopupSpec } from "@/components/admin/connectors/Popup";
-import { EditIcon, TrashIcon } from "@/components/icons/icons";
+import { useTranslations } from "next-intl";
+import { toast } from "@opal/layouts";
+import { SvgEdit } from "@opal/icons";
 import { SlackChannelConfig } from "@/lib/types";
 import {
   Table,
@@ -12,31 +14,26 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import Link from "next/link";
 import { useState } from "react";
 import { deleteSlackChannelConfig, isPersonaASlackBotPersona } from "./lib";
 import { Card } from "@/components/ui/card";
-import Button from "@/refresh-components/buttons/Button";
-import SvgSettings from "@/icons/settings";
-import CreateButton from "@/refresh-components/buttons/CreateButton";
-import IconButton from "@/refresh-components/buttons/IconButton";
-import SvgTrash from "@/icons/trash";
-
+import { Button } from "@opal/components";
+import { SvgPlusCircle, SvgSettings, SvgTrash } from "@opal/icons";
 const numToDisplay = 50;
 
 export interface SlackChannelConfigsTableProps {
   slackBotId: number;
   slackChannelConfigs: SlackChannelConfig[];
   refresh: () => void;
-  setPopup: (popupSpec: PopupSpec | null) => void;
 }
 
 export default function SlackChannelConfigsTable({
   slackBotId,
   slackChannelConfigs,
   refresh,
-  setPopup,
 }: SlackChannelConfigsTableProps) {
+  const t = useTranslations("admin.slackBots");
+  const navigation = useNavigation();
   const [page, setPage] = useState(1);
 
   const defaultConfig = slackChannelConfigs.find((config) => config.is_default);
@@ -48,29 +45,35 @@ export default function SlackChannelConfigsTable({
     <div className="space-y-8">
       <div className="flex justify-between items-center mb-6">
         <Button
+          prominence="secondary"
           onClick={() => {
-            window.location.href = `/admin/bots/${slackBotId}/channels/${defaultConfig?.id}`;
+            navigation.load(
+              `/admin/bots/${slackBotId}/channels/${defaultConfig?.id}`
+            );
           }}
-          secondary
-          leftIcon={SvgSettings}
+          icon={SvgSettings}
         >
-          Edit Default Configuration
+          {t("channels.editDefaultButton.label")}
         </Button>
-        <CreateButton href={`/admin/bots/${slackBotId}/channels/new`} secondary>
-          New Channel Configuration
-        </CreateButton>
+        <Button
+          icon={SvgPlusCircle}
+          prominence="secondary"
+          {...navigation.linkTo(`/admin/bots/${slackBotId}/channels/new`)}
+        >
+          {t("channels.newConfigButton.label")}
+        </Button>
       </div>
 
       <div>
-        <h2 className="text-2xl font- mb-4">Channel-Specific Configurations</h2>
+        <h2 className="text-2xl font- mb-4">{t("channels.section.title")}</h2>
         <Card>
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Channel</TableHead>
-                <TableHead>Assistant</TableHead>
-                <TableHead>Document Sets</TableHead>
-                <TableHead>Actions</TableHead>
+                <TableHead>{t("channels.table.channel.header")}</TableHead>
+                <TableHead>{t("channels.table.assistant.header")}</TableHead>
+                <TableHead>{t("channels.table.documentSets.header")}</TableHead>
+                <TableHead>{t("channels.table.actions.header")}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -82,13 +85,18 @@ export default function SlackChannelConfigsTable({
                       key={slackChannelConfig.id}
                       className="cursor-pointer transition-colors"
                       onClick={() => {
-                        window.location.href = `/admin/bots/${slackBotId}/channels/${slackChannelConfig.id}`;
+                        navigation.load(
+                          `/admin/bots/${slackBotId}/channels/${slackChannelConfig.id}`
+                        );
                       }}
                     >
                       <TableCell>
                         <div className="flex gap-x-2">
                           <div className="my-auto">
-                            <EditIcon className="text-muted-foreground" />
+                            <SvgEdit
+                              size={16}
+                              className="text-muted-foreground"
+                            />
                           </div>
                           <div className="my-auto">
                             {"#" +
@@ -101,12 +109,12 @@ export default function SlackChannelConfigsTable({
                         !isPersonaASlackBotPersona(
                           slackChannelConfig.persona
                         ) ? (
-                          <Link
-                            href={`/assistants/${slackChannelConfig.persona.id}`}
+                          <NavLink
+                            href={`/app/agents/edit/${slackChannelConfig.persona.id}`}
                             className="text-primary hover:underline"
                           >
                             {slackChannelConfig.persona.name}
-                          </Link>
+                          </NavLink>
                         ) : (
                           "-"
                         )}
@@ -122,28 +130,31 @@ export default function SlackChannelConfigsTable({
                         </div>
                       </TableCell>
                       <TableCell onClick={(e) => e.stopPropagation()}>
-                        <IconButton
+                        <Button
                           onClick={async (e) => {
                             e.stopPropagation();
                             const response = await deleteSlackChannelConfig(
                               slackChannelConfig.id
                             );
                             if (response.ok) {
-                              setPopup({
-                                message: `Slack bot config "${slackChannelConfig.id}" deleted`,
-                                type: "success",
-                              });
+                              toast.success(
+                                t("channels.deleted.toast", {
+                                  configId: slackChannelConfig.id,
+                                })
+                              );
                             } else {
                               const errorMsg = await response.text();
-                              setPopup({
-                                message: `Failed to delete Slack bot config - ${errorMsg}`,
-                                type: "error",
-                              });
+                              toast.error(
+                                t("channels.deleteError.toast", {
+                                  error: errorMsg,
+                                })
+                              );
                             }
                             refresh();
                           }}
                           icon={SvgTrash}
-                          internal
+                          prominence="tertiary"
+                          size="sm"
                         />
                       </TableCell>
                     </TableRow>
@@ -156,8 +167,7 @@ export default function SlackChannelConfigsTable({
                     colSpan={4}
                     className="text-center text-muted-foreground"
                   >
-                    No channel-specific configurations. Add a new configuration
-                    to customize behavior for specific channels.
+                    {t("channels.table.empty.message")}
                   </TableCell>
                 </TableRow>
               )}

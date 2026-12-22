@@ -1,13 +1,17 @@
-import { HealthCheckBanner } from "@/components/health/healthcheck";
+import { redirect } from "@opal/navigation";
 import { User } from "@/lib/types";
+import { getCurrentUserSS } from "@/lib/users/svcSS";
+import { getAuthTypeMetadataSS, getAuthUrlSS } from "@/lib/auth/svcSS";
+import { AuthTypeMetadata } from "@/lib/auth/types";
 import {
-  getCurrentUserSS,
-  getAuthUrlSS,
-  getAuthTypeMetadataSS,
-  AuthTypeMetadata,
-} from "@/lib/userSS";
-import { redirect } from "next/navigation";
+  showsPlaygroundCard,
+  validateInternalRedirect,
+} from "@/lib/auth/utils";
+import { SSO_AUTO_REDIRECT_PARAM } from "@/lib/auth/paths";
+import type { Route } from "next";
 import AuthFlowContainer from "@/components/auth/AuthFlowContainer";
+import PlaygroundSignInCard from "@/sections/auth/playground/PlaygroundSignInCard";
+import PlaygroundSignInForm from "@/sections/auth/playground/PlaygroundSignInForm";
 import LoginPage from "./LoginPage";
 
 export interface PageProps {
@@ -16,10 +20,14 @@ export interface PageProps {
 
 export default async function Page(props: PageProps) {
   const searchParams = await props.searchParams;
-  const autoRedirectDisabled = searchParams?.disableAutoRedirect === "true";
-  const nextUrl = Array.isArray(searchParams?.next)
-    ? searchParams?.next[0]
-    : searchParams?.next || null;
+  const autoRedirectToSignupDisabled =
+    searchParams?.autoRedirectToSignup === "false";
+  const nextUrl: string | null = Array.isArray(searchParams?.next)
+    ? (searchParams?.next[0] ?? null)
+    : (searchParams?.next ?? null);
+  const verified = searchParams?.verified === "true";
+  const isFirstUser = searchParams?.first_user === "true";
+  const autoRedirectToSso = searchParams?.[SSO_AUTO_REDIRECT_PARAM] !== "false";
 
   // catch cases where the backend is completely unreachable here
   // without try / catch, will just raise an exception and the page
@@ -35,12 +43,15 @@ export default async function Page(props: PageProps) {
     console.log(`Some fetch failed for the login page - ${e}`);
   }
 
-  // simply take the user to the home page if Auth is disabled
-  if (authTypeMetadata?.authType === "disabled") {
-    return redirect("/chat");
+  if (
+    authTypeMetadata &&
+    !authTypeMetadata.hasUsers &&
+    !autoRedirectToSignupDisabled &&
+    authTypeMetadata.multiTenant === false
+  ) {
+    return redirect("/auth/signup");
   }
 
-  // if user is already logged in, take them to the main app page
   if (currentUser && currentUser.is_active && !currentUser.is_anonymous_user) {
     console.log("Login page: User is logged in, redirecting to chat", {
       userId: currentUser.id,
@@ -52,48 +63,50 @@ export default async function Page(props: PageProps) {
       return redirect("/auth/waiting-on-verification");
     }
 
-    // Add a query parameter to indicate this is a redirect from login
-    // This will help prevent redirect loops
-    return redirect("/chat?from=login");
+    // Honor a validated return-to (e.g. the session re-established in another
+    // tab); otherwise land on the main app page. The `from=login` query
+    // parameter helps prevent redirect loops.
+    const validatedNextUrl = validateInternalRedirect(nextUrl);
+    return redirect((validatedNextUrl ?? "/app?from=login") as Route);
   }
 
-  // get where to send the user to authenticate
   let authUrl: string | null = null;
   if (authTypeMetadata) {
     try {
-      authUrl = await getAuthUrlSS(authTypeMetadata.authType, nextUrl!);
+      authUrl = await getAuthUrlSS(authTypeMetadata.multiTenant, nextUrl);
     } catch (e) {
       console.log(`Some fetch failed for the login page - ${e}`);
     }
   }
 
-  if (authTypeMetadata?.autoRedirect && authUrl && !autoRedirectDisabled) {
-    return redirect(authUrl);
+  if (showsPlaygroundCard(authTypeMetadata)) {
+    return (
+      <PlaygroundSignInCard>
+        <PlaygroundSignInForm
+          authUrl={authUrl}
+          nextUrl={nextUrl}
+          verified={verified}
+        />
+      </PlaygroundSignInCard>
+    );
   }
-
-  const ssoLoginFooterContent =
-    authTypeMetadata &&
-    (authTypeMetadata.authType === "google_oauth" ||
-      authTypeMetadata.authType === "oidc" ||
-      authTypeMetadata.authType === "saml") ? (
-      <>Need access? Reach out to your IT admin to get access.</>
-    ) : undefined;
 
   return (
     <div className="flex flex-col ">
+      {/* Kill switch off: omit authState so the signup footer drops. */}
       <AuthFlowContainer
-        authState="login"
-        footerContent={ssoLoginFooterContent}
+        authState={
+          authTypeMetadata?.passwordAuthEnabled !== false ? "login" : undefined
+        }
       >
-        <div className="absolute top-10x w-full">
-          <HealthCheckBanner />
-        </div>
-
         <LoginPage
           authUrl={authUrl}
           authTypeMetadata={authTypeMetadata}
-          nextUrl={nextUrl!}
+          nextUrl={nextUrl}
           hidePageRedirect={true}
+          verified={verified}
+          isFirstUser={isFirstUser}
+          autoRedirectToSso={autoRedirectToSso}
         />
       </AuthFlowContainer>
     </div>

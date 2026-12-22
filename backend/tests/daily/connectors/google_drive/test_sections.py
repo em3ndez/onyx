@@ -1,19 +1,27 @@
 from collections.abc import Callable
-from unittest.mock import MagicMock
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+import pytest
 
 from onyx.connectors.google_drive.connector import GoogleDriveConnector
-from tests.daily.connectors.google_drive.consts_and_utils import ADMIN_EMAIL
-from tests.daily.connectors.google_drive.consts_and_utils import load_all_docs
-from tests.daily.connectors.google_drive.consts_and_utils import SECTIONS_FOLDER_URL
+from tests.daily.connectors.google_drive.consts_and_utils import (
+    ADMIN_EMAIL,
+    SECTIONS_FOLDER_URL,
+    load_connector_outputs,
+)
+from tests.utils.secret_names import TestSecret
 
 
+@pytest.mark.secrets(
+    TestSecret.GOOGLE_DRIVE_OAUTH_CREDENTIALS_JSON_STR,
+    TestSecret.GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON_STR,
+)
 @patch(
     "onyx.file_processing.extract_file_text.get_unstructured_api_key",
     return_value=None,
 )
 def test_google_drive_sections(
-    mock_get_api_key: MagicMock,
+    mock_get_api_key: MagicMock,  # noqa: ARG001
     google_drive_oauth_uploaded_connector_factory: Callable[..., GoogleDriveConnector],
     google_drive_service_acct_connector_factory: Callable[..., GoogleDriveConnector],
 ) -> None:
@@ -36,12 +44,11 @@ def test_google_drive_sections(
         my_drive_emails=None,
     )
     for connector in [oauth_connector, service_acct_connector]:
-        retrieved_docs = load_all_docs(connector)
+        output = load_connector_outputs(connector)
+        retrieved_docs = output.documents
 
-        # Verify we got the 1 doc with sections
         assert len(retrieved_docs) == 1
 
-        # Verify each section has the expected structure
         doc = retrieved_docs[0]
         assert len(doc.sections) == 5
 

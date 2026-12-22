@@ -1,13 +1,17 @@
-import { usePopup } from "@/components/admin/connectors/Popup";
-import Button from "@/refresh-components/buttons/Button";
+"use client";
+
+import { useNavigation } from "@opal/navigation";
+import { IconLoader } from "@opal/loaders";
+import { toast } from "@opal/layouts";
+import { Button } from "@opal/components";
 import { useRef, useState } from "react";
-import { DateRange } from "../../../../../components/dateRangeSelectors/AdminDateRangeSelector";
+import { useTranslations } from "next-intl";
+import type { DateRange } from "@opal/components";
 import { withRequestId, withDateRange } from "./utils";
 import {
   CHECK_QUERY_HISTORY_EXPORT_STATUS_URL,
   DOWNLOAD_QUERY_HISTORY_URL,
   MAX_RETRIES,
-  PREVIOUS_CSV_TASK_BUTTON_NAME,
   RETRY_COOLDOWN_MILLISECONDS,
 } from "./constants";
 import {
@@ -15,21 +19,19 @@ import {
   SpinnerStatus,
   StartQueryHistoryExportResponse,
 } from "./types";
-import SvgLoader from "@/icons/loader";
-import { cn } from "@/lib/utils";
-import SvgPlayCircle from "@/icons/play-circle";
+import { SvgPlayCircle } from "@opal/icons";
 
 export default function KickoffCSVExport({
   dateRange,
 }: {
   dateRange: DateRange;
 }) {
+  const t = useTranslations("admin.queryHistory");
+  const navigation = useNavigation();
   const timerIdRef = useRef<null | number>(null);
   const retryCount = useRef<number>(0);
   const [, rerender] = useState<void>();
   const [spinnerStatus, setSpinnerStatus] = useState<SpinnerStatus>("static");
-
-  const { popup, setPopup } = usePopup();
 
   const reset = (failure: boolean = false) => {
     setSpinnerStatus("static");
@@ -40,26 +42,24 @@ export default function KickoffCSVExport({
     retryCount.current = 0;
 
     if (failure) {
-      setPopup({
-        message: "Failed to download the query-history.",
-        type: "error",
-      });
+      toast.error(t("export.downloadFailed.message"));
     }
 
     rerender();
   };
 
   const startExport = async () => {
-    // If the button is pressed again while we're spinning, then we reset and cancel the request.
     if (spinnerStatus === "spinning") {
       reset();
       return;
     }
 
     setSpinnerStatus("spinning");
-    setPopup({
-      message: `Generating CSV report. Click the '${PREVIOUS_CSV_TASK_BUTTON_NAME}' button to see all jobs.`,
-    });
+    toast.info(
+      t("export.generating.message", {
+        button: t("previousExports.label"),
+      })
+    );
     const response = await fetch(withDateRange(dateRange), {
       method: "POST",
       headers: {
@@ -72,12 +72,14 @@ export default function KickoffCSVExport({
       return;
     }
 
-    const { request_id } =
-      (await response.json()) as StartQueryHistoryExportResponse;
-    const timer = setInterval(
+    const { request_id }: StartQueryHistoryExportResponse =
+      await response.json();
+    // `window.setInterval` returns a number; the bare global resolves to the
+    // Node overload, which returns a `Timeout` object.
+    const timer = window.setInterval(
       () => checkStatus(request_id),
       RETRY_COOLDOWN_MILLISECONDS
-    ) as unknown as number;
+    );
     timerIdRef.current = timer;
     rerender();
   };
@@ -102,39 +104,30 @@ export default function KickoffCSVExport({
       return;
     }
 
-    const { status } =
-      (await response.json()) as CheckQueryHistoryExportStatusResponse;
+    const { status }: CheckQueryHistoryExportStatusResponse =
+      await response.json();
 
     if (status === "SUCCESS") {
       reset();
-      window.location.href = withRequestId(
-        DOWNLOAD_QUERY_HISTORY_URL,
-        requestId
-      );
+      navigation.load(withRequestId(DOWNLOAD_QUERY_HISTORY_URL, requestId));
     } else if (status === "FAILURE") {
       reset(true);
     }
   };
 
   return (
-    <>
-      {popup}
-      <div className="flex flex-1 flex-col w-full justify-center">
+    <div className="flex flex-1 flex-col w-full justify-center">
+      <div className="ms-auto">
         <Button
-          className="ml-auto"
           onClick={startExport}
-          danger={spinnerStatus === "spinning"}
-          leftIcon={
-            spinnerStatus === "spinning"
-              ? ({ className }) => (
-                  <SvgLoader className={cn(className, "animate-spin")} />
-                )
-              : SvgPlayCircle
-          }
+          variant={spinnerStatus === "spinning" ? "danger" : "default"}
+          icon={spinnerStatus === "spinning" ? IconLoader : SvgPlayCircle}
         >
-          {spinnerStatus === "spinning" ? "Cancel" : "Kickoff Export"}
+          {spinnerStatus === "spinning"
+            ? t("export.cancel.label")
+            : t("export.kickoff.label")}
         </Button>
       </div>
-    </>
+    </div>
   );
 }

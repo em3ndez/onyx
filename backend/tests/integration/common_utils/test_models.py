@@ -4,20 +4,19 @@ from enum import Enum
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel
-from pydantic import Field
+from pydantic import BaseModel, Field
 
-from onyx.agents.agent_search.dr.enums import ResearchAnswerPurpose
-from onyx.auth.schemas import UserRole
-from onyx.configs.constants import MessageType
-from onyx.configs.constants import QAFeedbackType
-from onyx.context.search.enums import RecencyBiasSetting
-from onyx.context.search.models import SavedSearchDoc
+from onyx.chat.mention_models import RecordedMention
+from onyx.configs.constants import MessageType, QAFeedbackType
+from onyx.context.search.models import SavedSearchDoc, SearchDoc
 from onyx.db.enums import AccessType
-from onyx.server.documents.models import DocumentSource
-from onyx.server.documents.models import IndexAttemptSnapshot
-from onyx.server.documents.models import IndexingStatus
-from onyx.server.documents.models import InputType
+from onyx.server.documents.models import (
+    DocumentSource,
+    IndexAttemptSnapshot,
+    IndexingStatus,
+    InputType,
+)
+from onyx.tools.models import GeneratedImage
 
 """
 These data models are used to represent the data on the testing side of things.
@@ -39,6 +38,19 @@ class DATestPAT(BaseModel):
     created_at: str
     expires_at: str | None = None
     last_used_at: str | None = None
+    scopes: list[str] | None = None
+
+
+class DATestScimToken(BaseModel):
+    """SCIM bearer token model for testing."""
+
+    id: int
+    name: str
+    raw_token: str | None = None  # Only present on initial creation
+    token_display: str
+    is_active: bool
+    created_at: str
+    last_used_at: str | None = None
 
 
 class DATestAPIKey(BaseModel):
@@ -46,7 +58,7 @@ class DATestAPIKey(BaseModel):
     api_key_display: str
     api_key: str | None = None  # only present on initial creation
     api_key_name: str | None = None
-    api_key_role: UserRole
+    groups: list[dict] = []
 
     user_id: UUID
     headers: dict
@@ -57,7 +69,7 @@ class DATestUser(BaseModel):
     email: str
     password: str
     headers: dict
-    role: UserRole
+    is_admin: bool
     is_active: bool
     cookies: dict = {}
 
@@ -112,15 +124,27 @@ class DATestUserGroup(BaseModel):
 
 class DATestLLMProvider(BaseModel):
     id: int
-    name: str
+    name: str | None
     provider: str
     api_key: str
-    default_model_name: str
+    default_model_name: str | None = None
     is_public: bool
+    is_auto_mode: bool = False
     groups: list[int]
     personas: list[int]
     api_base: str | None = None
     api_version: str | None = None
+    model_configuration_ids: list[int] = []
+
+
+class DATestImageModel(BaseModel):
+    """A selected image model on an LLM provider."""
+
+    model_configuration_id: int
+    model_name: str
+    llm_provider_id: int
+    llm_provider_name: str | None
+    is_default: bool
 
 
 class DATestDocumentSet(BaseModel):
@@ -139,20 +163,15 @@ class DATestPersona(BaseModel):
     id: int
     name: str
     description: str
-    num_chunks: float
-    llm_relevance_filter: bool
     is_public: bool
-    llm_filter_extraction: bool
-    recency_bias: RecencyBiasSetting
     document_set_ids: list[int]
     tool_ids: list[int]
-    llm_model_provider_override: str | None
-    llm_model_version_override: str | None
+    default_model_configuration_id: int | None = None
     users: list[str]
     groups: list[int]
     label_ids: list[int]
+    is_featured: bool = False
 
-    # Embedded prompt fields (no longer separate prompt_ids)
     system_prompt: str | None = None
     task_prompt: str | None = None
     datetime_aware: bool = True
@@ -163,9 +182,10 @@ class DATestChatMessage(BaseModel):
     chat_session_id: UUID
     parent_message_id: int | None
     message: str
-    research_answer_purpose: ResearchAnswerPurpose | None = None
     message_type: MessageType | None = None
     files: list | None = None
+    mentions: list[RecordedMention] = []
+    reasoning_tokens: str | None = None
 
 
 class DATestChatSession(BaseModel):
@@ -179,16 +199,9 @@ class DAQueryHistoryEntry(DATestChatSession):
 
 
 class ToolName(str, Enum):
-    INTERNET_SEARCH = "internet_search"
-    INTERNAL_SEARCH = "run_search"
+    INTERNET_SEARCH = "web_search"
+    INTERNAL_SEARCH = "internal_search"
     IMAGE_GENERATION = "generate_image"
-
-
-class GeneratedImage(BaseModel):
-    file_id: str
-    url: str
-    revised_prompt: str
-    shape: str | None = None
 
 
 class ToolResult(BaseModel):
@@ -199,20 +212,32 @@ class ToolResult(BaseModel):
     images: list[GeneratedImage] = Field(default_factory=list)
 
 
+class ToolCallDebug(BaseModel):
+    tool_call_id: str
+    tool_name: str
+    tool_args: dict[str, Any]
+
+
 class ErrorResponse(BaseModel):
     error: str
     stack_trace: str
+    error_code: str | None = None
+    details: dict[str, Any] = Field(default_factory=dict)
 
 
 class StreamedResponse(BaseModel):
     full_message: str
     assistant_message_id: int
-    top_documents: list[SavedSearchDoc]
+    mentions: list[RecordedMention]
+    top_documents: list[SearchDoc]
     used_tools: list[ToolResult]
+    tool_call_debug: list[ToolCallDebug] = Field(default_factory=list)
     error: ErrorResponse | None = None
 
-    # Track heartbeat packets for image generation and other tools
     heartbeat_packets: list[dict[str, Any]]
+
+    # Every placed packet in stream order, as {"placement": {...}, "obj": {...}}
+    packets: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class DATestGatingType(str, Enum):
@@ -224,13 +249,12 @@ class DATestGatingType(str, Enum):
 class DATestSettings(BaseModel):
     """General settings"""
 
-    # is float to allow for fractional days for easier automated testing
     maximum_chat_retention_days: float | None = None
     gpu_enabled: bool | None = None
     product_gating: DATestGatingType = DATestGatingType.NONE
     anonymous_user_enabled: bool | None = None
-    image_extraction_and_analysis_enabled: bool | None = False
-    search_time_image_analysis_enabled: bool | None = False
+    image_extraction_and_analysis_enabled: bool | None = True
+    disable_default_assistant: bool | None = None
 
 
 @dataclass
@@ -262,3 +286,38 @@ class DATestIndexAttempt:
             ),
             time_updated=datetime.fromisoformat(index_attempt.time_updated),
         )
+
+
+class DATestTool(BaseModel):
+    id: int
+    name: str
+    description: str
+    display_name: str
+    in_code_tool_id: str | None
+    enabled: bool
+
+
+class DATestDiscordGuildConfig(BaseModel):
+    """Discord guild config model for testing."""
+
+    id: int
+    registration_key: str | None = None  # Only present on creation
+    guild_id: int | None = None
+    guild_name: str | None = None
+    enabled: bool = True
+    default_persona_id: int | None = None
+
+
+class DATestDiscordChannelConfig(BaseModel):
+    """Discord channel config model for testing."""
+
+    id: int
+    guild_config_id: int
+    channel_id: int
+    channel_name: str
+    channel_type: str
+    is_private: bool
+    enabled: bool = False
+    thread_only_mode: bool = False
+    require_bot_invocation: bool = True
+    persona_override_id: int | None = None

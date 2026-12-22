@@ -1,86 +1,134 @@
 import asyncio
+import hashlib
 import json
-import os
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import as_completed
-from concurrent.futures import ThreadPoolExecutor
-from functools import partial
-from functools import wraps
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import partial, wraps
 from types import TracebackType
-from typing import Any
-from typing import cast
+from typing import Any, cast
 
-import aioboto3  # type: ignore
 import httpx
 import requests
-import voyageai  # type: ignore
+import voyageai
+from aiobotocore.session import get_session
 from cohere import AsyncClient as CohereAsyncClient
 from cohere.core.api_error import ApiError
-from google.oauth2 import service_account  # type: ignore
 from httpx import HTTPError
-from requests import JSONDecodeError
-from requests import RequestException
-from requests import Response
-from retry import retry
+from pydantic import SecretStr
+from requests import JSONDecodeError, RequestException, Response
+from tenacity import (
+    retry,
+    retry_if_exception,
+    retry_if_exception_type,
+    stop_after_attempt,
+)
 
-from onyx.configs.app_configs import INDEXING_EMBEDDING_MODEL_NUM_THREADS
-from onyx.configs.app_configs import LARGE_CHUNK_RATIO
-from onyx.configs.model_configs import BATCH_SIZE_ENCODE_CHUNKS
+from onyx.configs.app_configs import (
+    INDEXING_EMBEDDING_MODEL_NUM_THREADS,
+    LARGE_CHUNK_RATIO,
+)
 from onyx.configs.model_configs import (
+    BATCH_SIZE_ENCODE_CHUNKS,
     BATCH_SIZE_ENCODE_CHUNKS_FOR_API_EMBEDDING_SERVICES,
 )
-from onyx.configs.model_configs import DOC_EMBEDDING_CONTEXT_SIZE
 from onyx.connectors.models import ConnectorStopSignal
 from onyx.db.models import SearchSettings
 from onyx.indexing.indexing_heartbeat import IndexingHeartbeatInterface
-from onyx.natural_language_processing.constants import DEFAULT_COHERE_MODEL
-from onyx.natural_language_processing.constants import DEFAULT_OPENAI_MODEL
-from onyx.natural_language_processing.constants import DEFAULT_VERTEX_MODEL
-from onyx.natural_language_processing.constants import DEFAULT_VOYAGE_MODEL
-from onyx.natural_language_processing.constants import EmbeddingModelTextType
-from onyx.natural_language_processing.exceptions import CohereBillingLimitError
-from onyx.natural_language_processing.exceptions import ModelServerRateLimitError
-from onyx.natural_language_processing.utils import get_tokenizer
-from onyx.natural_language_processing.utils import tokenizer_trim_content
+from onyx.natural_language_processing.constants import (
+    DEFAULT_COHERE_MODEL,
+    DEFAULT_OPENAI_MODEL,
+    DEFAULT_VOYAGE_MODEL,
+    EmbeddingModelTextType,
+)
+from onyx.natural_language_processing.embedding_auth import (
+    ApiKeyEmbeddingAuth,
+    CloudEmbeddingAuth,
+    VertexEmbeddingAuth,
+    build_embedding_auth,
+)
+from onyx.natural_language_processing.embedding_providers.gemini import (
+    format_gemini_embedding_text,
+    is_gemini_embedding_2_model,
+)
+from onyx.natural_language_processing.embedding_providers.vertex import (
+    embed_with_vertex,
+)
+from onyx.natural_language_processing.embedding_rate_limit import (
+    EmbeddingWaitTimeoutError,
+    EmbeddingWaitTotals,
+    load_embedding_rate_limiter,
+)
+from onyx.natural_language_processing.embedding_request_policy import (
+    EmbeddingRequestPolicy,
+    EmbeddingRetryBackoff,
+)
+from onyx.natural_language_processing.exceptions import (
+    CohereBillingLimitError,
+    EmbeddingRequestFailedError,
+    EmbeddingRequestRejectedError,
+    ModelServerRateLimitError,
+)
+from onyx.natural_language_processing.utils import get_tokenizer, tokenizer_trim_content
+from onyx.server.metrics.embedding import (
+    observe_embedding_client,
+    track_embedding_in_progress,
+)
+from onyx.server.security.models import configured_server_ssrf_params
+from onyx.tracing.flows import LLMFlow
+from onyx.tracing.llm_utils import traced_llm_call
 from onyx.utils.logger import setup_logger
 from onyx.utils.search_nlp_models_utils import pass_aws_key
-from shared_configs.configs import API_BASED_EMBEDDING_TIMEOUT
-from shared_configs.configs import INDEXING_MODEL_SERVER_HOST
-from shared_configs.configs import INDEXING_MODEL_SERVER_PORT
-from shared_configs.configs import INDEXING_ONLY
-from shared_configs.configs import MODEL_SERVER_HOST
-from shared_configs.configs import MODEL_SERVER_PORT
-from shared_configs.configs import OPENAI_EMBEDDING_TIMEOUT
-from shared_configs.configs import SKIP_WARM_UP
-from shared_configs.configs import VERTEXAI_EMBEDDING_LOCAL_BATCH_SIZE
-from shared_configs.enums import EmbeddingProvider
-from shared_configs.enums import EmbedTextType
-from shared_configs.enums import RerankerProvider
-from shared_configs.model_server_models import ConnectorClassificationRequest
-from shared_configs.model_server_models import ConnectorClassificationResponse
-from shared_configs.model_server_models import ContentClassificationPrediction
-from shared_configs.model_server_models import Embedding
-from shared_configs.model_server_models import EmbedRequest
-from shared_configs.model_server_models import EmbedResponse
-from shared_configs.model_server_models import InformationContentClassificationResponses
-from shared_configs.model_server_models import IntentRequest
-from shared_configs.model_server_models import IntentResponse
-from shared_configs.model_server_models import RerankRequest
-from shared_configs.model_server_models import RerankResponse
+from onyx.utils.text_processing import remove_invalid_unicode_chars
+from onyx.utils.timing import log_function_time
+from onyx.utils.url import SSRFException, SSRFGuardAsyncClient
+from shared_configs.configs import (
+    API_BASED_EMBEDDING_TIMEOUT,
+    DOC_EMBEDDING_CONTEXT_SIZE,
+    INDEXING_ONLY,
+    MODEL_SERVER_CONNECT_TIMEOUT,
+    MODEL_SERVER_HOST,
+    MODEL_SERVER_PORT,
+    MODEL_SERVER_READ_TIMEOUT,
+    OPENAI_EMBEDDING_TIMEOUT,
+    SKIP_WARM_UP,
+)
+from shared_configs.enums import EmbeddingProvider, EmbedTextType, RerankerProvider
+from shared_configs.model_server_models import (
+    Embedding,
+    EmbedRequest,
+    EmbedResponse,
+    RerankRequest,
+    RerankResponse,
+)
 from shared_configs.utils import batch_list
 
 logger = setup_logger()
 
-# If we are not only indexing, dont want retry very long
-_RETRY_DELAY = 10 if INDEXING_ONLY else 0.1
-_RETRY_TRIES = 10 if INDEXING_ONLY else 2
+# If we are not only indexing, dont want retry very long.
+# Indexing path: wait_exponential(multiplier=1, max=60) gives waits of
+# 1, 2, 4, 8, 16, 32, 60s before the cap repeats. With 8 attempts (7 waits)
+# we hit the 60s cap exactly once, totaling ~123s before giving up.
+_RETRY_DELAY = 1 if INDEXING_ONLY else 0.1
+_RETRY_TRIES = 8 if INDEXING_ONLY else 2
+_PASSAGE_RETRY_TRIES = 8
+# Model server: attempts for errors other than rate limits.
+_MODEL_SERVER_ERROR_TRIES = 3
+
+_QUERY_REQUEST_POLICY = EmbeddingRequestPolicy(
+    retry_backoff=EmbeddingRetryBackoff(scale_seconds=_RETRY_DELAY, max_seconds=60),
+    retry_tries=_RETRY_TRIES,
+)
+_PASSAGE_RETRY_BACKOFF = EmbeddingRetryBackoff(scale_seconds=5, max_seconds=60)
 
 # OpenAI only allows 2048 embeddings to be computed at once
 _OPENAI_MAX_INPUT_LEN = 2048
 # Cohere allows up to 96 embeddings in a single embedding calling
 _COHERE_MAX_INPUT_LEN = 96
+# Voyage caps total tokens per request (120k for voyage-4-large and
+# voyage-3-large). 128 full chunks stay under that at any chunk size we use.
+_VOYAGE_MAX_INPUT_LEN = 128
 
 # Authentication error string constants
 _AUTH_ERROR_401 = "401"
@@ -88,16 +136,101 @@ _AUTH_ERROR_UNAUTHORIZED = "unauthorized"
 _AUTH_ERROR_INVALID_API_KEY = "invalid api key"
 _AUTH_ERROR_PERMISSION = "permission"
 
+# Thread-local storage for event loops
+# This prevents creating thousands of event loops during batch processing,
+# which was causing severe memory leaks with API-based embedding providers
+_thread_local = threading.local()
+
+
+def _get_or_create_event_loop() -> asyncio.AbstractEventLoop:
+    """Get or create a thread-local event loop for API embedding calls.
+
+    This prevents creating a new event loop for every batch during embedding,
+    which was causing memory leaks. Instead, each thread reuses the same loop.
+
+    Returns:
+        asyncio.AbstractEventLoop: The thread-local event loop.
+    """
+    if (
+        not hasattr(_thread_local, "loop")
+        or _thread_local.loop is None
+        or _thread_local.loop.is_closed()
+    ):
+        _thread_local.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(_thread_local.loop)
+    return _thread_local.loop
+
+
+def cleanup_embedding_thread_locals() -> None:
+    """Clean up thread-local event loops to prevent memory leaks.
+
+    This should be called after each task completes to ensure that
+    event loops and their associated resources are properly released.
+    Thread-local storage persists across Celery tasks when using the
+    thread pool, so explicit cleanup is necessary.
+
+    NOTE: This must be called from the SAME thread that created the event loop.
+    For ThreadPoolExecutor-based embedding, this cleanup happens automatically
+    via the _cleanup_thread_local wrapper.
+    """
+    if hasattr(_thread_local, "loop") and _thread_local.loop is not None:
+        loop = _thread_local.loop
+        if not loop.is_closed():
+            # Cancel all pending tasks in the event loop
+            try:
+                # Ensure loop is set as current event loop before accessing tasks
+                asyncio.set_event_loop(loop)
+                pending = asyncio.all_tasks(loop)
+                if pending:
+                    logger.debug(
+                        "Cleaning up event loop with %s pending tasks in thread %s",
+                        len(pending),
+                        threading.current_thread().name,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    # Run the loop briefly to allow cancelled tasks to complete
+                    loop.run_until_complete(
+                        asyncio.gather(*pending, return_exceptions=True)
+                    )
+            except Exception as e:
+                # If gathering tasks fails, just close the loop
+                logger.debug("Error gathering tasks during cleanup: %s", e)
+
+            # Close the event loop
+            loop.close()
+            logger.debug(
+                "Closed event loop in thread %s", threading.current_thread().name
+            )
+
+        # Clear the thread-local reference
+        _thread_local.loop = None
+
+
+def _cleanup_thread_local(func: Callable) -> Callable:
+    """Decorator to ensure thread-local cleanup after function execution.
+
+    This wraps functions that run in ThreadPoolExecutor threads to ensure
+    that thread-local event loops are cleaned up after each execution,
+    preventing memory leaks from persistent thread-local storage.
+    """
+
+    @wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return func(*args, **kwargs)
+        finally:
+            # Clean up thread-local event loop after this thread's work is done
+            cleanup_embedding_thread_locals()
+
+    return wrapper
+
 
 WARM_UP_STRINGS = [
     "Onyx is amazing!",
     "Check out our easy deployment guide at",
     "https://docs.onyx.app/deployment/getting_started/quickstart",
 ]
-
-
-def clean_model_name(model_str: str) -> str:
-    return model_str.replace("/", "_").replace("-", "_").replace(".", "_")
 
 
 def build_model_server_url(
@@ -132,6 +265,49 @@ def is_authentication_error(error: Exception) -> bool:
     )
 
 
+# Bifrost model IDs are `<provider>/<model>`; these routes accept `task_type`.
+_BIFROST_GOOGLE_MODEL_PREFIXES: tuple[str, ...] = ("gemini/", "vertex/")
+_BIFROST_OPENAI_MODEL_PREFIXES: tuple[str, ...] = ("openai/", "azure/")
+# Bifrost forwards a batch upstream unsplit; Cohere's cap is a safe default.
+_BIFROST_DEFAULT_MAX_INPUT_LEN: int = _COHERE_MAX_INPUT_LEN
+_BIFROST_MAX_CONCURRENT_REQUESTS: int = 8
+_BIFROST_RETRYABLE_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+# Client errors that are not a verdict on the request itself.
+_BIFROST_NON_FINAL_STATUSES: frozenset[int] = frozenset({401, 408, 429})
+
+
+def _bifrost_batch_size(model_name: str) -> int:
+    # Bifrost releases up to v2.2.6 apply the task type to the first input of a
+    # Gemini/Vertex batch only, so send one input per request.
+    if model_name.startswith(_BIFROST_GOOGLE_MODEL_PREFIXES):
+        return 1
+    if model_name.startswith(_BIFROST_OPENAI_MODEL_PREFIXES):
+        return _OPENAI_MAX_INPUT_LEN
+    return _BIFROST_DEFAULT_MAX_INPUT_LEN
+
+
+def _is_retryable_bifrost_error(error: BaseException) -> bool:
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code in _BIFROST_RETRYABLE_STATUSES
+    # Timeouts are not retried: each one already waited the full timeout.
+    return isinstance(error, (httpx.ConnectError, httpx.RemoteProtocolError))
+
+
+def _bifrost_error_message(response: httpx.Response) -> str:
+    """The gateway's error text, e.g. "The model `gpt-6-luna` does not support embeddings."."""
+    try:
+        body: object = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        error: object = body.get("error")
+        if isinstance(error, dict):
+            message: object = error.get("message")
+            if isinstance(message, str):
+                return message
+    return response.text[:500] or f"HTTP {response.status_code}"
+
+
 def format_embedding_error(
     error: Exception,
     service_name: str,
@@ -154,6 +330,27 @@ def format_embedding_error(
     )
 
 
+def _extract_cohere_embeddings(response_embeddings: Any) -> list[Embedding]:
+    """Normalize Cohere's embed response across SDK versions.
+
+    v3 models return ``response.embeddings`` as a flat ``list[list[float]]``.
+    v4 and v5 models return an ``EmbedByTypeResponseEmbeddings`` object that carries
+    the embeddings under ``float_`` (and possibly other per-type buckets when
+    ``embedding_types`` is set). We always read the float bucket here since
+    we never request alternate types.
+    """
+    if isinstance(response_embeddings, list):
+        return cast(list[Embedding], response_embeddings)
+
+    float_embeddings = getattr(  # ods: ignore[getattr]
+        response_embeddings, "float_", None
+    )
+    if isinstance(float_embeddings, list):
+        return cast(list[Embedding], float_embeddings)
+
+    raise RuntimeError("Unsupported Cohere embedding response format.")
+
+
 # Custom exception for authentication errors
 class AuthenticationError(Exception):
     """Raised when authentication fails with a provider."""
@@ -167,23 +364,48 @@ class AuthenticationError(Exception):
 class CloudEmbedding:
     def __init__(
         self,
-        api_key: str,
+        api_key: str | None,
         provider: EmbeddingProvider,
         api_url: str | None = None,
         api_version: str | None = None,
         timeout: int = API_BASED_EMBEDDING_TIMEOUT,
+        auth: CloudEmbeddingAuth | None = None,
+        policy: EmbeddingRequestPolicy = _QUERY_REQUEST_POLICY,
     ) -> None:
         self.provider = provider
+        self.policy = policy
         self.api_key = api_key
         self.api_url = api_url
         self.api_version = api_version
         self.timeout = timeout
-        self.http_client = httpx.AsyncClient(timeout=timeout)
+        self.auth = auth or build_embedding_auth(provider, api_key)
+        self.http_client: httpx.AsyncClient = SSRFGuardAsyncClient(
+            configured_server_ssrf_params(allow_loopback=True), timeout=timeout
+        )
         self._closed = False
-        self.sanitized_api_key = api_key[:4] + "********" + api_key[-4:]
+        self.sanitized_api_key = (
+            api_key[:4] + "********" + api_key[-4:] if api_key else None
+        )
+
+    def _resolve_optional_api_key(self) -> str | None:
+        """The API key, or None for a gateway that runs without auth."""
+        if not isinstance(self.auth, ApiKeyEmbeddingAuth):
+            raise ValueError("This provider does not use API-key authentication.")
+        api_key: SecretStr | None = self.auth.resolve_credentials().api_key
+        return api_key.get_secret_value() if api_key is not None else None
+
+    def _resolve_api_key(self) -> str:
+        api_key: str | None = self._resolve_optional_api_key()
+        if api_key is None:
+            raise ValueError("API key not provided for cloud model")
+        return api_key
 
     async def _embed_openai(
-        self, texts: list[str], model: str | None, reduced_dimension: int | None
+        self,
+        texts: list[str],
+        model: str | None,
+        reduced_dimension: int | None,
+        base_url: str | None = None,
     ) -> list[Embedding]:
         if not model:
             model = DEFAULT_OPENAI_MODEL
@@ -192,20 +414,40 @@ class CloudEmbedding:
 
         # Use the OpenAI specific timeout for this one
         client = openai.AsyncOpenAI(
-            api_key=self.api_key, timeout=OPENAI_EMBEDDING_TIMEOUT
+            api_key=self._resolve_api_key(),
+            timeout=OPENAI_EMBEDDING_TIMEOUT,
+            base_url=base_url,
+            # A configured base URL goes through an SSRF-guarded client, which
+            # follows redirects as the SDK's own client does.
+            http_client=(
+                SSRFGuardAsyncClient(
+                    configured_server_ssrf_params(allow_loopback=True),
+                    timeout=OPENAI_EMBEDDING_TIMEOUT,
+                    follow_redirects=True,
+                )
+                if base_url
+                else None
+            ),
+            max_retries=(
+                0 if self.policy.counts_every_request else openai.DEFAULT_MAX_RETRIES
+            ),
         )
 
         final_embeddings: list[Embedding] = []
 
-        for text_batch in batch_list(texts, _OPENAI_MAX_INPUT_LEN):
-            response = await client.embeddings.create(
-                input=text_batch,
-                model=model,
-                dimensions=reduced_dimension or openai.omit,
-            )
-            final_embeddings.extend(
-                [embedding.embedding for embedding in response.data]
-            )
+        async with client:
+            for text_batch in batch_list(texts, _OPENAI_MAX_INPUT_LEN):
+                response = await self.policy.send_async(
+                    partial(
+                        client.embeddings.create,
+                        input=text_batch,
+                        model=model,
+                        dimensions=reduced_dimension or openai.omit,
+                    )
+                )
+                final_embeddings.extend(
+                    [embedding.embedding for embedding in response.data]
+                )
         return final_embeddings
 
     async def _embed_cohere(
@@ -214,19 +456,29 @@ class CloudEmbedding:
         if not model:
             model = DEFAULT_COHERE_MODEL
 
-        client = CohereAsyncClient(api_key=self.api_key)
+        client = CohereAsyncClient(
+            api_key=self._resolve_api_key(),
+            max_retries=0 if self.policy.counts_every_request else None,
+        )
 
         final_embeddings: list[Embedding] = []
         for text_batch in batch_list(texts, _COHERE_MAX_INPUT_LEN):
             # Does not use the same tokenizer as the Onyx API server but it's approximately the same
             # empirically it's only off by a very few tokens so it's not a big deal
-            response = await client.embed(
-                texts=text_batch,
-                model=model,
-                input_type=embedding_type,
-                truncate="END",
+            response = await self.policy.send_async(
+                partial(
+                    client.embed,
+                    texts=text_batch,
+                    model=model,
+                    input_type=embedding_type,
+                    truncate="END",
+                    # Explicit float request — guarantees .float_ is populated
+                    # on Cohere's typed v4 response and keeps the contract
+                    # explicit on the older v3 endpoint too.
+                    embedding_types=["float"],
+                )
             )
-            final_embeddings.extend(cast(list[Embedding], response.embeddings))
+            final_embeddings.extend(_extract_cohere_embeddings(response.embeddings))
         return final_embeddings
 
     async def _embed_voyage(
@@ -236,29 +488,37 @@ class CloudEmbedding:
             model = DEFAULT_VOYAGE_MODEL
 
         client = voyageai.AsyncClient(
-            api_key=self.api_key, timeout=API_BASED_EMBEDDING_TIMEOUT
+            api_key=self._resolve_api_key(), timeout=API_BASED_EMBEDDING_TIMEOUT
         )
 
-        response = await client.embed(
-            texts=texts,
-            model=model,
-            input_type=embedding_type,
-            truncation=True,
-        )
-        return response.embeddings
+        final_embeddings: list[Embedding] = []
+        for text_batch in batch_list(texts, _VOYAGE_MAX_INPUT_LEN):
+            response = await self.policy.send_async(
+                partial(
+                    client.embed,
+                    texts=text_batch,
+                    model=model,
+                    input_type=embedding_type,
+                    truncation=True,
+                )
+            )
+            final_embeddings.extend(response.embeddings)
+        return final_embeddings
 
     async def _embed_azure(
         self, texts: list[str], model: str | None
     ) -> list[Embedding]:
         from litellm import aembedding
 
-        response = await aembedding(
-            model=model,
-            input=texts,
-            timeout=API_BASED_EMBEDDING_TIMEOUT,
-            api_key=self.api_key,
-            api_base=self.api_url,
-            api_version=self.api_version,
+        response = await self.policy.send_async(
+            lambda: aembedding(
+                model=model,
+                input=texts,
+                timeout=API_BASED_EMBEDDING_TIMEOUT,
+                api_key=self._resolve_api_key(),
+                api_base=self.api_url,
+                api_version=self.api_version,
+            )
         )
         embeddings = [embedding["embedding"] for embedding in response.data]
         return embeddings
@@ -270,73 +530,16 @@ class CloudEmbedding:
         embedding_type: str,
         reduced_dimension: int | None,
     ) -> list[Embedding]:
-        from google import genai  # type: ignore[import-untyped]
-        from google.genai import types as genai_types  # type: ignore[import-untyped]
-
-        if not model:
-            model = DEFAULT_VERTEX_MODEL
-
-        service_account_info = json.loads(self.api_key)
-        credentials = service_account.Credentials.from_service_account_info(
-            service_account_info
+        if not isinstance(self.auth, VertexEmbeddingAuth):
+            raise ValueError("Google embeddings require Vertex authentication.")
+        return await embed_with_vertex(
+            texts,
+            auth=self.auth,
+            policy=self.policy,
+            model=model,
+            embedding_type=embedding_type,
+            reduced_dimension=reduced_dimension,
         )
-        project_id = service_account_info["project_id"]
-        location = (
-            service_account_info.get("location")
-            or os.environ.get("GOOGLE_CLOUD_LOCATION")
-            or "us-central1"
-        )
-
-        client = genai.Client(
-            vertexai=True,
-            project=project_id,
-            location=location,
-            credentials=credentials,
-        )
-
-        embed_config = genai_types.EmbedContentConfig(
-            task_type=embedding_type,
-            output_dimensionality=reduced_dimension,
-            auto_truncate=True,
-        )
-
-        batches = [
-            texts[i : i + VERTEXAI_EMBEDDING_LOCAL_BATCH_SIZE]
-            for i in range(0, len(texts), VERTEXAI_EMBEDDING_LOCAL_BATCH_SIZE)
-        ]
-
-        async def _embed_batch(batch_texts: list[str]) -> list[Embedding]:
-            content_requests: list[Any] = [
-                genai_types.Content(parts=[genai_types.Part(text=text)])
-                for text in batch_texts
-            ]
-            response = await client.aio.models.embed_content(
-                model=model,
-                contents=content_requests,
-                config=embed_config,
-            )
-
-            if not response.embeddings:
-                raise RuntimeError("Received empty embeddings from Google GenAI.")
-
-            embeddings: list[Embedding] = []
-            for idx, embedding in enumerate(response.embeddings):
-                if embedding.values is None:
-                    raise RuntimeError(
-                        f"Missing embedding values for input at index {idx}."
-                    )
-                embeddings.append(embedding.values)
-            return embeddings
-
-        try:
-            results = await asyncio.gather(*[_embed_batch(batch) for batch in batches])
-            return [
-                embedding
-                for batch_embeddings in results
-                for embedding in batch_embeddings
-            ]
-        finally:
-            await client.aio.aclose()
 
     async def _embed_litellm_proxy(
         self, texts: list[str], model_name: str | None
@@ -344,27 +547,170 @@ class CloudEmbedding:
         if not model_name:
             raise ValueError("Model name is required for LiteLLM proxy embedding.")
 
-        if not self.api_url:
+        api_url: str | None = self.api_url
+        if not api_url:
             raise ValueError("API URL is required for LiteLLM proxy embedding.")
 
         headers = (
-            {} if not self.api_key else {"Authorization": f"Bearer {self.api_key}"}
+            {}
+            if not (api_key := self._resolve_optional_api_key())
+            else {"Authorization": f"Bearer {api_key}"}
         )
 
-        response = await self.http_client.post(
-            self.api_url,
-            json={
-                "model": model_name,
-                "input": texts,
-            },
-            headers=headers,
-        )
-        response.raise_for_status()
-        result = response.json()
+        async def post() -> httpx.Response:
+            response = await self.http_client.post(
+                api_url,
+                json={
+                    "model": model_name,
+                    "input": texts,
+                },
+                headers=headers,
+            )
+            response.raise_for_status()
+            return response
+
+        result = (await self.policy.send_async(post)).json()
         return [embedding["embedding"] for embedding in result["data"]]
 
-    @retry(tries=_RETRY_TRIES, delay=_RETRY_DELAY)
+    async def _embed_bifrost(
+        self,
+        texts: list[str],
+        model_name: str | None,
+        embedding_type: str,
+        reduced_dimension: int | None,
+    ) -> list[Embedding]:
+        if not model_name:
+            raise ValueError("Model name is required for Bifrost embedding.")
+
+        if not self.api_url:
+            raise ValueError("API URL is required for Bifrost embedding.")
+
+        api_base: str = self.api_url.strip().rstrip("/").removesuffix("/embeddings")
+        url: str = (
+            f"{api_base}/embeddings"
+            if api_base.endswith("/v1")
+            else f"{api_base}/v1/embeddings"
+        )
+        headers: dict[str, str] = (
+            {}
+            if not (api_key := self._resolve_optional_api_key())
+            else {"Authorization": f"Bearer {api_key}"}
+        )
+
+        model: str = model_name
+        is_google_model: bool = model.startswith(_BIFROST_GOOGLE_MODEL_PREFIXES)
+        is_gemini_embedding_2: bool = is_gemini_embedding_2_model(model)
+
+        async def send(payload: dict[str, Any]) -> httpx.Response:
+            response: httpx.Response = await self.http_client.post(
+                url, json=payload, headers=headers
+            )
+            if response.status_code == 429:
+                response.raise_for_status()
+            return response
+
+        # Retry one request here. A request that still fails escapes the outer
+        # retry in `embed`, so inputs that already succeeded are not embedded again.
+        @retry(
+            retry=retry_if_exception(_is_retryable_bifrost_error),
+            stop=stop_after_attempt(self.policy.retry_tries),
+            wait=self.policy.retry_backoff.wait(),
+            reraise=True,
+        )
+        async def post(payload: dict[str, Any]) -> httpx.Response:
+            response = await self.policy.send_async(lambda: send(payload))
+            if (
+                response.is_client_error
+                and response.status_code not in _BIFROST_NON_FINAL_STATUSES
+            ):
+                raise EmbeddingRequestRejectedError(_bifrost_error_message(response))
+            response.raise_for_status()
+            return response
+
+        async def embed_batch(text_batch: list[str]) -> list[Embedding]:
+            payload: dict[str, Any] = {
+                "model": model,
+                "input": [
+                    format_gemini_embedding_text(
+                        text=text, model=model, embedding_type=embedding_type
+                    )
+                    for text in text_batch
+                ],
+            }
+            # Bifrost strips `task_type` for OpenAI, but other upstreams may reject it.
+            if is_google_model and not is_gemini_embedding_2:
+                payload["task_type"] = embedding_type
+                # Bifrost releases up to v2.2.6 read Gemini's task type only from `taskType`.
+                if model.startswith("gemini/"):
+                    payload["taskType"] = embedding_type
+            if reduced_dimension:
+                payload["dimensions"] = reduced_dimension
+
+            try:
+                response: httpx.Response = await post(payload)
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code == 401:
+                    raise
+                raise EmbeddingRequestFailedError(
+                    f"HTTP {e.response.status_code}: {_bifrost_error_message(e.response)}"
+                ) from e
+            except (httpx.HTTPError, SSRFException) as e:
+                raise EmbeddingRequestFailedError(f"{type(e).__name__}: {e}") from e
+            data: list[dict[str, Any]] = sorted(
+                response.json()["data"], key=lambda item: item["index"]
+            )
+            if len(data) != len(text_batch):
+                raise EmbeddingRequestFailedError(
+                    f"Bifrost returned {len(data)} embeddings for {len(text_batch)} inputs."
+                )
+            return [item["embedding"] for item in data]
+
+        semaphore: asyncio.Semaphore = asyncio.Semaphore(
+            _BIFROST_MAX_CONCURRENT_REQUESTS
+        )
+
+        async def embed_batch_bounded(text_batch: list[str]) -> list[Embedding]:
+            async with semaphore:
+                return await embed_batch(text_batch)
+
+        results: list[list[Embedding] | BaseException] = await asyncio.gather(
+            *(
+                embed_batch_bounded(text_batch)
+                for text_batch in batch_list(texts, _bifrost_batch_size(model))
+            ),
+            return_exceptions=True,
+        )
+        final_embeddings: list[Embedding] = []
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+            final_embeddings.extend(result)
+        return final_embeddings
+
     async def embed(
+        self,
+        *,
+        texts: list[str],
+        text_type: EmbedTextType,
+        model_name: str | None = None,
+        deployment_name: str | None = None,
+        reduced_dimension: int | None = None,
+    ) -> list[Embedding]:
+        embed_with_retries = retry(
+            retry=retry_if_exception_type(RuntimeError),
+            stop=stop_after_attempt(self.policy.retry_tries),
+            wait=self.policy.retry_backoff.wait(),
+            reraise=True,
+        )(self._embed_once)
+        return await embed_with_retries(
+            texts=texts,
+            text_type=text_type,
+            model_name=model_name,
+            deployment_name=deployment_name,
+            reduced_dimension=reduced_dimension,
+        )
+
+    async def _embed_once(
         self,
         *,
         texts: list[str],
@@ -378,6 +724,14 @@ class CloudEmbedding:
         try:
             if self.provider == EmbeddingProvider.OPENAI:
                 return await self._embed_openai(texts, model_name, reduced_dimension)
+            elif self.provider == EmbeddingProvider.OPENAI_COMPATIBLE:
+                if not model_name or not self.api_url:
+                    raise ValueError(
+                        "Model name and API base URL are required for OpenAI-compatible embedding."
+                    )
+                return await self._embed_openai(
+                    texts, model_name, reduced_dimension, base_url=self.api_url
+                )
             elif self.provider == EmbeddingProvider.AZURE:
                 return await self._embed_azure(texts, f"azure/{deployment_name}")
             elif self.provider == EmbeddingProvider.LITELLM:
@@ -392,10 +746,21 @@ class CloudEmbedding:
                 return await self._embed_vertex(
                     texts, model_name, embedding_type, reduced_dimension
                 )
+            elif self.provider == EmbeddingProvider.BIFROST:
+                return await self._embed_bifrost(
+                    texts, model_name, embedding_type, reduced_dimension
+                )
             else:
                 raise ValueError(f"Unsupported provider: {self.provider}")
         except openai.AuthenticationError:
-            raise AuthenticationError(provider="OpenAI")
+            raise AuthenticationError(provider=self.provider.value)
+        except (ConnectorStopSignal, EmbeddingWaitTimeoutError):
+            # Raised while waiting for a rate limit; never retried.
+            raise
+        except EmbeddingRequestFailedError:
+            # The provider client already retried, or the provider refused the
+            # request itself; retrying the whole call would resend good inputs.
+            raise
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 401:
                 raise AuthenticationError(provider=str(self.provider))
@@ -408,8 +773,13 @@ class CloudEmbedding:
                 sanitized_api_key=self.sanitized_api_key,
                 status_code=e.response.status_code,
             )
-            logger.error(error_string)
-            logger.debug(f"Exception texts: {texts}")
+            # Log at warning because the retry in `embed` will re-invoke us
+            # on failure — an ERROR-level log here floods Sentry with up to
+            # _RETRY_TRIES duplicate events per failing batch (rate limits,
+            # transient provider outages). The final failure surfaces via
+            # the RuntimeError below and is logged by the caller.
+            logger.warning(error_string)
+            logger.debug("Exception texts: %s", texts)
 
             raise RuntimeError(error_string)
         except Exception as e:
@@ -423,8 +793,8 @@ class CloudEmbedding:
                 self.provider,
                 sanitized_api_key=self.sanitized_api_key,
             )
-            logger.error(error_string)
-            logger.debug(f"Exception texts: {texts}")
+            logger.warning(error_string)
+            logger.debug("Exception texts: %s", texts)
 
             raise RuntimeError(error_string)
 
@@ -435,7 +805,7 @@ class CloudEmbedding:
         api_url: str | None = None,
         api_version: str | None = None,
     ) -> "CloudEmbedding":
-        logger.debug(f"Creating Embedding instance for provider: {provider}")
+        logger.debug("Creating Embedding instance for provider: %s", provider)
         return CloudEmbedding(api_key, provider, api_url, api_version)
 
     async def aclose(self) -> None:
@@ -475,8 +845,7 @@ async def cohere_rerank_api(
     except ApiError as err:
         if err.status_code == 402:
             logger.warning(
-                "Cohere rerank request rejected due to billing cap. "
-                "Falling back to retrieval ordering until billing resets."
+                "Cohere rerank request rejected due to billing cap. Falling back to retrieval ordering until billing resets."
             )
             raise CohereBillingLimitError(
                 "Cohere billing limit reached for reranking"
@@ -495,11 +864,12 @@ async def cohere_rerank_aws(
     aws_access_key_id: str,
     aws_secret_access_key: str,
 ) -> list[float]:
-    session = aioboto3.Session(
-        aws_access_key_id=aws_access_key_id, aws_secret_access_key=aws_secret_access_key
-    )
-    async with session.client(
-        "bedrock-runtime", region_name=region_name
+    session = get_session()
+    async with session.create_client(
+        "bedrock-runtime",
+        region_name=region_name,
+        aws_access_key_id=aws_access_key_id,
+        aws_secret_access_key=aws_secret_access_key,
     ) as bedrock_client:
         body = json.dumps(
             {
@@ -530,7 +900,9 @@ async def litellm_rerank(
     query: str, docs: list[str], api_url: str, model_name: str, api_key: str | None
 ) -> list[float]:
     headers = {} if not api_key else {"Authorization": f"Bearer {api_key}"}
-    async with httpx.AsyncClient() as client:
+    async with SSRFGuardAsyncClient(
+        configured_server_ssrf_params(allow_loopback=True)
+    ) as client:
         response = await client.post(
             api_url,
             json={
@@ -565,7 +937,9 @@ class EmbeddingModel:
         api_version: str | None = None,
         deployment_name: str | None = None,
         reduced_dimension: int | None = None,
+        auth: CloudEmbeddingAuth | None = None,
     ) -> None:
+        self.query_embedding_cache_key: str | None = None
         self.api_key = api_key
         self.provider_type = provider_type
         self.query_prefix = query_prefix
@@ -577,10 +951,17 @@ class EmbeddingModel:
         self.api_version = api_version
         self.deployment_name = deployment_name
         self.reduced_dimension = reduced_dimension
+        self.auth = (
+            auth or build_embedding_auth(provider_type, api_key)
+            if provider_type is not None
+            else None
+        )
         self.tokenizer = get_tokenizer(
             model_name=model_name, provider_type=provider_type
         )
         self.callback = callback
+        # Time this model's requests spent waiting on rate limits.
+        self.wait_totals = EmbeddingWaitTotals()
 
         # Only build model server endpoint for local models
         if self.provider_type is None:
@@ -595,16 +976,15 @@ class EmbeddingModel:
     async def _make_direct_api_call(
         self,
         embed_request: EmbedRequest,
-        tenant_id: str | None = None,
-        request_id: str | None = None,
+        policy: EmbeddingRequestPolicy = _QUERY_REQUEST_POLICY,
     ) -> EmbedResponse:
         """Make direct API call to cloud provider, bypassing model server."""
         if self.provider_type is None:
             raise ValueError("Provider type is required for direct API calls")
 
-        if self.api_key is None:
-            logger.error("API key not provided for cloud model")
-            raise RuntimeError("API key not provided for cloud model")
+        if self.auth is None:
+            raise ValueError("Authentication is required for cloud embeddings.")
+        self.auth.validate_credentials()
 
         # Check for prefix usage with cloud models
         if embed_request.manual_query_prefix or embed_request.manual_passage_prefix:
@@ -625,14 +1005,19 @@ class EmbeddingModel:
         total_chars = sum(len(text) for text in embed_request.texts)
 
         logger.info(
-            f"Embedding {len(embed_request.texts)} texts with {total_chars} total characters with provider: {self.provider_type}"
+            "Embedding %s texts with %s total characters with provider: %s",
+            len(embed_request.texts),
+            total_chars,
+            self.provider_type,
         )
 
         async with CloudEmbedding(
-            api_key=self.api_key,
+            api_key=self.api_key or "",
             provider=self.provider_type,
             api_url=self.api_url,
             api_version=self.api_version,
+            auth=self.auth,
+            policy=policy,
         ) as cloud_model:
             embeddings = await cloud_model.embed(
                 texts=embed_request.texts,
@@ -651,11 +1036,11 @@ class EmbeddingModel:
 
         elapsed = time.monotonic() - start_time
         logger.info(
-            f"event=embedding_provider "
-            f"texts={len(embed_request.texts)} "
-            f"chars={total_chars} "
-            f"provider={self.provider_type} "
-            f"elapsed={elapsed:.2f}"
+            "event=embedding_provider texts=%s chars=%s provider=%s elapsed=%s",
+            len(embed_request.texts),
+            total_chars,
+            self.provider_type,
+            format(elapsed, ".2f"),
         )
 
         return EmbedResponse(embeddings=embeddings)
@@ -665,11 +1050,12 @@ class EmbeddingModel:
         embed_request: EmbedRequest,
         tenant_id: str | None = None,
         request_id: str | None = None,
+        policy: EmbeddingRequestPolicy = _QUERY_REQUEST_POLICY,
     ) -> EmbedResponse:
         if self.embed_server_endpoint is None:
             raise ValueError("Model server endpoint is not configured for local models")
 
-        # Store the endpoint in a local variable to help mypy understand it's not None
+        # Store the endpoint in a local variable to help the type-checker understand it's not None
         endpoint = self.embed_server_endpoint
 
         def _make_request() -> Response:
@@ -680,46 +1066,47 @@ class EmbeddingModel:
             if request_id:
                 headers["X-Onyx-Request-ID"] = request_id
 
-            response = requests.post(
-                endpoint,
-                headers=headers,
-                json=embed_request.model_dump(),
-            )
-            # signify that this is a rate limit error
-            if response.status_code == 429:
-                raise ModelServerRateLimitError(response.text)
+            def post() -> Response:
+                response = requests.post(
+                    endpoint,
+                    headers=headers,
+                    json=embed_request.model_dump(),
+                    timeout=(MODEL_SERVER_CONNECT_TIMEOUT, MODEL_SERVER_READ_TIMEOUT),
+                )
+                if response.status_code == 429:
+                    raise ModelServerRateLimitError(response.text)
+                return response
 
+            response = policy.send(post)
             response.raise_for_status()
             return response
 
         final_make_request_func = _make_request
 
-        # if the text type is a passage, add some default
-        # retries + handling for rate limiting
+        # Passage requests retry errors here. A 429 never reaches this retry:
+        # the passage policy blocks on it in `policy.send`.
         if embed_request.text_type == EmbedTextType.PASSAGE:
             final_make_request_func = retry(
-                tries=3,
-                delay=5,
-                exceptions=(RequestException, ValueError, JSONDecodeError),
+                retry=retry_if_exception_type(
+                    (RequestException, ValueError, JSONDecodeError)
+                ),
+                stop=stop_after_attempt(_MODEL_SERVER_ERROR_TRIES),
+                wait=policy.retry_backoff.wait(),
+                reraise=True,
             )(final_make_request_func)
-            # use 10 second delay as per Azure suggestion
-            final_make_request_func = retry(
-                tries=10, delay=10, exceptions=ModelServerRateLimitError
-            )(final_make_request_func)
-
-        response: Response | None = None
 
         try:
             response = final_make_request_func()
             return EmbedResponse(**response.json())
         except requests.HTTPError as e:
-            if not response:
+            # raise_for_status() raised, so the failed response is only on the error.
+            if e.response is None:
                 raise HTTPError("HTTP error occurred - response is None.") from e
 
             try:
-                error_detail = response.json().get("detail", str(e))
+                error_detail = e.response.json().get("detail", str(e))
             except Exception:
-                error_detail = response.text
+                error_detail = e.response.text
             raise HTTPError(f"HTTP error occurred: {error_detail}") from e
         except requests.RequestException as e:
             raise HTTPError(f"Request failed: {str(e)}") from e
@@ -735,14 +1122,30 @@ class EmbeddingModel:
         request_id: str | None = None,
     ) -> list[Embedding]:
         text_batches = batch_list(texts, batch_size)
+        # Resolved here, not in the worker threads, which lack the tenant
+        # context. Only indexing waits for the rate limit; queries never block.
+        policy = (
+            EmbeddingRequestPolicy(
+                retry_backoff=_PASSAGE_RETRY_BACKOFF,
+                retry_tries=_PASSAGE_RETRY_TRIES,
+                rate_limiter=load_embedding_rate_limiter(),
+                should_stop=self.callback.should_stop if self.callback else None,
+                block_on_provider_rate_limit=True,
+                wait_totals=self.wait_totals,
+            )
+            if text_type == EmbedTextType.PASSAGE
+            else _QUERY_REQUEST_POLICY
+        )
+        num_of_batches = len(text_batches)
 
-        logger.debug(f"Encoding {len(texts)} texts in {len(text_batches)} batches")
+        logger.debug("Encoding %s texts in %s batches.", len(texts), num_of_batches)
 
         embeddings: list[Embedding] = []
 
+        @_cleanup_thread_local
         def process_batch(
             batch_idx: int,
-            batch_len: int,
+            num_of_batches: int,
             text_batch: list[str],
             tenant_id: str | None = None,
             request_id: str | None = None,
@@ -769,77 +1172,142 @@ class EmbeddingModel:
                 reduced_dimension=self.reduced_dimension,
             )
 
+            num_texts = len(text_batch)
+            num_chars = sum(len(t) for t in text_batch)
             start_time = time.monotonic()
-
-            # Route between direct API calls and model server calls
-            if self.provider_type is not None:
-                # For API providers, make direct API call
-                loop = asyncio.new_event_loop()
-                try:
-                    asyncio.set_event_loop(loop)
-                    response = loop.run_until_complete(
-                        self._make_direct_api_call(
-                            embed_request, tenant_id=tenant_id, request_id=request_id
+            response: EmbedResponse
+            success = False
+            embed_flow = (
+                LLMFlow.EMBED_PASSAGE
+                if text_type == EmbedTextType.PASSAGE
+                else LLMFlow.EMBED_QUERY
+            )
+            try:
+                with (
+                    traced_llm_call(
+                        flow=embed_flow,
+                        model=self.model_name or "",
+                        provider=(
+                            self.provider_type.value
+                            if self.provider_type
+                            else "model_server"
+                        ),
+                        extra_config={
+                            "num_texts": str(num_texts),
+                            "num_chars": str(num_chars),
+                        },
+                    ),
+                    track_embedding_in_progress(self.provider_type, text_type),
+                ):
+                    # Route between direct API calls and model server calls.
+                    if self.provider_type is not None:
+                        # For API providers, make direct API call.
+                        try:
+                            # Detect if this code is being called from an event
+                            # loop or not.
+                            asyncio.get_running_loop()
+                        except RuntimeError:
+                            # This code is being called synchronously, safe to
+                            # use run_until_complete.
+                            # Use thread-local event loop to prevent memory
+                            # leaks from creating thousands of event loops
+                            # during batch processing.
+                            loop = _get_or_create_event_loop()
+                            response = loop.run_until_complete(
+                                self._make_direct_api_call(embed_request, policy)
+                            )
+                        else:
+                            # This code is being called from an event loop,
+                            # can't block on it from the same thread without
+                            # deadlocking. Run in a separate thread with its
+                            # own loop.
+                            with ThreadPoolExecutor(max_workers=1) as pool:
+                                response = cast(
+                                    EmbedResponse,
+                                    pool.submit(
+                                        asyncio.run,
+                                        self._make_direct_api_call(
+                                            embed_request, policy
+                                        ),
+                                    ).result(),
+                                )
+                    else:
+                        # For local models, use model server.
+                        response = self._make_model_server_request(
+                            embed_request,
+                            tenant_id=tenant_id,
+                            request_id=request_id,
+                            policy=policy,
                         )
-                    )
-                finally:
-                    loop.close()
-            else:
-                # For local models, use model server
-                response = self._make_model_server_request(
-                    embed_request, tenant_id=tenant_id, request_id=request_id
+                success = True
+            finally:
+                processing_time = time.monotonic() - start_time
+                observe_embedding_client(
+                    provider=self.provider_type,
+                    text_type=text_type,
+                    duration_s=processing_time,
+                    num_texts=num_texts,
+                    num_chars=num_chars,
+                    success=success,
                 )
 
-            end_time = time.monotonic()
-
-            processing_time = end_time - start_time
             logger.debug(
-                f"EmbeddingModel.process_batch: Batch {batch_idx}/{batch_len} processing time: {processing_time:.2f} seconds"
+                "process_batch: Batch idx %s, total num %s, processing time: %ss.",
+                batch_idx,
+                num_of_batches,
+                format(processing_time, ".2f"),
             )
 
             return batch_idx, response.embeddings
 
-        # only multi thread if:
-        #   1. num_threads is greater than 1
-        #   2. we are using an API-based embedding model (provider_type is not None)
-        #   3. there are more than 1 batch (no point in threading if only 1)
+        # Only multi-thread if:
+        #  1. num_threads is greater than 1.
+        #  2. we are using an API-based embedding model (provider_type is not
+        #     None).
+        #  3. there is more than 1 batch (no point in threading if only 1).
         if num_threads >= 1 and self.provider_type and len(text_batches) > 1:
             with ThreadPoolExecutor(max_workers=num_threads) as executor:
-                future_to_batch = {
+                # NOTE: Be careful with closures, we explicitly pass in idx and
+                # batch here because if we were to pass them in via enclosing
+                # scope, they would be passed in as references not values and
+                # would be evaluated at lambda execution time, in which case
+                # every lambda would point to the same values for idx and batch.
+                futures = [
                     executor.submit(
-                        partial(
-                            process_batch,
-                            idx,
-                            len(text_batches),
-                            batch,
+                        lambda idx, batch: process_batch(
+                            batch_idx=idx,
+                            num_of_batches=num_of_batches,
+                            text_batch=batch,
                             tenant_id=tenant_id,
                             request_id=request_id,
-                        )
-                    ): idx
-                    for idx, batch in enumerate(text_batches, start=1)
-                }
+                        ),
+                        idx,
+                        batch,
+                    )
+                    for idx, batch in enumerate(text_batches)
+                ]
 
-                # Collect results in order
+                # Collect results in order.
                 batch_results: list[tuple[int, list[Embedding]]] = []
-                for future in as_completed(future_to_batch):
+                for future in as_completed(futures):
                     try:
                         result = future.result()
                         batch_results.append(result)
                     except Exception as e:
-                        logger.exception("Embedding model failed to process batch")
+                        logger.exception("Embedding model failed to process batch.")
                         raise e
 
-                # Sort by batch index and extend embeddings
+                # Sort by batch index and extend embeddings.
                 batch_results.sort(key=lambda x: x[0])
                 for _, batch_embeddings in batch_results:
                     embeddings.extend(batch_embeddings)
         else:
-            # Original sequential processing
-            for idx, text_batch in enumerate(text_batches, start=1):
+            # Original sequential processing.
+            for idx, text_batch in enumerate(text_batches):
                 _, batch_embeddings = process_batch(
-                    idx,
-                    len(text_batches),
-                    text_batch,
+                    batch_idx=idx,
+                    num_of_batches=num_of_batches,
+                    text_batch=text_batch,
                     tenant_id=tenant_id,
                     request_id=request_id,
                 )
@@ -847,6 +1315,7 @@ class EmbeddingModel:
 
         return embeddings
 
+    @log_function_time(debug_only=True)
     def encode(
         self,
         texts: list[str],
@@ -877,6 +1346,10 @@ class EmbeddingModel:
                 for text in texts
             ]
 
+        # Remove invalid Unicode characters (e.g., unpaired surrogates from malformed documents)
+        # that would cause UTF-8 encoding errors when sent to embedding providers
+        texts = [remove_invalid_unicode_chars(text) or "<>" for text in texts]
+
         batch_size = (
             api_embedding_batch_size
             if self.provider_type
@@ -899,8 +1372,9 @@ class EmbeddingModel:
         server_host: str,  # Changes depending on indexing or inference
         server_port: int,
         retrim_content: bool = False,
+        callback: IndexingHeartbeatInterface | None = None,
     ) -> "EmbeddingModel":
-        return cls(
+        model = cls(
             server_host=server_host,
             server_port=server_port,
             model_name=search_settings.model_name,
@@ -914,7 +1388,39 @@ class EmbeddingModel:
             api_version=search_settings.api_version,
             deployment_name=search_settings.deployment_name,
             reduced_dimension=search_settings.reduced_dimension,
+            callback=callback,
+            auth=(
+                build_embedding_auth(
+                    search_settings.provider_type,
+                    search_settings.api_key,
+                    search_settings.cloud_provider.vertex_config
+                    if search_settings.cloud_provider is not None
+                    else None,
+                )
+                if search_settings.provider_type is not None
+                else None
+            ),
         )
+        if search_settings.id is not None:
+            # Provider edits can change the effective deployment without a new settings ID.
+            provider = search_settings.cloud_provider
+            identity = (
+                search_settings.id,
+                model.model_name,
+                model.provider_type,
+                model.query_prefix,
+                model.normalize,
+                model.reduced_dimension,
+                model.api_url,
+                model.api_version,
+                model.deployment_name,
+                model.api_key,
+                provider.vertex_config if provider else None,
+            )
+            model.query_embedding_cache_key = hashlib.sha256(
+                json.dumps(identity, sort_keys=True).encode()
+            ).hexdigest()
+        return model
 
 
 class RerankingModel:
@@ -980,138 +1486,57 @@ class RerankingModel:
             raise ValueError(f"Unsupported reranking provider: {self.provider_type}")
 
     def predict(self, query: str, passages: list[str]) -> list[float]:
-        # Route between direct API calls and model server calls
-        if self.provider_type is not None:
-            # For API providers, make direct API call
-            loop = asyncio.new_event_loop()
-            try:
-                asyncio.set_event_loop(loop)
-                return loop.run_until_complete(
-                    self._make_direct_rerank_call(query, passages)
+        with traced_llm_call(
+            flow=LLMFlow.RERANK,
+            model=self.model_name,
+            provider=(
+                self.provider_type.value if self.provider_type else "model_server"
+            ),
+            extra_config={"num_passages": str(len(passages))},
+        ):
+            # Route between direct API calls and model server calls
+            if self.provider_type is not None:
+                # For API providers, make direct API call
+                loop = asyncio.new_event_loop()
+                try:
+                    asyncio.set_event_loop(loop)
+                    return loop.run_until_complete(
+                        self._make_direct_rerank_call(query, passages)
+                    )
+                finally:
+                    loop.close()
+            else:
+                # For local models, use model server
+                if self.rerank_server_endpoint is None:
+                    raise ValueError(
+                        "Rerank server endpoint is not configured for local models"
+                    )
+
+                rerank_request = RerankRequest(
+                    query=query,
+                    documents=passages,
+                    model_name=self.model_name,
+                    provider_type=self.provider_type,
+                    api_key=self.api_key,
+                    api_url=self.api_url,
                 )
-            finally:
-                loop.close()
-        else:
-            # For local models, use model server
-            if self.rerank_server_endpoint is None:
-                raise ValueError(
-                    "Rerank server endpoint is not configured for local models"
+
+                response = requests.post(
+                    self.rerank_server_endpoint,
+                    json=rerank_request.model_dump(),
+                    timeout=(MODEL_SERVER_CONNECT_TIMEOUT, MODEL_SERVER_READ_TIMEOUT),
                 )
+                response.raise_for_status()
 
-            rerank_request = RerankRequest(
-                query=query,
-                documents=passages,
-                model_name=self.model_name,
-                provider_type=self.provider_type,
-                api_key=self.api_key,
-                api_url=self.api_url,
-            )
-
-            response = requests.post(
-                self.rerank_server_endpoint, json=rerank_request.model_dump()
-            )
-            response.raise_for_status()
-
-            return RerankResponse(**response.json()).scores
-
-
-class QueryAnalysisModel:
-    def __init__(
-        self,
-        model_server_host: str = MODEL_SERVER_HOST,
-        model_server_port: int = MODEL_SERVER_PORT,
-        # Lean heavily towards not throwing out keywords
-        keyword_percent_threshold: float = 0.1,
-        # Lean towards semantic which is the default
-        semantic_percent_threshold: float = 0.4,
-    ) -> None:
-        model_server_url = build_model_server_url(model_server_host, model_server_port)
-        self.intent_server_endpoint = model_server_url + "/custom/query-analysis"
-        self.keyword_percent_threshold = keyword_percent_threshold
-        self.semantic_percent_threshold = semantic_percent_threshold
-
-    def predict(
-        self,
-        query: str,
-    ) -> tuple[bool, list[str]]:
-        intent_request = IntentRequest(
-            query=query,
-            keyword_percent_threshold=self.keyword_percent_threshold,
-            semantic_percent_threshold=self.semantic_percent_threshold,
-        )
-
-        response = requests.post(
-            self.intent_server_endpoint, json=intent_request.model_dump()
-        )
-        response.raise_for_status()
-
-        response_model = IntentResponse(**response.json())
-
-        return response_model.is_keyword, response_model.keywords
-
-
-class InformationContentClassificationModel:
-    def __init__(
-        self,
-        model_server_host: str = INDEXING_MODEL_SERVER_HOST,
-        model_server_port: int = INDEXING_MODEL_SERVER_PORT,
-    ) -> None:
-        model_server_url = build_model_server_url(model_server_host, model_server_port)
-        self.content_server_endpoint = (
-            model_server_url + "/custom/content-classification"
-        )
-
-    def predict(
-        self,
-        queries: list[str],
-    ) -> list[ContentClassificationPrediction]:
-        response = requests.post(self.content_server_endpoint, json=queries)
-        response.raise_for_status()
-
-        model_responses = InformationContentClassificationResponses(
-            information_content_classifications=response.json()
-        )
-
-        return model_responses.information_content_classifications
-
-
-class ConnectorClassificationModel:
-    def __init__(
-        self,
-        model_server_host: str = MODEL_SERVER_HOST,
-        model_server_port: int = MODEL_SERVER_PORT,
-    ):
-        model_server_url = build_model_server_url(model_server_host, model_server_port)
-        self.connector_classification_endpoint = (
-            model_server_url + "/custom/connector-classification"
-        )
-
-    def predict(
-        self,
-        query: str,
-        available_connectors: list[str],
-    ) -> list[str]:
-        connector_classification_request = ConnectorClassificationRequest(
-            available_connectors=available_connectors,
-            query=query,
-        )
-        response = requests.post(
-            self.connector_classification_endpoint,
-            json=connector_classification_request.dict(),
-        )
-        response.raise_for_status()
-
-        response_model = ConnectorClassificationResponse(**response.json())
-
-        return response_model.connectors
+                return RerankResponse(**response.json()).scores
 
 
 def warm_up_retry(
     func: Callable[..., Any],
     tries: int = 20,
     delay: int = 5,
-    *args: Any,
-    **kwargs: Any,
+    *args: Any,  # noqa: ARG001
+    **kwargs: Any,  # noqa: ARG001
 ) -> Callable[..., Any]:
     @wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -1122,7 +1547,10 @@ def warm_up_retry(
             except Exception as e:
                 exceptions.append(e)
                 logger.info(
-                    f"Attempt {attempt + 1}/{tries} failed; retrying in {delay} seconds..."
+                    "Attempt %s/%s failed; retrying in %s seconds...",
+                    attempt + 1,
+                    tries,
+                    delay,
                 )
                 time.sleep(delay)
         raise Exception(f"All retries failed: {exceptions}")
@@ -1139,7 +1567,7 @@ def warm_up_bi_encoder(
 
     warm_up_str = " ".join(WARM_UP_STRINGS)
 
-    logger.debug(f"Warming up encoder model: {embedding_model.model_name}")
+    logger.debug("Warming up encoder model: %s", embedding_model.model_name)
     get_tokenizer(
         model_name=embedding_model.model_name,
         provider_type=embedding_model.provider_type,
@@ -1149,23 +1577,27 @@ def warm_up_bi_encoder(
         try:
             embedding_model.encode(texts=[warm_up_str], text_type=EmbedTextType.QUERY)
             logger.debug(
-                f"Warm-up complete for encoder model: {embedding_model.model_name}"
+                "Warm-up complete for encoder model: %s", embedding_model.model_name
             )
         except Exception as e:
             logger.warning(
-                f"Warm-up request failed for encoder model {embedding_model.model_name}: {e}"
+                "Warm-up request failed for encoder model %s: %s",
+                embedding_model.model_name,
+                e,
             )
 
     if non_blocking:
         threading.Thread(target=_warm_up, daemon=True).start()
         logger.debug(
-            f"Started non-blocking warm-up for encoder model: {embedding_model.model_name}"
+            "Started non-blocking warm-up for encoder model: %s",
+            embedding_model.model_name,
         )
     else:
         retry_encode = warm_up_retry(embedding_model.encode)
         retry_encode(texts=[warm_up_str], text_type=EmbedTextType.QUERY)
 
 
+# No longer used
 def warm_up_cross_encoder(
     rerank_model_name: str,
     non_blocking: bool = False,
@@ -1173,7 +1605,7 @@ def warm_up_cross_encoder(
     if SKIP_WARM_UP:
         return
 
-    logger.debug(f"Warming up reranking model: {rerank_model_name}")
+    logger.debug("Warming up reranking model: %s", rerank_model_name)
 
     reranking_model = RerankingModel(
         model_name=rerank_model_name,
@@ -1185,16 +1617,18 @@ def warm_up_cross_encoder(
     def _warm_up() -> None:
         try:
             reranking_model.predict(WARM_UP_STRINGS[0], WARM_UP_STRINGS[1:])
-            logger.debug(f"Warm-up complete for reranking model: {rerank_model_name}")
+            logger.debug("Warm-up complete for reranking model: %s", rerank_model_name)
         except Exception as e:
             logger.warning(
-                f"Warm-up request failed for reranking model {rerank_model_name}: {e}"
+                "Warm-up request failed for reranking model %s: %s",
+                rerank_model_name,
+                e,
             )
 
     if non_blocking:
         threading.Thread(target=_warm_up, daemon=True).start()
         logger.debug(
-            f"Started non-blocking warm-up for reranking model: {rerank_model_name}"
+            "Started non-blocking warm-up for reranking model: %s", rerank_model_name
         )
     else:
         retry_rerank = warm_up_retry(reranking_model.predict)

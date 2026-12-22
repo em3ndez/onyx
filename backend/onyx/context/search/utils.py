@@ -1,21 +1,30 @@
-import string
-from collections.abc import Sequence
 from typing import TypeVar
 
 from sqlalchemy.orm import Session
 
-from onyx.chat.models import SectionRelevancePiece
-from onyx.context.search.models import InferenceChunk
-from onyx.context.search.models import InferenceSection
-from onyx.context.search.models import SavedSearchDoc
-from onyx.context.search.models import SavedSearchDocWithContent
-from onyx.context.search.models import SearchDoc
-from onyx.db.models import SearchDoc as DBSearchDoc
+from onyx.chat.incognito import current_turn_persists_content
+from onyx.configs.app_configs import (
+    QUERY_EMBEDDING_CACHE_ENABLED,
+    QUERY_EMBEDDING_CACHE_TTL_S,
+)
+from onyx.context.search.models import (
+    InferenceChunk,
+    InferenceSection,
+    SavedSearchDoc,
+    SavedSearchDocWithContent,
+    SearchDoc,
+)
+from onyx.db.document import get_document_id_to_file_id_map
 from onyx.db.search_settings import get_current_search_settings
+from onyx.natural_language_processing.query_embedding_cache import (
+    cache_query_embeddings,
+    get_cached_query_embeddings,
+    record_cache_skipped,
+)
 from onyx.natural_language_processing.search_nlp_models import EmbeddingModel
 from onyx.utils.logger import setup_logger
-from shared_configs.configs import MODEL_SERVER_HOST
-from shared_configs.configs import MODEL_SERVER_PORT
+from onyx.utils.timing import log_function_time
+from shared_configs.configs import MODEL_SERVER_HOST, MODEL_SERVER_PORT
 from shared_configs.enums import EmbedTextType
 from shared_configs.model_server_models import Embedding
 
@@ -40,66 +49,6 @@ TSection = TypeVar(
 )
 
 
-def dedupe_documents(items: list[T]) -> tuple[list[T], list[int]]:
-    seen_ids = set()
-    deduped_items = []
-    dropped_indices = []
-    for index, item in enumerate(items):
-        if isinstance(item, InferenceSection):
-            document_id = item.center_chunk.document_id
-        else:
-            document_id = item.document_id
-
-        if document_id not in seen_ids:
-            seen_ids.add(document_id)
-            deduped_items.append(item)
-        else:
-            dropped_indices.append(index)
-    return deduped_items, dropped_indices
-
-
-def relevant_sections_to_indices(
-    relevance_sections: list[SectionRelevancePiece] | None, items: list[TSection]
-) -> list[int]:
-    if not relevance_sections:
-        return []
-
-    relevant_set = {
-        (chunk.document_id, chunk.chunk_id)
-        for chunk in relevance_sections
-        if chunk.relevant
-    }
-
-    return [
-        index
-        for index, item in enumerate(items)
-        if (
-            (
-                isinstance(item, InferenceSection)
-                and (item.center_chunk.document_id, item.center_chunk.chunk_id)
-                in relevant_set
-            )
-            or (
-                not isinstance(item, (InferenceSection))
-                and (item.document_id, item.chunk_ind) in relevant_set
-            )
-        )
-    ]
-
-
-def drop_llm_indices(
-    llm_indices: list[int],
-    search_docs: Sequence[DBSearchDoc | SavedSearchDoc],
-    dropped_indices: list[int],
-) -> list[int]:
-    llm_bools = [i in llm_indices for i in range(len(search_docs))]
-    if dropped_indices:
-        llm_bools = [
-            val for ind, val in enumerate(llm_bools) if ind not in dropped_indices
-        ]
-    return [i for i, val in enumerate(llm_bools) if val]
-
-
 def inference_section_from_chunks(
     center_chunk: InferenceChunk,
     chunks: list[InferenceChunk],
@@ -116,39 +65,132 @@ def inference_section_from_chunks(
     )
 
 
-def remove_stop_words_and_punctuation(keywords: list[str]) -> list[str]:
-    from nltk.corpus import stopwords  # type:ignore
-    from nltk.tokenize import word_tokenize  # type:ignore
-
-    try:
-        # Re-tokenize using the NLTK tokenizer for better matching
-        query = " ".join(keywords)
-        stop_words = set(stopwords.words("english"))
-        word_tokens = word_tokenize(query)
-        text_trimmed = [
-            word
-            for word in word_tokens
-            if (word.casefold() not in stop_words and word not in string.punctuation)
-        ]
-        return text_trimmed or word_tokens
-    except Exception as e:
-        logger.warning(f"Error removing stop words and punctuation: {e}")
-        return keywords
-
-
-def get_query_embeddings(queries: list[str], db_session: Session) -> list[Embedding]:
-    search_settings = get_current_search_settings(db_session)
-
-    model = EmbeddingModel.from_db_model(
-        search_settings=search_settings,
-        # The below are globally set, this flow always uses the indexing one
-        server_host=MODEL_SERVER_HOST,
-        server_port=MODEL_SERVER_PORT,
+# If it should be a real section, don't use this one
+def inference_section_from_single_chunk(
+    chunk: InferenceChunk,
+) -> InferenceSection:
+    return InferenceSection(
+        center_chunk=chunk,
+        chunks=[chunk],
+        combined_content=chunk.content,
     )
 
-    query_embedding = model.encode(queries, text_type=EmbedTextType.QUERY)
-    return query_embedding
+
+def get_query_embeddings(
+    queries: list[str],
+    db_session: Session | None = None,
+    embedding_model: EmbeddingModel | None = None,
+) -> list[Embedding]:
+    if embedding_model is None:
+        if db_session is None:
+            raise ValueError("Either db_session or embedding_model must be provided")
+        search_settings = get_current_search_settings(db_session)
+        embedding_model = EmbeddingModel.from_db_model(
+            search_settings=search_settings,
+            server_host=MODEL_SERVER_HOST,
+            server_port=MODEL_SERVER_PORT,
+        )
+
+    result: list[Embedding] = []
+    model_cache_key = embedding_model.query_embedding_cache_key
+    if (
+        not QUERY_EMBEDDING_CACHE_ENABLED
+        or not queries
+        or model_cache_key is None
+        or embedding_model.retrim_content
+        or not current_turn_persists_content()
+    ):
+        if queries:
+            record_cache_skipped(embedding_model.provider_type, count=len(queries))
+        result = embedding_model.encode(queries, text_type=EmbedTextType.QUERY)
+        if len(result) != len(queries):
+            raise RuntimeError(
+                "Bug: The length of embeddings does not match the length of queries."
+            )
+        return result
+
+    cached = get_cached_query_embeddings(
+        queries=queries,
+        model_cache_key=model_cache_key,
+        provider_type=embedding_model.provider_type,
+        ttl_seconds=QUERY_EMBEDDING_CACHE_TTL_S,
+    )
+
+    miss_indices = [i for i, value in enumerate(cached) if value is None]
+    if not miss_indices:
+        result = [emb for emb in cached if emb is not None]
+        if len(result) != len(queries):
+            raise RuntimeError(
+                "Bug: The length of embeddings does not match the length of queries."
+            )
+        return result
+
+    miss_queries = [queries[i] for i in miss_indices]
+    fresh_embeddings = embedding_model.encode(
+        miss_queries, text_type=EmbedTextType.QUERY
+    )
+
+    cache_query_embeddings(
+        queries=miss_queries,
+        embeddings=fresh_embeddings,
+        model_cache_key=model_cache_key,
+        provider_type=embedding_model.provider_type,
+        ttl_seconds=QUERY_EMBEDDING_CACHE_TTL_S,
+    )
+
+    fresh_iter = iter(fresh_embeddings)
+    for value in cached:
+        if value is None:
+            result.append(next(fresh_iter))
+        else:
+            result.append(value)
+    if len(result) != len(queries):
+        raise RuntimeError(
+            "Bug: The length of embeddings does not match the length of queries."
+        )
+    return result
 
 
-def get_query_embedding(query: str, db_session: Session) -> Embedding:
-    return get_query_embeddings([query], db_session)[0]
+@log_function_time(debug_only=True)
+def get_query_embedding(
+    query: str,
+    db_session: Session | None = None,
+    embedding_model: EmbeddingModel | None = None,
+) -> Embedding:
+    return get_query_embeddings(
+        [query], db_session=db_session, embedding_model=embedding_model
+    )[0]
+
+
+def convert_inference_sections_to_search_docs(
+    inference_sections: list[InferenceSection],
+    is_internet: bool = False,
+) -> list[SearchDoc]:
+    search_docs = SearchDoc.from_chunks_or_sections(inference_sections)
+    for search_doc in search_docs:
+        search_doc.is_internet = is_internet
+    return search_docs
+
+
+def populate_file_ids_on_sections(
+    sections: list[InferenceSection],
+    db_session: Session,
+) -> None:
+    """Stamp `Document.file_id` onto every chunk in-place."""
+    if not sections:
+        return
+
+    document_ids = list({section.center_chunk.document_id for section in sections})
+    file_id_map = get_document_id_to_file_id_map(
+        db_session=db_session, document_ids=document_ids
+    )
+    if not file_id_map:
+        return
+
+    for section in sections:
+        # Set on every chunk so the section's chunks stay consistent with
+        # center_chunk regardless of which one downstream code looks at.
+        for chunk in (section.center_chunk, *section.chunks):
+            file_id = file_id_map.get(chunk.document_id)
+            if file_id is not None:
+                chunk.file_id = file_id

@@ -1,7 +1,7 @@
 """
 This file contains tests for the following:
 - Ensuring deletion of a connector also:
-    - deletes the documents in vespa for that connector
+    - deletes the documents in the document index for that connector
     - updates the document sets and user groups to remove the connector
 - Ensure that deleting a connector that is part of an overlapping document set and/or user group works as expected
 """
@@ -11,44 +11,48 @@ from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
-from onyx.connectors.models import ConnectorFailure
-from onyx.connectors.models import DocumentFailure
+from onyx.connectors.models import ConnectorFailure, DocumentFailure
 from onyx.db.engine.sql_engine import get_sqlalchemy_engine
 from onyx.db.enums import IndexingStatus
-from onyx.db.index_attempt import create_index_attempt
-from onyx.db.index_attempt import create_index_attempt_error
+from onyx.db.index_attempt import create_index_attempt, create_index_attempt_error
 from onyx.db.models import IndexAttempt
 from onyx.db.search_settings import get_current_search_settings
 from onyx.server.documents.models import DocumentSource
 from tests.integration.common_utils.constants import NUM_DOCS
+from tests.integration.common_utils.document_index import DocumentIndexClient
 from tests.integration.common_utils.managers.api_key import APIKeyManager
 from tests.integration.common_utils.managers.cc_pair import CCPairManager
 from tests.integration.common_utils.managers.document import DocumentManager
 from tests.integration.common_utils.managers.document_set import DocumentSetManager
 from tests.integration.common_utils.managers.user import UserManager
 from tests.integration.common_utils.managers.user_group import UserGroupManager
-from tests.integration.common_utils.test_models import DATestAPIKey
-from tests.integration.common_utils.test_models import DATestUser
-from tests.integration.common_utils.test_models import DATestUserGroup
-from tests.integration.common_utils.vespa import vespa_fixture
+from tests.integration.common_utils.test_models import (
+    DATestAPIKey,
+    DATestUser,
+    DATestUserGroup,
+)
 
 
-def test_connector_deletion(reset: None, vespa_client: vespa_fixture) -> None:
+def test_connector_deletion(
+    reset: None,  # noqa: ARG001
+    document_index_client: DocumentIndexClient,
+) -> None:
     user_group_1: DATestUserGroup
     user_group_2: DATestUserGroup
 
-    is_ee = (
-        os.environ.get("ENABLE_PAID_ENTERPRISE_EDITION_FEATURES", "").lower() == "true"
-    )
+    is_ee = os.environ.get("RUN_EE_TESTS", "").lower() == "true"
 
     # Creating an admin user (first user created is automatically an admin)
     admin_user: DATestUser = UserManager.create(name="admin_user")
-    # create api key
+    # create api key with admin scope so it can hit the ingestion API
+    admin_group = UserGroupManager.get_default(
+        user_performing_action=admin_user, name="Admin"
+    )
     api_key: DATestAPIKey = APIKeyManager.create(
         user_performing_action=admin_user,
+        group_ids=[admin_group.id],
     )
 
-    # create connectors
     cc_pair_1 = CCPairManager.create_from_scratch(
         source=DocumentSource.INGESTION_API,
         user_performing_action=admin_user,
@@ -58,7 +62,6 @@ def test_connector_deletion(reset: None, vespa_client: vespa_fixture) -> None:
         user_performing_action=admin_user,
     )
 
-    # seed documents
     cc_pair_1.documents = DocumentManager.seed_dummy_docs(
         cc_pair=cc_pair_1,
         num_docs=NUM_DOCS,
@@ -70,7 +73,6 @@ def test_connector_deletion(reset: None, vespa_client: vespa_fixture) -> None:
         api_key=api_key,
     )
 
-    # create document sets
     doc_set_1 = DocumentSetManager.create(
         name="Test Document Set 1",
         cc_pair_ids=[cc_pair_1.id],
@@ -82,13 +84,11 @@ def test_connector_deletion(reset: None, vespa_client: vespa_fixture) -> None:
         user_performing_action=admin_user,
     )
 
-    # wait for document sets to be synced
     DocumentSetManager.wait_for_sync(user_performing_action=admin_user)
 
     print("Document sets created and synced")
 
     if is_ee:
-        # create user groups
         user_group_1 = UserGroupManager.create(
             cc_pair_ids=[cc_pair_1.id],
             user_performing_action=admin_user,
@@ -156,12 +156,13 @@ def test_connector_deletion(reset: None, vespa_client: vespa_fixture) -> None:
             db_session=db_session,
         )
 
-    # Update local records to match the database for later comparison
     doc_set_1.cc_pair_ids = []
     doc_set_2.cc_pair_ids = [cc_pair_2.id]
     cc_pair_1.groups = []
     if is_ee:
-        cc_pair_2.groups = [user_group_2.id]
+        cc_pair_2.groups = [
+            user_group_2.id  # ty: ignore[possibly-unresolved-reference]
+        ]
     else:
         cc_pair_2.groups = []
 
@@ -169,9 +170,8 @@ def test_connector_deletion(reset: None, vespa_client: vespa_fixture) -> None:
         cc_pair_id=cc_pair_1.id, user_performing_action=admin_user
     )
 
-    # validate vespa documents
     DocumentManager.verify(
-        vespa_client=vespa_client,
+        document_index_client=document_index_client,
         cc_pair=cc_pair_1,
         doc_set_names=[],
         group_names=[],
@@ -181,10 +181,12 @@ def test_connector_deletion(reset: None, vespa_client: vespa_fixture) -> None:
 
     cc_pair_2_group_name_expected = []
     if is_ee:
-        cc_pair_2_group_name_expected = [user_group_2.name]
+        cc_pair_2_group_name_expected = [
+            user_group_2.name  # ty: ignore[possibly-unresolved-reference]
+        ]
 
     DocumentManager.verify(
-        vespa_client=vespa_client,
+        document_index_client=document_index_client,
         cc_pair=cc_pair_2,
         doc_set_names=[doc_set_2.name],
         group_names=cc_pair_2_group_name_expected,
@@ -198,7 +200,6 @@ def test_connector_deletion(reset: None, vespa_client: vespa_fixture) -> None:
         user_performing_action=admin_user,
     )
 
-    # validate document sets
     DocumentSetManager.verify(
         document_set=doc_set_1,
         user_performing_action=admin_user,
@@ -209,22 +210,24 @@ def test_connector_deletion(reset: None, vespa_client: vespa_fixture) -> None:
     )
 
     if is_ee:
-        user_group_1.cc_pair_ids = []
-        user_group_2.cc_pair_ids = [cc_pair_2.id]
+        user_group_1.cc_pair_ids = []  # ty: ignore[possibly-unresolved-reference]
+        user_group_2.cc_pair_ids = [  # ty: ignore[possibly-unresolved-reference]
+            cc_pair_2.id
+        ]
 
-        # validate user groups
         UserGroupManager.verify(
-            user_group=user_group_1,
+            user_group=user_group_1,  # ty: ignore[possibly-unresolved-reference]
             user_performing_action=admin_user,
         )
         UserGroupManager.verify(
-            user_group=user_group_2,
+            user_group=user_group_2,  # ty: ignore[possibly-unresolved-reference]
             user_performing_action=admin_user,
         )
 
 
 def test_connector_deletion_for_overlapping_connectors(
-    reset: None, vespa_client: vespa_fixture
+    reset: None,  # noqa: ARG001
+    document_index_client: DocumentIndexClient,
 ) -> None:
     """Checks to make sure that connectors with overlapping documents work properly. Specifically, that the overlapping
     document (1) still exists and (2) has the right document set / group post-deletion of one of the connectors.
@@ -232,18 +235,19 @@ def test_connector_deletion_for_overlapping_connectors(
     user_group_1: DATestUserGroup
     user_group_2: DATestUserGroup
 
-    is_ee = (
-        os.environ.get("ENABLE_PAID_ENTERPRISE_EDITION_FEATURES", "").lower() == "true"
-    )
+    is_ee = os.environ.get("RUN_EE_TESTS", "").lower() == "true"
 
     # Creating an admin user (first user created is automatically an admin)
     admin_user: DATestUser = UserManager.create(name="admin_user")
-    # create api key
+    # create api key with admin scope so it can hit the ingestion API
+    admin_group = UserGroupManager.get_default(
+        user_performing_action=admin_user, name="Admin"
+    )
     api_key: DATestAPIKey = APIKeyManager.create(
         user_performing_action=admin_user,
+        group_ids=[admin_group.id],
     )
 
-    # create connectors
     cc_pair_1 = CCPairManager.create_from_scratch(
         source=DocumentSource.INGESTION_API,
         user_performing_action=admin_user,
@@ -265,23 +269,21 @@ def test_connector_deletion_for_overlapping_connectors(
         api_key=api_key,
     )
 
-    # verify vespa document exists and that it is not in any document sets or groups
     DocumentManager.verify(
-        vespa_client=vespa_client,
+        document_index_client=document_index_client,
         cc_pair=cc_pair_1,
         doc_set_names=[],
         group_names=[],
         doc_creating_user=admin_user,
     )
     DocumentManager.verify(
-        vespa_client=vespa_client,
+        document_index_client=document_index_client,
         cc_pair=cc_pair_2,
         doc_set_names=[],
         group_names=[],
         doc_creating_user=admin_user,
     )
 
-    # create document set
     doc_set_1 = DocumentSetManager.create(
         name="Test Document Set 1",
         cc_pair_ids=[cc_pair_1.id],
@@ -294,21 +296,19 @@ def test_connector_deletion_for_overlapping_connectors(
 
     print("Document set 1 created and synced")
 
-    # verify vespa document is in the document set
     DocumentManager.verify(
-        vespa_client=vespa_client,
+        document_index_client=document_index_client,
         cc_pair=cc_pair_1,
         doc_set_names=[doc_set_1.name],
         doc_creating_user=admin_user,
     )
     DocumentManager.verify(
-        vespa_client=vespa_client,
+        document_index_client=document_index_client,
         cc_pair=cc_pair_2,
         doc_creating_user=admin_user,
     )
 
     if is_ee:
-        # create a user group and attach it to connector 1
         user_group_1 = UserGroupManager.create(
             name="Test User Group 1",
             cc_pair_ids=[cc_pair_1.id],
@@ -322,7 +322,6 @@ def test_connector_deletion_for_overlapping_connectors(
 
         print("User group 1 created and synced")
 
-        # create a user group and attach it to connector 2
         user_group_2 = UserGroupManager.create(
             name="Test User Group 2",
             cc_pair_ids=[cc_pair_2.id],
@@ -336,15 +335,14 @@ def test_connector_deletion_for_overlapping_connectors(
 
         print("User group 2 created and synced")
 
-        # verify vespa document is in the user group
         DocumentManager.verify(
-            vespa_client=vespa_client,
+            document_index_client=document_index_client,
             cc_pair=cc_pair_1,
             group_names=[user_group_1.name, user_group_2.name],
             doc_creating_user=admin_user,
         )
         DocumentManager.verify(
-            vespa_client=vespa_client,
+            document_index_client=document_index_client,
             cc_pair=cc_pair_2,
             group_names=[user_group_1.name, user_group_2.name],
             doc_creating_user=admin_user,
@@ -360,7 +358,6 @@ def test_connector_deletion_for_overlapping_connectors(
         user_performing_action=admin_user,
     )
 
-    # wait for deletion to finish
     CCPairManager.wait_for_deletion_completion(
         cc_pair_id=cc_pair_1.id, user_performing_action=admin_user
     )
@@ -383,10 +380,12 @@ def test_connector_deletion_for_overlapping_connectors(
     # verify the document is only in user group 2
     group_names_expected = []
     if is_ee:
-        group_names_expected = [user_group_2.name]
+        group_names_expected = [
+            user_group_2.name  # ty: ignore[possibly-unresolved-reference]
+        ]
 
     DocumentManager.verify(
-        vespa_client=vespa_client,
+        document_index_client=document_index_client,
         cc_pair=cc_pair_2,
         doc_set_names=[],
         group_names=group_names_expected,

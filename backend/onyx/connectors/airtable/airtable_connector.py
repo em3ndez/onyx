@@ -1,27 +1,41 @@
 import contextvars
-from concurrent.futures import as_completed
-from concurrent.futures import Future
-from concurrent.futures import ThreadPoolExecutor
+import re
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from io import BytesIO
-from typing import Any
-from typing import cast
+from typing import Any, cast
 
 import requests
 from pyairtable import Api as AirtableApi
 from pyairtable.api.types import RecordDict
 from pyairtable.models.schema import TableSchema
-from retry import retry
 
-from onyx.configs.app_configs import INDEX_BATCH_SIZE
+from onyx.configs.app_configs import (
+    AIRTABLE_ATTACHMENT_SIZE_THRESHOLD,
+    INDEX_BATCH_SIZE,
+    REQUEST_TIMEOUT_SECONDS,
+)
 from onyx.configs.constants import DocumentSource
-from onyx.connectors.interfaces import GenerateDocumentsOutput
-from onyx.connectors.interfaces import LoadConnector
-from onyx.connectors.models import Document
-from onyx.connectors.models import ImageSection
-from onyx.connectors.models import TextSection
-from onyx.file_processing.extract_file_text import extract_file_text
-from onyx.file_processing.extract_file_text import get_file_ext
+from onyx.connectors.cross_connector_utils.download import download_file
+from onyx.connectors.cross_connector_utils.miscellaneous_utils import time_str_to_utc
+from onyx.connectors.exceptions import ConnectorValidationError
+from onyx.connectors.interfaces import (
+    GenerateDocumentsOutput,
+    GenerateSlimDocumentOutput,
+    LoadConnector,
+    SecondsSinceUnixEpoch,
+    SlimConnector,
+)
+from onyx.connectors.models import (
+    Document,
+    HierarchyNode,
+    ImageSection,
+    SlimDocument,
+    TextSection,
+)
+from onyx.file_processing.extract_file_text import extract_file_text, get_file_ext
+from onyx.indexing.indexing_heartbeat import IndexingHeartbeatInterface
 from onyx.utils.logger import setup_logger
+from onyx.utils.retry_wrapper import retry_builder
 
 logger = setup_logger()
 
@@ -52,7 +66,6 @@ DEFAULT_METADATA_FIELD_TYPES = {
     "lookup",
     "count",
     "formula",
-    "date",
 }
 
 
@@ -61,11 +74,43 @@ class AirtableClientNotSetUpError(PermissionError):
         super().__init__("Airtable Client is not set up, was load_credentials called?")
 
 
-class AirtableConnector(LoadConnector):
+# Matches URLs like https://airtable.com/appXXX/tblYYY/viwZZZ?blocks=hide
+# Captures: base_id (appXXX), table_id (tblYYY), and optionally view_id (viwZZZ)
+_AIRTABLE_URL_PATTERN = re.compile(
+    r"https?://airtable\.com/(app[A-Za-z0-9]+)/(tbl[A-Za-z0-9]+)(?:/(viw[A-Za-z0-9]+))?",
+)
+
+
+def parse_airtable_url(
+    url: str,
+) -> tuple[str, str, str | None]:
+    """Parse an Airtable URL into (base_id, table_id, view_id).
+
+    Accepts URLs like:
+      https://airtable.com/appXXX/tblYYY
+      https://airtable.com/appXXX/tblYYY/viwZZZ
+      https://airtable.com/appXXX/tblYYY/viwZZZ?blocks=hide
+
+    Returns:
+        (base_id, table_id, view_id or None)
+
+    Raises:
+        ValueError if the URL doesn't match the expected format.
+    """
+    match = _AIRTABLE_URL_PATTERN.search(url.strip())
+    if not match:
+        raise ValueError(
+            f"Could not parse Airtable URL: '{url}'. Expected format: https://airtable.com/appXXX/tblYYY[/viwZZZ]"
+        )
+    return match.group(1), match.group(2), match.group(3)
+
+
+class AirtableConnector(LoadConnector, SlimConnector):
     def __init__(
         self,
-        base_id: str,
-        table_name_or_id: str,
+        base_id: str = "",
+        table_name_or_id: str = "",
+        airtable_url: str = "",
         treat_all_non_attachment_fields_as_metadata: bool = False,
         view_id: str | None = None,
         share_id: str | None = None,
@@ -74,16 +119,32 @@ class AirtableConnector(LoadConnector):
         """Initialize an AirtableConnector.
 
         Args:
-            base_id: The ID of the Airtable base to connect to
-            table_name_or_id: The name or ID of the table to index
+            base_id: The ID of the Airtable base (not required when airtable_url is set)
+            table_name_or_id: The name or ID of the table (not required when airtable_url is set)
+            airtable_url: An Airtable URL to parse base_id, table_id, and view_id from.
+                Overrides base_id, table_name_or_id, and view_id if provided.
             treat_all_non_attachment_fields_as_metadata: If True, all fields except attachments will be treated as metadata.
                 If False, only fields with types in DEFAULT_METADATA_FIELD_TYPES will be treated as metadata.
             view_id: Optional ID of a specific view to use
-            share_id: Optional ID of a "share" to use for generating record URLs (https://airtable.com/developers/web/api/list-shares)
+            share_id: Optional ID of a "share" to use for generating record URLs
             batch_size: Number of records to process in each batch
+
+        Mode is auto-detected: if a specific table is identified (via URL or
+        base_id + table_name_or_id), the connector indexes that single table.
+        Otherwise, it discovers and indexes all accessible bases and tables.
         """
+        if airtable_url:
+            parsed_base_id, parsed_table_id, parsed_view_id = parse_airtable_url(
+                airtable_url
+            )
+            base_id = parsed_base_id
+            table_name_or_id = parsed_table_id
+            if parsed_view_id:
+                view_id = parsed_view_id
+
         self.base_id = base_id
         self.table_name_or_id = table_name_or_id
+        self.index_all = not (base_id and table_name_or_id)
         self.view_id = view_id
         self.share_id = share_id
         self.batch_size = batch_size
@@ -102,6 +163,31 @@ class AirtableConnector(LoadConnector):
             raise AirtableClientNotSetUpError()
         return self._airtable_client
 
+    def validate_connector_settings(self) -> None:
+        if self.index_all:
+            try:
+                bases = self.airtable_client.bases()
+                if not bases:
+                    raise ConnectorValidationError(
+                        "No bases found. Ensure your API token has access to at least one base."
+                    )
+            except ConnectorValidationError:
+                raise
+            except Exception as e:
+                raise ConnectorValidationError(f"Failed to list Airtable bases: {e}")
+        else:
+            if not self.base_id or not self.table_name_or_id:
+                raise ConnectorValidationError(
+                    "A valid Airtable URL or base_id and table_name_or_id are required when not using index_all mode."
+                )
+            try:
+                table = self.airtable_client.table(self.base_id, self.table_name_or_id)
+                table.schema()
+            except Exception as e:
+                raise ConnectorValidationError(
+                    f"Failed to access table '{self.table_name_or_id}' in base '{self.base_id}': {e}"
+                )
+
     @classmethod
     def _get_record_url(
         cls,
@@ -119,7 +205,6 @@ class AirtableConnector(LoadConnector):
 
         https://airtable.com/BASE_ID/SHARE_ID/TABLE_ID/VIEW_ID/RECORD_ID/FIELD_ID/ATTACHMENT_ID
         """
-        # If we have a shared link, use that view for better UX
         if share_id:
             base_url = f"https://airtable.com/{base_id}/{share_id}/{table_id}"
         else:
@@ -160,7 +245,6 @@ class AirtableConnector(LoadConnector):
         if field_type == "multipleRecordLinks":
             return []
 
-        # Get the base URL for this record
         default_link = self._get_record_url(
             base_id, table_id, record_id, self.share_id, self.view_id or view_id
         )
@@ -173,21 +257,34 @@ class AirtableConnector(LoadConnector):
                 if not url:
                     continue
 
-                @retry(
+                declared_size: int = attachment.get("size", 0)
+                if declared_size > AIRTABLE_ATTACHMENT_SIZE_THRESHOLD:
+                    logger.warning(
+                        "Skipping attachment %s: declared size %s exceeds %s bytes",
+                        filename,
+                        declared_size,
+                        AIRTABLE_ATTACHMENT_SIZE_THRESHOLD,
+                    )
+                    continue
+
+                @retry_builder(
                     tries=5,
                     delay=1,
                     backoff=2,
                     max_delay=10,
                 )
-                def get_attachment_with_retry(url: str, record_id: str) -> bytes | None:
+                def get_attachment_with_retry(
+                    url: str, record_id: str, filename: str
+                ) -> bytes | None:
                     try:
-                        attachment_response = requests.get(url)
-                        attachment_response.raise_for_status()
-                        return attachment_response.content
+                        return download_file(
+                            url,
+                            max_size_bytes=AIRTABLE_ATTACHMENT_SIZE_THRESHOLD,
+                            timeout_seconds=REQUEST_TIMEOUT_SECONDS,
+                        )
                     except requests.exceptions.HTTPError as e:
                         if e.response.status_code == 410:
-                            logger.info(f"Refreshing attachment for {filename}")
-                            # Re-fetch the record to get a fresh URL
+                            logger.info("Refreshing attachment for %s", filename)
                             refreshed_record = self.airtable_client.table(
                                 base_id, table_id
                             ).get(record_id)
@@ -197,14 +294,18 @@ class AirtableConnector(LoadConnector):
                                 if refreshed_attachment.get("filename") == filename:
                                     new_url = refreshed_attachment.get("url")
                                     if new_url:
-                                        attachment_response = requests.get(new_url)
-                                        attachment_response.raise_for_status()
-                                        return attachment_response.content
+                                        return download_file(
+                                            new_url,
+                                            max_size_bytes=AIRTABLE_ATTACHMENT_SIZE_THRESHOLD,
+                                            timeout_seconds=REQUEST_TIMEOUT_SECONDS,
+                                        )
 
-                            logger.error(f"Failed to refresh attachment for {filename}")
+                            logger.error(
+                                "Failed to refresh attachment for %s", filename
+                            )
                         raise
 
-                attachment_content = get_attachment_with_retry(url, record_id)
+                attachment_content = get_attachment_with_retry(url, record_id, filename)
                 if attachment_content:
                     try:
                         file_ext = get_file_ext(filename)
@@ -216,7 +317,6 @@ class AirtableConnector(LoadConnector):
                             extension=file_ext,
                         )
                         if attachment_text:
-                            # Use the helper method to construct attachment URLs
                             attachment_link = self._get_record_url(
                                 base_id,
                                 table_id,
@@ -231,7 +331,7 @@ class AirtableConnector(LoadConnector):
                             )
                     except Exception as e:
                         logger.warning(
-                            f"Failed to process attachment {filename}: {str(e)}"
+                            "Failed to process attachment %s: %s", filename, str(e)
                         )
             return attachment_texts
 
@@ -266,6 +366,7 @@ class AirtableConnector(LoadConnector):
         field_name: str,
         field_info: Any,
         field_type: str,
+        base_id: str,
         table_id: str,
         view_id: str | None,
         record_id: str,
@@ -284,13 +385,12 @@ class AirtableConnector(LoadConnector):
         if field_info is None:
             return [], {}
 
-        # Get the value(s) for the field
         field_value_and_links = self._extract_field_values(
             field_id=field_id,
             field_name=field_name,
             field_info=field_info,
             field_type=field_type,
-            base_id=self.base_id,
+            base_id=base_id,
             table_id=table_id,
             view_id=view_id,
             record_id=record_id,
@@ -298,7 +398,6 @@ class AirtableConnector(LoadConnector):
         if len(field_value_and_links) == 0:
             return [], {}
 
-        # Determine if it should be metadata or a section
         if self._should_be_metadata(field_type):
             field_values = [value for value, _ in field_value_and_links]
             if len(field_values) > 1:
@@ -310,10 +409,7 @@ class AirtableConnector(LoadConnector):
             TextSection(
                 link=link,
                 text=(
-                    f"{field_name}:\n"
-                    "------------------------\n"
-                    f"{text}\n"
-                    "------------------------"
+                    f"{field_name}:\n------------------------\n{text}\n------------------------"
                 ),
             )
             for text, link in field_value_and_links
@@ -325,15 +421,17 @@ class AirtableConnector(LoadConnector):
         record: RecordDict,
         table_schema: TableSchema,
         primary_field_name: str | None,
+        base_id: str,
+        base_name: str | None = None,
     ) -> Document | None:
         """Process a single Airtable record into a Document.
 
         Args:
             record: The Airtable record to process
             table_schema: Schema information for the table
-            table_name: Name of the table
-            table_id: ID of the table
             primary_field_name: Name of the primary field, if any
+            base_id: The ID of the base this record belongs to
+            base_name: The name of the base (used in semantic ID for index_all mode)
 
         Returns:
             Document object representing the record
@@ -344,8 +442,8 @@ class AirtableConnector(LoadConnector):
         fields = record["fields"]
         sections: list[TextSection] = []
         metadata: dict[str, str | list[str]] = {}
+        created_time = record["createdTime"]
 
-        # Get primary field value if it exists
         primary_field_value = (
             fields.get(primary_field_name) if primary_field_name else None
         )
@@ -357,8 +455,10 @@ class AirtableConnector(LoadConnector):
             field_type = field_schema.type
 
             logger.debug(
-                f"Processing field '{field_name}' of type '{field_type}' "
-                f"for record '{record_id}'."
+                "Processing field '%s' of type '%s' for record '%s'.",
+                field_name,
+                field_type,
+                record_id,
             )
 
             field_sections, field_metadata = self._process_field(
@@ -366,6 +466,7 @@ class AirtableConnector(LoadConnector):
                 field_name=field_name,
                 field_info=field_val,
                 field_type=field_type,
+                base_id=base_id,
                 table_id=table_id,
                 view_id=view_id,
                 record_id=record_id,
@@ -375,74 +476,111 @@ class AirtableConnector(LoadConnector):
             metadata.update(field_metadata)
 
         if not sections:
-            logger.warning(f"No sections found for record {record_id}")
+            logger.warning("No sections found for record %s", record_id)
             return None
 
-        semantic_id = (
-            f"{table_name}: {primary_field_value}"
-            if primary_field_value
-            else table_name
-        )
+        # Include base name in semantic ID only in index_all mode
+        if self.index_all and base_name:
+            semantic_id = (
+                f"{base_name} > {table_name}: {primary_field_value}"
+                if primary_field_value
+                else f"{base_name} > {table_name}"
+            )
+        else:
+            semantic_id = (
+                f"{table_name}: {primary_field_value}"
+                if primary_field_value
+                else table_name
+            )
+
+        source_path: list[str] = []
+        if base_name:
+            source_path.append(base_name)
+        source_path.append(table_name)
 
         return Document(
             id=f"airtable__{record_id}",
             sections=(cast(list[TextSection | ImageSection], sections)),
             source=DocumentSource.AIRTABLE,
             semantic_identifier=semantic_id,
+            doc_created_at=time_str_to_utc(created_time),
             metadata=metadata,
+            doc_metadata={
+                "hierarchy": {
+                    "source_path": source_path,
+                    "base_id": base_id,
+                    "table_id": table_id,
+                    "table_name": table_name,
+                    **({"base_name": base_name} if base_name else {}),
+                }
+            },
         )
 
-    def load_from_state(self) -> GenerateDocumentsOutput:
-        """
-        Fetch all records from the table.
+    def _resolve_base_name(self, base_id: str) -> str | None:
+        """Try to resolve a human-readable base name from the API."""
+        try:
+            for base_info in self.airtable_client.bases():
+                if base_info.id == base_id:
+                    return base_info.name
+        except Exception:
+            logger.debug("Could not resolve base name for %s", base_id)
+        return None
 
-        NOTE: Airtable does not support filtering by time updated, so
-        we have to fetch all records every time.
-        """
-        if not self.airtable_client:
-            raise AirtableClientNotSetUpError()
+    def _index_table(
+        self,
+        base_id: str,
+        table_name_or_id: str,
+        base_name: str | None = None,
+    ) -> GenerateDocumentsOutput:
+        """Index all records from a single table. Yields batches of Documents."""
+        if base_name is None:
+            base_name = self._resolve_base_name(base_id)
 
-        table = self.airtable_client.table(self.base_id, self.table_name_or_id)
+        table = self.airtable_client.table(base_id, table_name_or_id)
         records = table.all()
 
         table_schema = table.schema()
         primary_field_name = None
 
-        # Find a primary field from the schema
         for field in table_schema.fields:
             if field.id == table_schema.primary_field_id:
                 primary_field_name = field.name
                 break
 
-        logger.info(f"Starting to process Airtable records for {table.name}.")
+        logger.info(
+            "Processing %s records from table '%s' in base '%s'.",
+            len(records),
+            table_schema.name,
+            base_name or base_id,
+        )
 
-        # Process records in parallel batches using ThreadPoolExecutor
+        if not records:
+            return
+
         PARALLEL_BATCH_SIZE = 8
         max_workers = min(PARALLEL_BATCH_SIZE, len(records))
-        record_documents: list[Document] = []
 
-        # Process records in batches
         for i in range(0, len(records), PARALLEL_BATCH_SIZE):
             batch_records = records[i : i + PARALLEL_BATCH_SIZE]
-            record_documents = []
+            record_documents: list[Document | HierarchyNode] = []
 
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                # Submit batch tasks
-                future_to_record: dict[Future, RecordDict] = {}
+                future_to_record: dict[Future[Document | None], RecordDict] = {}
                 for record in batch_records:
                     # Capture the current context so that the thread gets the current tenant ID
                     current_context = contextvars.copy_context()
-                    future_to_record[
+                    future_to_record[  # ty: ignore[invalid-assignment]
                         executor.submit(
                             current_context.run,
                             self._process_record,
                             record=record,
                             table_schema=table_schema,
                             primary_field_name=primary_field_name,
+                            base_id=base_id,
+                            base_name=base_name,
                         )
                     ] = record
 
-                # Wait for all tasks in this batch to complete
                 for future in as_completed(future_to_record):
                     record = future_to_record[future]
                     try:
@@ -450,12 +588,95 @@ class AirtableConnector(LoadConnector):
                         if document:
                             record_documents.append(document)
                     except Exception as e:
-                        logger.exception(f"Failed to process record {record['id']}")
+                        logger.exception("Failed to process record %s", record["id"])
                         raise e
 
-            yield record_documents
-            record_documents = []
+            if record_documents:
+                yield record_documents
 
-        # Yield any remaining records
-        if record_documents:
-            yield record_documents
+    def load_from_state(self) -> GenerateDocumentsOutput:
+        """
+        Fetch all records from one or all tables.
+
+        NOTE: Airtable does not support filtering by time updated, so
+        we have to fetch all records every time.
+        """
+        if not self.airtable_client:
+            raise AirtableClientNotSetUpError()
+
+        if self.index_all:
+            yield from self._load_all()
+        else:
+            yield from self._index_table(
+                base_id=self.base_id,
+                table_name_or_id=self.table_name_or_id,
+            )
+
+    def retrieve_all_slim_docs(
+        self,
+        start: SecondsSinceUnixEpoch | None = None,  # noqa: ARG002
+        end: SecondsSinceUnixEpoch | None = None,  # noqa: ARG002
+        callback: IndexingHeartbeatInterface | None = None,  # noqa: ARG002
+    ) -> GenerateSlimDocumentOutput:
+        """Use strict enumeration for pruning, with the same document selection as indexing."""
+        batches = (
+            self._load_all(fail_on_error=True)
+            if self.index_all
+            else self.load_from_state()
+        )
+        for batch in batches:
+            yield [
+                SlimDocument(
+                    id=item.id,
+                    external_access=item.external_access,
+                    parent_hierarchy_raw_node_id=item.parent_hierarchy_raw_node_id,
+                    doc_created_at=item.doc_created_at,
+                )
+                if isinstance(item, Document)
+                else item
+                for item in batch
+            ]
+
+    def _load_all(self, *, fail_on_error: bool = False) -> GenerateDocumentsOutput:
+        """Discover all bases and tables, then index everything."""
+        bases = self.airtable_client.bases()
+        logger.info("Discovered %s Airtable base(s).", len(bases))
+
+        for base_info in bases:
+            base_id = base_info.id
+            base_name = base_info.name
+            logger.info("Listing tables for base '%s' (%s).", base_name, base_id)
+
+            try:
+                base = self.airtable_client.base(base_id)
+                tables = base.tables()
+            except Exception:
+                if fail_on_error:
+                    raise
+                logger.exception(
+                    "Failed to list tables for base '%s' (%s), skipping.",
+                    base_name,
+                    base_id,
+                )
+                continue
+
+            logger.info("Found %s table(s) in base '%s'.", len(tables), base_name)
+
+            for table in tables:
+                try:
+                    yield from self._index_table(
+                        base_id=base_id,
+                        table_name_or_id=table.id,
+                        base_name=base_name,
+                    )
+                except Exception:
+                    if fail_on_error:
+                        raise
+                    logger.exception(
+                        "Failed to index table '%s' (%s) in base '%s' (%s), skipping.",
+                        table.name,
+                        table.id,
+                        base_name,
+                        base_id,
+                    )
+                    continue

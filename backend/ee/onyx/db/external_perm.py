@@ -1,19 +1,40 @@
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from uuid import UUID
 
 from pydantic import BaseModel
-from sqlalchemy import delete
-from sqlalchemy import select
-from sqlalchemy import update
+from sqlalchemy import (
+    ColumnElement,
+    and_,
+    delete,
+    func,
+    or_,
+    select,
+    tuple_,
+    union,
+)
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from onyx.access.utils import build_ext_group_name_for_onyx
+from onyx.access.utils import build_ext_group_name_for_onyx, resolve_email_aliases
 from onyx.configs.constants import DocumentSource
-from onyx.db.models import PublicExternalUserGroup
-from onyx.db.models import User
-from onyx.db.models import User__ExternalUserGroupId
-from onyx.db.users import batch_add_ext_perm_user_if_not_exists
-from onyx.db.users import get_user_by_email
+from onyx.db.document import (
+    mark_documents_for_sync__no_commit,
+    select_indexed_cc_pair_document_ids,
+)
+from onyx.db.models import (
+    ConnectorCredentialPair,
+    Document,
+    DocumentByConnectorCredentialPair,
+    HierarchyNode,
+    HierarchyNodeByConnectorCredentialPair,
+    PublicExternalUserGroup,
+    User,
+    User__ExternalUserGroupId,
+)
+from onyx.db.permission_sync_attempt import (
+    lock_external_group_sync_attempt_if_owned,
+)
+from onyx.db.users import batch_add_ext_perm_user_if_not_exists, get_user_by_email
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
@@ -28,6 +49,15 @@ class ExternalUserGroup(BaseModel):
     # When this is `True`, this `ExternalUserGroup` object doesn't really represent
     # an actual "group" in the source.
     gives_anyone_access: bool = False
+
+    def with_email_aliases(self, aliases: Mapping[str, str]) -> "ExternalUserGroup":
+        if not aliases:
+            return self
+        return self.model_copy(
+            update={
+                "user_emails": sorted(resolve_email_aliases(self.user_emails, aliases))
+            }
+        )
 
 
 def delete_user__ext_group_for_user__no_commit(
@@ -63,19 +93,27 @@ def delete_public_external_group_for_cc_pair__no_commit(
     )
 
 
-def mark_old_external_groups_as_stale(
+# Each statement writes or deletes at most this many rows, so that it stays far
+# under a statement_timeout on the role.
+_UPSERT_BATCH_SIZE = 5000
+_DELETE_BATCH_SIZE = 5000
+
+
+def _mark_group_documents_for_sync__no_commit(
     db_session: Session,
     cc_pair_id: int,
+    external_group_ids: Collection[str],
 ) -> None:
-    db_session.execute(
-        update(User__ExternalUserGroupId)
-        .where(User__ExternalUserGroupId.cc_pair_id == cc_pair_id)
-        .values(stale=True)
-    )
-    db_session.execute(
-        update(PublicExternalUserGroup)
-        .where(PublicExternalUserGroup.cc_pair_id == cc_pair_id)
-        .values(stale=True)
+    """Marks the cc-pair's indexed documents that grant access to these groups
+    as modified. A group's public flag is part of each document's index access,
+    and a document permission sync sees no change when only the group changed."""
+    if not external_group_ids:
+        return
+    mark_documents_for_sync__no_commit(
+        db_session,
+        select_indexed_cc_pair_document_ids([cc_pair_id]).where(
+            Document.external_user_group_ids.overlap(list(external_group_ids))
+        ),
     )
 
 
@@ -84,113 +122,175 @@ def upsert_external_groups(
     cc_pair_id: int,
     external_groups: list[ExternalUserGroup],
     source: DocumentSource,
+    attempt_id: int,
 ) -> None:
-    """
-    Performs a true upsert operation for external user groups:
-    - For existing groups (same user_id, external_user_group_id, cc_pair_id), updates the stale flag to False
-    - For new groups, inserts them with stale=False
-    - For public groups, uses upsert logic as well
-    """
-    # If there are no groups to add, return early
+    """Inserts or updates the rows of these groups, and records attempt_id as
+    the attempt that confirmed them. The write happens only while that group
+    sync attempt is IN_PROGRESS (see lock_external_group_sync_attempt_if_owned).
+    Same for PublicExternalUserGroup."""
     if not external_groups:
         return
 
-    # collect all emails from all groups to batch add all users at once for efficiency
-    all_group_member_emails = set()
+    all_group_member_emails: set[str] = set()
     for external_group in external_groups:
-        for user_email in external_group.user_emails:
-            all_group_member_emails.add(user_email)
+        all_group_member_emails.update(external_group.user_emails)
 
-    # batch add users if they don't exist and get their ids
+    # Batch add users if they don't exist and get their ids
     all_group_members: list[User] = batch_add_ext_perm_user_if_not_exists(
         db_session=db_session,
-        # NOTE: this function handles case sensitivity for emails
         emails=list(all_group_member_emails),
     )
 
-    # map emails to ids
     email_id_map = {user.email.lower(): user.id for user in all_group_members}
 
-    # Process each external group
+    # After the user insert, which commits, so the lock covers the group writes
+    lock_external_group_sync_attempt_if_owned(attempt_id, db_session)
+
+    user_group_mappings: list[dict] = []
+    public_group_mappings: list[dict] = []
+
     for external_group in external_groups:
         external_group_id = build_ext_group_name_for_onyx(
             ext_group_name=external_group.id,
             source=source,
         )
 
-        # Handle user-group mappings
         for user_email in external_group.user_emails:
             user_id = email_id_map.get(user_email.lower())
             if user_id is None:
                 logger.warning(
-                    f"User in group {external_group.id}"
-                    f" with email {user_email} not found"
+                    "User in group %s with email %s not found",
+                    external_group.id,
+                    user_email,
                 )
                 continue
 
-            # Check if the user-group mapping already exists
-            existing_user_group = db_session.scalar(
-                select(User__ExternalUserGroupId).where(
-                    User__ExternalUserGroupId.user_id == user_id,
-                    User__ExternalUserGroupId.external_user_group_id
-                    == external_group_id,
-                    User__ExternalUserGroupId.cc_pair_id == cc_pair_id,
-                )
+            user_group_mappings.append(
+                {
+                    "user_id": user_id,
+                    "external_user_group_id": external_group_id,
+                    "cc_pair_id": cc_pair_id,
+                    "last_seen_attempt_id": attempt_id,
+                }
             )
 
-            if existing_user_group:
-                # Update existing record
-                existing_user_group.stale = False
-            else:
-                # Insert new record
-                new_user_group = User__ExternalUserGroupId(
-                    user_id=user_id,
-                    external_user_group_id=external_group_id,
-                    cc_pair_id=cc_pair_id,
-                    stale=False,
-                )
-                db_session.add(new_user_group)
-
-        # Handle public group if needed
         if external_group.gives_anyone_access:
-            # Check if the public group already exists
-            existing_public_group = db_session.scalar(
-                select(PublicExternalUserGroup).where(
-                    PublicExternalUserGroup.external_user_group_id == external_group_id,
-                    PublicExternalUserGroup.cc_pair_id == cc_pair_id,
-                )
+            public_group_mappings.append(
+                {
+                    "external_user_group_id": external_group_id,
+                    "cc_pair_id": cc_pair_id,
+                    "last_seen_attempt_id": attempt_id,
+                }
             )
 
-            if existing_public_group:
-                # Update existing record
-                existing_public_group.stale = False
-            else:
-                # Insert new record
-                new_public_group = PublicExternalUserGroup(
-                    external_user_group_id=external_group_id,
-                    cc_pair_id=cc_pair_id,
-                    stale=False,
-                )
-                db_session.add(new_public_group)
+    # Deduplicate to avoid "ON CONFLICT DO UPDATE command cannot affect row
+    # a second time" when duplicate emails or overlapping groups produce
+    # identical (user_id, external_user_group_id, cc_pair_id) tuples.
+    user_group_mappings_deduped = list(
+        {
+            (m["user_id"], m["external_user_group_id"], m["cc_pair_id"]): m
+            for m in user_group_mappings
+        }.values()
+    )
+
+    for i in range(0, len(user_group_mappings_deduped), _UPSERT_BATCH_SIZE):
+        chunk = user_group_mappings_deduped[i : i + _UPSERT_BATCH_SIZE]
+        stmt = pg_insert(User__ExternalUserGroupId).values(chunk)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["user_id", "external_user_group_id", "cc_pair_id"],
+            set_={"last_seen_attempt_id": attempt_id},
+        )
+        db_session.execute(stmt)
+
+    public_group_mappings_deduped = list(
+        {
+            (m["external_user_group_id"], m["cc_pair_id"]): m
+            for m in public_group_mappings
+        }.values()
+    )
+
+    public_group_ids = {m["external_user_group_id"] for m in public_group_mappings}
+    already_public_group_ids = set(
+        db_session.scalars(
+            select(PublicExternalUserGroup.external_user_group_id).where(
+                PublicExternalUserGroup.cc_pair_id == cc_pair_id,
+                PublicExternalUserGroup.external_user_group_id.in_(public_group_ids),
+            )
+        ).all()
+    )
+    _mark_group_documents_for_sync__no_commit(
+        db_session, cc_pair_id, public_group_ids - already_public_group_ids
+    )
+
+    for i in range(0, len(public_group_mappings_deduped), _UPSERT_BATCH_SIZE):
+        chunk = public_group_mappings_deduped[i : i + _UPSERT_BATCH_SIZE]
+        stmt = pg_insert(PublicExternalUserGroup).values(chunk)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["external_user_group_id", "cc_pair_id"],
+            set_={"last_seen_attempt_id": attempt_id},
+        )
+        db_session.execute(stmt)
 
     db_session.commit()
 
 
-def remove_stale_external_groups(
+def _unconfirmed(
+    model: type[User__ExternalUserGroupId] | type[PublicExternalUserGroup],
+    cc_pair_id: int,
+    attempt_id: int,
+) -> ColumnElement[bool]:
+    return and_(
+        model.cc_pair_id == cc_pair_id,
+        or_(
+            model.last_seen_attempt_id.is_(None),
+            model.last_seen_attempt_id < attempt_id,
+        ),
+    )
+
+
+def remove_unconfirmed_external_groups(
     db_session: Session,
     cc_pair_id: int,
+    attempt_id: int,
 ) -> None:
-    db_session.execute(
-        delete(User__ExternalUserGroupId).where(
-            User__ExternalUserGroupId.cc_pair_id == cc_pair_id,
-            User__ExternalUserGroupId.stale.is_(True),
+    """Deletes the cc-pair's rows that attempt_id did not confirm. Call it only
+    after the attempt read every group: a row it did not confirm is then a
+    membership the source no longer has. Commits after each batch, and deletes
+    only while the attempt is IN_PROGRESS."""
+    while True:
+        lock_external_group_sync_attempt_if_owned(attempt_id, db_session)
+        batch = (
+            select(
+                User__ExternalUserGroupId.user_id,
+                User__ExternalUserGroupId.external_user_group_id,
+            )
+            .where(_unconfirmed(User__ExternalUserGroupId, cc_pair_id, attempt_id))
+            .limit(_DELETE_BATCH_SIZE)
         )
-    )
-    db_session.execute(
-        delete(PublicExternalUserGroup).where(
-            PublicExternalUserGroup.cc_pair_id == cc_pair_id,
-            PublicExternalUserGroup.stale.is_(True),
-        )
+        deleted_user_ids = db_session.scalars(
+            delete(User__ExternalUserGroupId)
+            .where(
+                User__ExternalUserGroupId.cc_pair_id == cc_pair_id,
+                tuple_(
+                    User__ExternalUserGroupId.user_id,
+                    User__ExternalUserGroupId.external_user_group_id,
+                ).in_(batch),
+            )
+            .returning(User__ExternalUserGroupId.user_id)
+        ).all()
+        db_session.commit()
+        if len(deleted_user_ids) < _DELETE_BATCH_SIZE:
+            break
+
+    # One row per public group, so one statement is small enough.
+    lock_external_group_sync_attempt_if_owned(attempt_id, db_session)
+    no_longer_public_group_ids = db_session.scalars(
+        delete(PublicExternalUserGroup)
+        .where(_unconfirmed(PublicExternalUserGroup, cc_pair_id, attempt_id))
+        .returning(PublicExternalUserGroup.external_user_group_id)
+    ).all()
+    _mark_group_documents_for_sync__no_commit(
+        db_session, cc_pair_id, no_longer_public_group_ids
     )
     db_session.commit()
 
@@ -229,4 +329,45 @@ def fetch_public_external_group_ids(
 ) -> list[str]:
     return list(
         db_session.scalars(select(PublicExternalUserGroup.external_user_group_id)).all()
+    )
+
+
+def fetch_referenced_external_group_ids_for_cc_pair(
+    db_session: Session,
+    cc_pair: ConnectorCredentialPair,
+    group_id_prefix: str,
+) -> set[str]:
+    """The stored group ids that start with ``group_id_prefix`` and that a
+    document or hierarchy node of the cc-pair grants access to."""
+    document_group_ids = (
+        select(func.unnest(Document.external_user_group_ids).label("group_id"))
+        .join(
+            DocumentByConnectorCredentialPair,
+            DocumentByConnectorCredentialPair.id == Document.id,
+        )
+        .where(
+            DocumentByConnectorCredentialPair.connector_id == cc_pair.connector_id,
+            DocumentByConnectorCredentialPair.credential_id == cc_pair.credential_id,
+        )
+    )
+    node_group_ids = (
+        select(func.unnest(HierarchyNode.external_user_group_ids).label("group_id"))
+        .join(
+            HierarchyNodeByConnectorCredentialPair,
+            HierarchyNodeByConnectorCredentialPair.hierarchy_node_id
+            == HierarchyNode.id,
+        )
+        .where(
+            HierarchyNodeByConnectorCredentialPair.connector_id == cc_pair.connector_id,
+            HierarchyNodeByConnectorCredentialPair.credential_id
+            == cc_pair.credential_id,
+        )
+    )
+    referenced = union(document_group_ids, node_group_ids).subquery()
+    return set(
+        db_session.scalars(
+            select(referenced.c.group_id).where(
+                referenced.c.group_id.startswith(group_id_prefix, autoescape=True)
+            )
+        ).all()
     )

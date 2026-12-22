@@ -1,30 +1,26 @@
 "use client";
 
 import { useEffect } from "react";
-import { usePopup } from "../admin/connectors/Popup";
-
-const ERROR_MESSAGES = {
-  Anonymous: "Your team does not have anonymous access enabled.",
-};
+import { useTranslations } from "next-intl";
+import { toast } from "@opal/layouts";
 
 export default function AuthErrorDisplay({
   searchParams,
 }: {
   searchParams: any;
 }) {
+  const t = useTranslations("auth.errorDisplay");
   const error = searchParams?.error;
-  const { popup, setPopup } = usePopup();
 
   useEffect(() => {
     if (error) {
-      setPopup({
-        message:
-          ERROR_MESSAGES[error as keyof typeof ERROR_MESSAGES] ||
-          "An error occurred.",
-        type: "error",
-      });
+      toast.error(
+        error === "Anonymous"
+          ? t("anonymousDisabled.toast")
+          : t("generic.toast")
+      );
     }
-  }, [error]);
+  }, [error, t]);
 
-  return <>{popup}</>;
+  return null;
 }

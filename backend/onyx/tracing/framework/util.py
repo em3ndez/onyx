@@ -1,6 +1,5 @@
 import uuid
-from datetime import datetime
-from datetime import timezone
+from datetime import datetime, timezone
 
 
 def time_iso() -> str:
@@ -11,6 +10,11 @@ def time_iso() -> str:
 def gen_trace_id() -> str:
     """Generate a new trace ID."""
     return f"trace_{uuid.uuid4().hex}"
+
+
+def derive_trace_id(namespace: uuid.UUID, name: str) -> str:
+    """The trace ID that every process derives from the same names."""
+    return f"trace_{uuid.uuid5(namespace, name).hex}"
 
 
 def gen_span_id() -> str:

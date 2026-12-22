@@ -1,19 +1,29 @@
-import { AdminPageTitle } from "@/components/admin/Title";
+import { getAdminNavId } from "@/lib/admin-sidebar-utils";
+import { getTranslations } from "next-intl/server";
+import { SettingsLayouts } from "@opal/layouts";
 import { CUSTOM_ANALYTICS_ENABLED } from "@/lib/constants";
 import { Callout } from "@/components/ui/callout";
-import { FiBarChart2 } from "react-icons/fi";
-import Text from "@/components/ui/text";
-import { CustomAnalyticsUpdateForm } from "./CustomAnalyticsUpdateForm";
+import { ADMIN_ROUTES } from "@/lib/admin-routes";
+import { Text } from "@opal/components";
+import { Spacer } from "@opal/components";
+import CustomAnalyticsUpdateForm from "./CustomAnalyticsUpdateForm";
+import { fetchAppName } from "@/lib/app/svcSS";
 
-function Main() {
+const route = ADMIN_ROUTES.CUSTOM_ANALYTICS;
+
+async function Main() {
+  const t = await getTranslations("admin.customAnalytics");
+  const appName = await fetchAppName();
+
   if (!CUSTOM_ANALYTICS_ENABLED) {
     return (
       <div>
         <div className="mt-4">
-          <Callout type="danger" title="Custom Analytics is not enabled.">
-            To set up custom analytics scripts, please work with the team who
-            setup Onyx in your team to set the{" "}
-            <i>CUSTOM_ANALYTICS_SECRET_KEY</i> environment variable.
+          <Callout type="danger" title={t("notEnabled.title")}>
+            {t.rich("notEnabled.description", {
+              i: (chunks) => <i>{chunks}</i>,
+              appName,
+            })}
           </Callout>
         </div>
       </div>
@@ -22,26 +32,28 @@ function Main() {
 
   return (
     <div>
-      <Text className="mb-8">
-        This allows you to bring your own analytics tool to Onyx! Copy the Web
-        snippet from your analytics provider into the box below, and we&apos;ll
-        start sending usage events.
-      </Text>
+      <Text as="p">{t("intro.description", { appName })}</Text>
+      <Spacer rem={2} />
 
       <CustomAnalyticsUpdateForm />
     </div>
   );
 }
 
-export default function Page() {
+export default async function Page() {
+  const tSidebar = await getTranslations("sidebar");
+  const navId = getAdminNavId(route);
+  const routeTitle = navId
+    ? tSidebar(
+        `adminNav.items.${navId}.label` as Parameters<typeof tSidebar>[0]
+      )
+    : route.title;
   return (
-    <main className="pt-4 mx-auto container">
-      <AdminPageTitle
-        title="Custom Analytics"
-        icon={<FiBarChart2 size={32} />}
-      />
-
-      <Main />
-    </main>
+    <SettingsLayouts.Root>
+      <SettingsLayouts.Header icon={route.icon} title={routeTitle} divider />
+      <SettingsLayouts.Body>
+        <Main />
+      </SettingsLayouts.Body>
+    </SettingsLayouts.Root>
   );
 }

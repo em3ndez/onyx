@@ -1,38 +1,8 @@
-import os
-from collections.abc import Iterator
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
-from unittest.mock import MagicMock
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy.orm import Session
-
-from onyx.db.llm import update_default_provider
-from onyx.db.llm import upsert_llm_provider
-from onyx.server.manage.llm.models import LLMProviderUpsertRequest
-
-
-def ensure_default_llm_provider(db_session: Session) -> None:
-    """Ensure a default LLM provider exists for tests that exercise chat flows."""
-
-    try:
-        llm_provider_request = LLMProviderUpsertRequest(
-            name="test-provider",
-            provider="openai",
-            api_key=os.environ.get("OPENAI_API_KEY", "test"),
-            is_public=True,
-            default_model_name="gpt-4o-mini",
-            fast_default_model_name="gpt-4o-mini",
-            groups=[],
-        )
-        provider = upsert_llm_provider(
-            llm_provider_upsert_request=llm_provider_request,
-            db_session=db_session,
-        )
-        update_default_provider(provider.id, db_session)
-    except Exception as exc:  # pragma: no cover - only hits on duplicate setup issues
-        print(f"Note: Could not create LLM provider: {exc}")
 
 
 @pytest.fixture
@@ -42,8 +12,8 @@ def mock_nlp_embeddings_post() -> Iterator[None]:
     def _mock_post(
         url: str,
         json: Mapping[str, Any] | None = None,
-        headers: Mapping[str, str] | None = None,
-        **kwargs: Any,
+        headers: Mapping[str, str] | None = None,  # noqa: ARG001
+        **kwargs: Any,  # noqa: ARG001
     ) -> MagicMock:
         resp = MagicMock()
         if "encoder/bi-encoder-embed" in url:
@@ -74,17 +44,41 @@ def mock_gpu_status() -> Iterator[None]:
 
 
 @pytest.fixture
-def mock_vespa_query() -> Iterator[None]:
-    """Stub Vespa query to a safe empty response to avoid CI flakiness."""
-    with patch("onyx.document_index.vespa.index.query_vespa", return_value=[]):
+def mock_document_index() -> Iterator[None]:
+    index = MagicMock()
+    index.id_based_retrieval.return_value = []
+    with patch(
+        "onyx.tools.tool_constructor.get_default_document_index", return_value=index
+    ):
+        yield
+
+
+@pytest.fixture
+def mock_file_store() -> Iterator[None]:
+    """Mock the file store to avoid S3/storage dependencies in tests."""
+
+    def _mock_save_file(*args: Any, **kwargs: Any) -> str:  # noqa: ARG001
+        return "123"
+
+    mock_store = MagicMock()
+    mock_store.save_file.side_effect = _mock_save_file
+    # It keeps nothing, so a cached-text read misses and extracts.
+    mock_store.read_file.side_effect = FileNotFoundError("the mock store is empty")
+    mock_store.initialize.return_value = None
+
+    with patch(
+        "onyx.file_store.utils.get_default_file_store",
+        return_value=mock_store,
+    ):
         yield
 
 
 @pytest.fixture
 def mock_external_deps(
-    mock_nlp_embeddings_post: None,
-    mock_gpu_status: None,
-    mock_vespa_query: None,
+    mock_nlp_embeddings_post: None,  # noqa: ARG001
+    mock_gpu_status: None,  # noqa: ARG001
+    mock_document_index: None,  # noqa: ARG001
+    mock_file_store: None,  # noqa: ARG001
 ) -> Iterator[None]:
     """Convenience fixture to enable all common external dependency mocks."""
     yield

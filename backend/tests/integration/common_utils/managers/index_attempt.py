@@ -1,23 +1,17 @@
 import time
-from datetime import datetime
-from datetime import timedelta
+from datetime import datetime, timedelta
 from urllib.parse import urlencode
-
-import requests
 
 from onyx.background.indexing.models import IndexAttemptErrorPydantic
 from onyx.db.engine.sql_engine import get_session_with_current_tenant
 from onyx.db.enums import IndexModelStatus
-from onyx.db.models import IndexAttempt
-from onyx.db.models import IndexingStatus
+from onyx.db.models import IndexAttempt, IndexingStatus
 from onyx.db.search_settings import get_current_search_settings
-from onyx.server.documents.models import IndexAttemptSnapshot
-from onyx.server.documents.models import PaginatedReturn
-from tests.integration.common_utils.constants import API_SERVER_URL
-from tests.integration.common_utils.constants import GENERAL_HEADERS
-from tests.integration.common_utils.constants import MAX_DELAY
-from tests.integration.common_utils.test_models import DATestIndexAttempt
-from tests.integration.common_utils.test_models import DATestUser
+from onyx.server.documents.models import IndexAttemptSnapshot, PaginatedReturn
+from tests.integration.common_utils.constants import API_SERVER_URL, MAX_DELAY
+from tests.integration.common_utils.document_index import DocumentIndexClient
+from tests.integration.common_utils.http_client import client
+from tests.integration.common_utils.test_models import DATestIndexAttempt, DATestUser
 
 
 class IndexAttemptManager:
@@ -38,7 +32,6 @@ class IndexAttemptManager:
 
         attempts = []
         with get_session_with_current_tenant() as db_session:
-            # Get the current search settings
             search_settings = get_current_search_settings(db_session)
             if (
                 not search_settings
@@ -86,26 +79,19 @@ class IndexAttemptManager:
     @staticmethod
     def get_index_attempt_page(
         cc_pair_id: int,
+        user_performing_action: DATestUser,
         page: int = 0,
         page_size: int = 10,
-        user_performing_action: DATestUser | None = None,
     ) -> PaginatedReturn[IndexAttemptSnapshot]:
         query_params: dict[str, str | int] = {
             "page_num": page,
             "page_size": page_size,
         }
 
-        url = (
-            f"{API_SERVER_URL}/manage/admin/cc-pair/{cc_pair_id}/index-attempts"
-            f"?{urlencode(query_params, doseq=True)}"
-        )
-        response = requests.get(
+        url = f"{API_SERVER_URL}/manage/admin/cc-pair/{cc_pair_id}/index-attempts?{urlencode(query_params, doseq=True)}"
+        response = client.get(
             url=url,
-            headers=(
-                user_performing_action.headers
-                if user_performing_action
-                else GENERAL_HEADERS
-            ),
+            headers=user_performing_action.headers,
         )
         response.raise_for_status()
         data = response.json()
@@ -117,7 +103,7 @@ class IndexAttemptManager:
     @staticmethod
     def get_latest_index_attempt_for_cc_pair(
         cc_pair_id: int,
-        user_performing_action: DATestUser | None = None,
+        user_performing_action: DATestUser,
     ) -> IndexAttemptSnapshot | None:
         """Get an IndexAttempt by ID"""
         index_attempts = IndexAttemptManager.get_index_attempt_page(
@@ -134,9 +120,9 @@ class IndexAttemptManager:
     @staticmethod
     def wait_for_index_attempt_start(
         cc_pair_id: int,
+        user_performing_action: DATestUser,
         index_attempts_to_ignore: list[int] | None = None,
         timeout: float = MAX_DELAY,
-        user_performing_action: DATestUser | None = None,
     ) -> IndexAttemptSnapshot:
         """Wait for an IndexAttempt to start"""
         start = datetime.now()
@@ -164,7 +150,7 @@ class IndexAttemptManager:
     def get_index_attempt_by_id(
         index_attempt_id: int,
         cc_pair_id: int,
-        user_performing_action: DATestUser | None = None,
+        user_performing_action: DATestUser,
     ) -> IndexAttemptSnapshot:
         page_num = 0
         page_size = 10
@@ -190,8 +176,8 @@ class IndexAttemptManager:
     def wait_for_index_attempt_completion(
         index_attempt_id: int,
         cc_pair_id: int,
+        user_performing_action: DATestUser,
         timeout: float = MAX_DELAY,
-        user_performing_action: DATestUser | None = None,
     ) -> None:
         """Wait for an IndexAttempt to complete"""
         start = time.monotonic()
@@ -206,6 +192,7 @@ class IndexAttemptManager:
                 print(
                     f"IndexAttempt {index_attempt_id} completed with status {index_attempt.status}"
                 )
+                DocumentIndexClient().refresh()
                 return
 
             elapsed = time.monotonic() - start
@@ -215,27 +202,79 @@ class IndexAttemptManager:
                 )
 
             print(
-                f"Waiting for IndexAttempt {index_attempt_id} to complete. "
-                f"elapsed={elapsed:.2f} timeout={timeout}"
+                f"Waiting for IndexAttempt {index_attempt_id} to complete. elapsed={elapsed:.2f} timeout={timeout}"
             )
-            time.sleep(5)
+            time.sleep(1)
+
+    @staticmethod
+    def get_all_index_attempts(
+        cc_pair_id: int,
+        user_performing_action: DATestUser,
+    ) -> list[IndexAttemptSnapshot]:
+        attempts: list[IndexAttemptSnapshot] = []
+        page: int = 0
+        while True:
+            result = IndexAttemptManager.get_index_attempt_page(
+                cc_pair_id=cc_pair_id,
+                page=page,
+                page_size=1000,
+                user_performing_action=user_performing_action,
+            )
+            attempts.extend(result.items)
+            if not result.items or len(attempts) >= result.total_items:
+                return attempts
+            page += 1
+
+    @staticmethod
+    def wait_for_no_unfinished_attempts(
+        cc_pair_id: int,
+        user_performing_action: DATestUser,
+        timeout: float = MAX_DELAY,
+    ) -> list[IndexAttemptSnapshot]:
+        """Wait until every IndexAttempt of the cc_pair is terminal. Run-once
+        skips a cc_pair with an unfinished attempt, so call this first.
+        Returns all attempts of the cc_pair.
+
+        After a pause commits, no attempt is created for the cc_pair: the
+        pause and attempt creation both take the cc_pair row lock."""
+        start = time.monotonic()
+        while True:
+            attempts = IndexAttemptManager.get_all_index_attempts(
+                cc_pair_id=cc_pair_id,
+                user_performing_action=user_performing_action,
+            )
+            unfinished: list[int] = [
+                attempt.id
+                for attempt in attempts
+                if not (attempt.status and attempt.status.is_terminal())
+            ]
+            if not unfinished:
+                DocumentIndexClient().refresh()
+                return attempts
+
+            elapsed = time.monotonic() - start
+            if elapsed > timeout:
+                raise TimeoutError(
+                    f"IndexAttempts {unfinished} for CC Pair {cc_pair_id} did not finish within {timeout} seconds"
+                )
+
+            print(
+                f"Waiting for IndexAttempts {unfinished} to finish. elapsed={elapsed:.2f} timeout={timeout}"
+            )
+            time.sleep(2)
 
     @staticmethod
     def get_index_attempt_errors_for_cc_pair(
         cc_pair_id: int,
+        user_performing_action: DATestUser,
         include_resolved: bool = True,
-        user_performing_action: DATestUser | None = None,
     ) -> list[IndexAttemptErrorPydantic]:
         url = f"{API_SERVER_URL}/manage/admin/cc-pair/{cc_pair_id}/errors?page_size=100"
         if include_resolved:
             url += "&include_resolved=true"
-        response = requests.get(
+        response = client.get(
             url=url,
-            headers=(
-                user_performing_action.headers
-                if user_performing_action
-                else GENERAL_HEADERS
-            ),
+            headers=user_performing_action.headers,
         )
         response.raise_for_status()
         data = response.json()

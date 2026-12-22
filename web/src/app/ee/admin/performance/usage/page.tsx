@@ -1,40 +1,59 @@
 "use client";
 
-import { AdminDateRangeSelector } from "../../../../../components/dateRangeSelectors/AdminDateRangeSelector";
-import { OnyxBotChart } from "./OnyxBotChart";
-import { FeedbackChart } from "./FeedbackChart";
-import { QueryPerformanceChart } from "./QueryPerformanceChart";
-import { PersonaMessagesChart } from "./PersonaMessagesChart";
-import { useTimeRange } from "../lib";
-import { AdminPageTitle } from "@/components/admin/Title";
-import { FiActivity } from "react-icons/fi";
-import UsageReports from "./UsageReports";
-import Separator from "@/refresh-components/Separator";
-import { useAdminPersonas } from "@/app/admin/assistants/hooks";
+import { useAdminRouteTitle } from "@/lib/adminNavLabels";
+import { useTranslations } from "next-intl";
+import { InputDateRangePicker } from "@opal/components";
+import { useTimeRange } from "@/lib/usage/hooks";
+import PerUserUsagePanel from "@/views/admin/PerUserUsagePanel";
+import SystemUsagePanel from "@/views/admin/SystemUsagePanel";
+import { ADMIN_ROUTES } from "@/lib/admin-routes";
+import { Divider, MessageCard } from "@opal/components";
+import { useSettings } from "@/lib/settings/hooks";
+import { SettingsLayouts } from "@opal/layouts";
 
-export default function AnalyticsPage() {
+const route = ADMIN_ROUTES.USAGE;
+
+export default function UsagePage() {
+  const t = useTranslations("admin.usage");
+  const adminRouteTitle = useAdminRouteTitle();
   const [timeRange, setTimeRange] = useTimeRange();
-  const { personas } = useAdminPersonas();
+  const { is_playground } = useSettings();
 
   return (
-    <main className="pt-4 mx-auto container">
-      <AdminPageTitle
-        title="Usage Statistics"
-        icon={<FiActivity size={32} />}
-      />
-      <AdminDateRangeSelector
-        value={timeRange}
-        onValueChange={(value) => setTimeRange(value as any)}
-      />
-      <QueryPerformanceChart timeRange={timeRange} />
-      <FeedbackChart timeRange={timeRange} />
-      <OnyxBotChart timeRange={timeRange} />
-      <PersonaMessagesChart
-        availablePersonas={personas}
-        timeRange={timeRange}
-      />
-      <Separator />
-      <UsageReports />
-    </main>
+    <SettingsLayouts.Root width="lg">
+      <SettingsLayouts.Header
+        icon={route.icon}
+        title={adminRouteTitle(route)}
+        description={t("page.description")}
+        divider
+        actions={[
+          <InputDateRangePicker
+            key="primary"
+            value={timeRange}
+            onValueChange={(value) => {
+              if (!value) return;
+              setTimeRange((previous) => ({
+                ...value,
+                selectValue: previous.selectValue,
+              }));
+            }}
+            size="sm"
+          />,
+        ]}
+      >
+        {is_playground && (
+          <MessageCard
+            variant="info"
+            title={t("playgroundNote.title")}
+            description={t("playgroundNote.description")}
+          />
+        )}
+      </SettingsLayouts.Header>
+      <SettingsLayouts.Body>
+        <PerUserUsagePanel timeRange={timeRange} />
+        <Divider />
+        <SystemUsagePanel timeRange={timeRange} />
+      </SettingsLayouts.Body>
+    </SettingsLayouts.Root>
   );
 }

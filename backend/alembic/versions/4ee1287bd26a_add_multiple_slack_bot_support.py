@@ -62,10 +62,25 @@ def upgrade() -> None:
     app_token = None
     first_row_id = None
 
-    try:
-        tokens = cast(dict, get_kv_store().load("slack_bot_tokens_config_key"))
-    except Exception:
-        tokens = {}
+    # get_kv_store() reads in a second session, which cannot see a
+    # key_value_store table that this migration run created. Skip it when the
+    # migration connection sees no token row, as in a new schema.
+    has_token_row = (
+        op.get_bind()
+        .execute(
+            sa.text(
+                "SELECT EXISTS (SELECT 1 FROM key_value_store "
+                "WHERE key = 'slack_bot_tokens_config_key')"
+            )
+        )
+        .scalar_one()
+    )
+    tokens: dict = {}
+    if has_token_row:
+        try:
+            tokens = cast(dict, get_kv_store().load("slack_bot_tokens_config_key"))
+        except Exception:
+            tokens = {}
 
     bot_token = tokens.get("bot_token")
     app_token = tokens.get("app_token")
@@ -85,25 +100,21 @@ def upgrade() -> None:
     # Create a default bot if none exists
     # This is in case there are no slack tokens but there are channels configured
     op.execute(
-        sa.text(
-            """
+        sa.text("""
             INSERT INTO slack_bot (name, enabled, bot_token, app_token)
             SELECT 'Default Bot', true, '', ''
             WHERE NOT EXISTS (SELECT 1 FROM slack_bot)
             RETURNING id;
-            """
-        )
+            """)
     )
 
     # Get the bot ID to use (either from existing migration or newly created)
-    bot_id_query = sa.text(
-        """
+    bot_id_query = sa.text("""
         SELECT COALESCE(
             :first_row_id,
             (SELECT id FROM slack_bot ORDER BY id ASC LIMIT 1)
         ) as bot_id;
-        """
-    )
+        """)
     result = op.get_bind().execute(bot_id_query, {"first_row_id": first_row_id})
     bot_id = result.scalar()
 
@@ -200,8 +211,7 @@ def downgrade() -> None:
     # Migrate data back to the old format
     # Group by persona_id to combine channel names back into arrays
     op.execute(
-        sa.text(
-            """
+        sa.text("""
             INSERT INTO slack_bot_config (
                 persona_id,
                 channel_config,
@@ -226,8 +236,7 @@ def downgrade() -> None:
                 enable_auto_filters
             FROM slack_channel_config scc
             WHERE persona_id IS NOT NULL;
-            """
-        )
+            """)
     )
 
     # Rename the table back

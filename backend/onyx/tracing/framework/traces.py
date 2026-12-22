@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import abc
 import contextvars
+from enum import StrEnum
 from types import TracebackType
-from typing import Any
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import util
 from .scope import Scope
@@ -13,12 +13,15 @@ if TYPE_CHECKING:
     from .processor_interface import TracingProcessor
 
 
-class Trace(abc.ABC):
-    """A complete end-to-end workflow containing related spans and metadata.
+class TraceContentMode(StrEnum):
+    """Generation content policy; explicit span modes override trace defaults."""
 
-    A trace represents a logical workflow or operation (e.g., "Customer Service Query"
-    or "Code Generation") and contains all the spans (individual operations) that occur
-    during that workflow.
+    FULL = "full"
+    METADATA_ONLY = "metadata_only"
+
+
+class Trace(abc.ABC):
+    """A workflow lifecycle and correlation root for independently processed spans.
 
     Example:
         ```python
@@ -82,7 +85,6 @@ class Trace(abc.ABC):
 
         Notes:
             - Must be called to complete the trace
-            - Finalizes all open spans
             - Thread-safe when using reset_current
         """
 
@@ -114,6 +116,21 @@ class Trace(abc.ABC):
             - Helps identify the purpose of the trace
         """
 
+    @property
+    @abc.abstractmethod
+    def content_mode(self) -> TraceContentMode:
+        """Set the default model-content policy for child generation spans."""
+
+    @property
+    @abc.abstractmethod
+    def root_trace_id(self) -> str | None:
+        """The trace that this trace continues, or None.
+
+        Work that runs in parts, on any process, records the first part as a
+        trace and each later part as a trace that continues it. Processors show
+        the parts as one trace.
+        """
+
     @abc.abstractmethod
     def export(self) -> dict[str, Any] | None:
         """Export the trace data as a serializable dictionary.
@@ -122,7 +139,6 @@ class Trace(abc.ABC):
             dict | None: Dictionary containing trace data, or None if tracing is disabled.
 
         Notes:
-            - Includes all spans and their data
             - Used for sending traces to backends
             - May include metadata and group ID
         """
@@ -143,8 +159,9 @@ class NoOpTrace(Trace):
         ```
     """
 
-    def __init__(self) -> None:
+    def __init__(self, content_mode: TraceContentMode = TraceContentMode.FULL) -> None:
         self._started = False
+        self._content_mode = content_mode
         self._prev_context_token: contextvars.Token[Trace | None] | None = None
 
     def __enter__(self) -> Trace:
@@ -191,6 +208,14 @@ class NoOpTrace(Trace):
         """
         return "no-op"
 
+    @property
+    def content_mode(self) -> TraceContentMode:
+        return self._content_mode
+
+    @property
+    def root_trace_id(self) -> str | None:
+        return None
+
     def export(self) -> dict[str, Any] | None:
         """Export the trace data as a dictionary.
 
@@ -211,6 +236,8 @@ class TraceImpl(Trace):
     __slots__ = (
         "_name",
         "_trace_id",
+        "_content_mode",
+        "_root_trace_id",
         "group_id",
         "metadata",
         "_prev_context_token",
@@ -225,9 +252,13 @@ class TraceImpl(Trace):
         group_id: str | None,
         metadata: dict[str, Any] | None,
         processor: TracingProcessor,
+        content_mode: TraceContentMode = TraceContentMode.FULL,
+        root_trace_id: str | None = None,
     ):
         self._name = name
         self._trace_id = trace_id or util.gen_trace_id()
+        self._content_mode = content_mode
+        self._root_trace_id = root_trace_id
         self.group_id = group_id
         self.metadata = metadata
         self._prev_context_token: contextvars.Token[Trace | None] | None = None
@@ -241,6 +272,14 @@ class TraceImpl(Trace):
     @property
     def name(self) -> str:
         return self._name
+
+    @property
+    def content_mode(self) -> TraceContentMode:
+        return self._content_mode
+
+    @property
+    def root_trace_id(self) -> str | None:
+        return self._root_trace_id
 
     def start(self, mark_as_current: bool = False) -> None:
         if self._started:
@@ -282,6 +321,5 @@ class TraceImpl(Trace):
             "object": "trace",
             "id": self.trace_id,
             "workflow_name": self.name,
-            "group_id": self.group_id,
             "metadata": self.metadata,
         }

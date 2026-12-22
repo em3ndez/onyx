@@ -1,29 +1,67 @@
-@import url("https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700&display=swap");
-@import url("https://fonts.googleapis.com/css2?family=DM+Mono:wght@400&display=swap");
+@import "@onyx-ai/opal/root.css";
+@import "./css/content-editable.css" layer(base);
+@import "./css/card.css" layer(base);
+@import "./css/chat-find.css" layer(base);
+@import "./css/divider.css" layer(base);
+@import "./css/general-layouts.css" layer(base);
+@import "./css/inputs.css" layer(base);
+@import "./css/knowledge-table.css" layer(base);
+@import "./css/line-item.css" layer(base);
+@import "./css/square-button.css" layer(base);
+@import "./css/z-index.css" layer(base);
+@import "./css/desktop-titlebar.css";
+@config '../../tailwind.config.js';
 
-@import "css/colors.css";
-@import "css/line-item.css";
+/*
+  The default border color has changed to `currentcolor` in Tailwind CSS v4,
+  so we've added these compatibility styles to make sure everything still
+  looks the same as it did with Tailwind CSS v3.
 
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+  If we ever want to remove these styles, we need to add an explicit border
+  color utility to any element that depends on these defaults.
+*/
+/* The page content's room for the closed chat panel's toggle: its 28px md
+   button and the 2px gap between md buttons, beyond the header's end inset.
+   Registered for its 30px default where no open panel sets it. */
+@property --panel-toggle-reserve {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 30px;
+}
 
 @layer base {
-  /* BORDER RADII */
-  :root {
-    --border-radius-02: 0.125rem;
-    --border-radius-04: 0.25rem;
-    --border-radius-08: 0.5rem;
-    --border-radius-12: 0.75rem;
-    --border-radius-16: 1rem;
-    --border-radius-full: 64rem;
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--color-gray-200, currentcolor);
   }
+}
 
-  /* BACKDROP BLUR */
+@utility no-scrollbar {
+  scrollbar-width: none;
+}
+
+@utility radial-00 {
+  background: radial-gradient(
+    236.31% 141.42% at 0% 0%,
+    var(--background-tint-00) 0%,
+    var(--background-tint-01) 100%
+  );
+}
+
+@layer base {
   :root {
-    --backdrop-blur-01: 2px;
-    --backdrop-blur-02: 1px;
-    --backdrop-blur-03: 1px;
+    /* Keep reading width continuous where the desktop sidebar folds. */
+    --chat-reading-width: clamp(
+      35rem,
+      calc(
+        100vw - var(--sidebar-width-expanded) - var(--sidebar-width-folded) -
+          3.625rem
+      ),
+      var(--width-chat-message-max)
+    );
   }
 
   * {
@@ -39,19 +77,97 @@
   form {
     display: flex;
     flex-direction: column;
-    gap: 1.2rem;
     align-items: start;
   }
 
+  /* CJK system-font tail for the app font variables (composed into the
+     --font-* variables in src/app/layout.tsx). Font
+     selection is per-character and first-match-wins, and macOS/Windows
+     preinstall the fonts for every CJK language — so the active locale's
+     fonts must come first or shared Han codepoints render with another
+     language's glyph variants (e.g. Japanese forms on a Chinese UI). The
+     default order serves ja and non-CJK locales. */
+  :root {
+    --font-cjk-sans:
+      "Hiragino Sans", "Yu Gothic UI", "PingFang SC", "Microsoft YaHei",
+      "Apple SD Gothic Neo", "Malgun Gothic";
+  }
+
+  :root:lang(zh) {
+    --font-cjk-sans:
+      "PingFang SC", "Microsoft YaHei", "Hiragino Sans", "Yu Gothic UI",
+      "Apple SD Gothic Neo", "Malgun Gothic";
+  }
+
+  :root:lang(ko) {
+    --font-cjk-sans:
+      "Apple SD Gothic Neo", "Malgun Gothic", "PingFang SC", "Microsoft YaHei",
+      "Hiragino Sans", "Yu Gothic UI";
+  }
+
+  :lang(ja),
+  :lang(zh) {
+    line-break: strict;
+  }
+
+  :lang(ko) {
+    word-break: keep-all;
+  }
+}
+
+:root[data-interface-font="system"] {
+  --font-interface: var(--font-system);
+}
+
+:root[data-interface-font="opendyslexic"] {
+  --font-interface: var(--font-opendyslexic);
+  --font-interface-letter-spacing: -0.06em;
+  --font-interface-word-spacing: -0.2em;
+  --font-content-letter-spacing: -0.06em;
+  --font-content-word-spacing: -0.2em;
+}
+
+:root[data-interface-font="opendyslexic"]
+  :is(code, pre, kbd, samp, .font-mono) {
+  letter-spacing: normal;
+  word-spacing: normal;
+}
+
+:root[data-interface-font="atkinson"] {
+  --font-interface: var(--font-atkinson-hyperlegible-next);
+}
+
+:root[data-response-font="default"] .response-text {
+  --font-content: var(--font-hanken-grotesk);
+}
+
+:root[data-response-font="serif"] .response-text {
+  --font-content: var(--font-ibm-plex-serif);
+}
+
+:root:is([data-response-font="default"], [data-response-font="serif"])
+  .response-text {
+  --font-content-letter-spacing: 0em;
+  --font-content-word-spacing: normal;
+}
+
+:root:is(
+    [data-interface-font="default"][data-response-font="match"],
+    [data-response-font="default"]
+  )
+  .response-text
+  :where(em) {
+  font-family: var(--font-system);
+}
+
+@layer utilities {
   ol > li > p,
   ul > li > p {
     margin-top: 0;
     margin-bottom: 0;
     display: inline;
-    /* Make paragraphs inline to reduce vertical space */
   }
 
-  /* Reduce spacing for markdown elements in chat */
   .prose h1,
   .prose h2,
   .prose h3,
@@ -64,26 +180,79 @@
 
   .prose ul,
   .prose ol {
-    margin-top: 0.5em;
-    margin-bottom: 0.5em;
+    margin-top: 0.5rem;
+    margin-bottom: 0.5rem;
   }
 
   .prose ol {
     list-style-type: decimal;
-    padding-left: 1.5rem;
-    margin-left: 0;
+    padding-inline-start: var(--chat-indent);
+    margin-inline-start: 0;
+  }
+
+  /* The number starts on the content rail, left-aligned in the list's
+     gutter, as the text's own 2px padding does. A marker can only align to
+     the item's end, so the number is drawn from the list-item counter. */
+  .prose ol > li:not(.list-none) {
+    position: relative;
+    list-style-type: none;
+  }
+  .prose ol > li:not(.list-none)::before {
+    content: counter(list-item) ".";
+    position: absolute;
+    inset-inline-start: calc(-1 * var(--chat-indent));
+    padding-inline-start: var(--padding-text-2);
+    color: var(--tw-prose-counters);
+  }
+
+  /* Arabic reads Eastern Arabic-Indic digits, list markers included. */
+  :lang(ar) .prose ol {
+    list-style-type: arabic-indic;
+  }
+  :lang(ar) .prose ol > li:not(.list-none)::before {
+    content: counter(list-item, arabic-indic) ".";
   }
 
   .prose ul {
     list-style-type: disc;
-    padding-left: 1.5rem;
-    margin-left: 0;
+    padding-inline-start: var(--chat-indent);
+    margin-inline-start: 0;
   }
 
+  /* The bullet starts on the content rail too, as the numbers do. */
+  .prose ul > li:not(.list-none) {
+    position: relative;
+    list-style-type: none;
+  }
+  .prose ul > li:not(.list-none)::before {
+    content: "\2022";
+    position: absolute;
+    inset-inline-start: calc(-1 * var(--chat-indent));
+    padding-inline-start: var(--padding-text-2);
+    color: var(--tw-prose-bullets);
+  }
+
+  /* Item text keeps the text's 2px setback past the indent, the same
+     as quote text. A paragraph inside an item takes it from the item. */
   .prose li {
     margin-top: 0.25em;
     margin-bottom: 0.25em;
+    padding-inline-start: var(--padding-text-2);
     display: list-item;
+  }
+  .prose li > p {
+    padding-inline: 0;
+  }
+  /* A nested list starts on its item's text box, not past its setback, so
+     each level is one indent in from the last. */
+  .prose li > :is(ul, ol) {
+    margin-inline-start: calc(-1 * var(--padding-text-2));
+  }
+
+  /* Inside a list the list's own margin covers it; at the answer's end it
+     would add to the gap below. */
+  .prose li:last-child {
+    margin-bottom: 0;
   }
 
   .prose hr {
@@ -92,336 +261,61 @@
   }
 
   .prose p {
-    margin-top: 0.5em;
-    margin-bottom: 0.5em;
+    margin-top: 0.5rem;
+    margin-bottom: 0.5rem;
   }
 
-  /* Remove top margin from first child to align with icon */
   .prose > :first-child {
     margin-top: 0;
+  }
+
+  .prose > :last-child {
+    margin-bottom: 0;
   }
 }
 
 @layer utilities {
-  /* Hide scrollbar for Chrome, Safari and Opera */
-  .no-scrollbar::-webkit-scrollbar {
-    display: none;
+  .default-scrollbar {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-02) transparent;
+    overflow-y: scroll;
+    overflow-x: hidden;
   }
 
-  /* Hide scrollbar for IE, Edge and Firefox */
-  .no-scrollbar {
-    -ms-overflow-style: none;
-    /* IE and Edge */
+  .scrollbar {
+    width: 100%;
+    height: 100%;
+  }
+
+  .inputscroll {
     scrollbar-width: none;
-    /* Firefox */
-  }
-
-  /* SHADOWS */
-  .shadow-00 {
-    box-shadow: 0px 0px 2px 1px var(--shadow-01);
-  }
-  .shadow-01 {
-    box-shadow:
-      0px 2px 12px 0px var(--shadow-02),
-      0px 0px 4px 1px var(--shadow-02);
-  }
-  .shadow-02 {
-    box-shadow:
-      0px 2px 24px 0px var(--shadow-03),
-      0px 0px 12px 1px var(--shadow-03);
-  }
-  .focus-shadow {
-    box-shadow: 0px 0px 0px 2px var(--background-tint-04);
-  }
-
-  /* DEBUGGING UTILITIES
-  If you ever want to highlight a component for debugging purposes, just type in `className="dbg-red ..."`, and a red box should appear around it.
-  This helps with placing things properly on the screen and seeing how they look during active development.
-  */
-
-  .dbg-red {
-    border: 1px solid red;
-  }
-  .dbg-blue {
-    border: 1px solid blue;
-  }
-  .dbg-green {
-    border: 1px solid green;
   }
 }
 
-/* TYPOGRAPHY SYSTEM - Imported from Figma Design System */
-
-/* Font Imports */
-
-/* Font Family Variables */
-:root {
-  --font-hanken-grotesk: "Hanken Grotesk", -apple-system, BlinkMacSystemFont,
-    "Segoe UI", Roboto, sans-serif;
-  --font-dm-mono: "DM Mono", "SF Mono", Monaco, "Cascadia Code", "Roboto Mono",
-    Consolas, "Courier New", monospace;
+@layer base {
+  * {
+    scrollbar-width: auto;
+  }
 }
 
-/* HEADING STYLES */
-
-.font-heading-h1 {
-  font-family: var(--font-hanken-grotesk);
-  font-size: 48px;
-  font-weight: 600;
-  line-height: 64px;
-  letter-spacing: -0.48px;
+@utility dbg-red {
+  border: 1px solid red;
 }
 
-.font-heading-h2 {
-  font-family: var(--font-hanken-grotesk);
-  font-size: 24px;
-  font-weight: 600;
-  line-height: 36px;
-  letter-spacing: -0.24px;
+@utility dbg-blue {
+  border: 1px solid blue;
 }
 
-.font-heading-h3 {
-  font-family: var(--font-hanken-grotesk);
-  font-size: 18px;
-  font-weight: 600;
-  line-height: 28px;
-  letter-spacing: -0.18px;
+@utility dbg-green {
+  border: 1px solid green;
 }
 
-.font-heading-h3-muted {
-  font-family: var(--font-hanken-grotesk);
-  font-size: 18px;
-  font-weight: 500;
-  line-height: 28px;
-  letter-spacing: -0.18px;
-}
-
-/* MAIN CONTENT STYLES */
-
-.font-main-content-body {
-  font-family: var(--font-hanken-grotesk);
-  font-size: 16px;
-  font-weight: 450;
-  line-height: 24px;
-  letter-spacing: 0px;
-}
-
-.font-main-content-emphasis {
-  font-family: var(--font-hanken-grotesk);
-  font-size: 16px;
-  font-weight: 700;
-  line-height: 24px;
-  letter-spacing: 0px;
-}
-
-.font-main-content-muted {
-  font-family: var(--font-hanken-grotesk);
-  font-size: 16px;
-  font-weight: 400;
-  line-height: 24px;
-  letter-spacing: 0px;
-}
-
-.font-main-content-mono {
-  font-family: var(--font-dm-mono);
-  font-size: 16px;
-  font-weight: 400;
-  line-height: 23px;
-  letter-spacing: 0px;
-}
-
-/* MAIN UI STYLES */
-
-.font-main-ui-body {
-  font-family: var(--font-hanken-grotesk);
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 20px;
-  letter-spacing: 0px;
-}
-
-.font-main-ui-muted {
-  font-family: var(--font-hanken-grotesk);
-  font-size: 14px;
-  font-weight: 400;
-  line-height: 20px;
-  letter-spacing: 0px;
-}
-
-.font-main-ui-action {
-  font-family: var(--font-hanken-grotesk);
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 20px;
-  letter-spacing: 0px;
-}
-
-.font-main-ui-mono {
-  font-family: var(--font-dm-mono);
-  font-size: 14px;
-  font-weight: 400;
-  line-height: 20px;
-  letter-spacing: 0px;
-}
-
-/* SECONDARY STYLES */
-
-.font-secondary-body {
-  font-family: var(--font-hanken-grotesk);
-  font-size: 12px;
-  font-weight: 400;
-  line-height: 16px;
-  letter-spacing: 0px;
-}
-
-.font-secondary-action {
-  font-family: var(--font-hanken-grotesk);
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 16px;
-  letter-spacing: 0px;
-}
-
-.font-secondary-mono {
-  font-family: var(--font-dm-mono);
-  font-size: 12px;
-  font-weight: 400;
-  line-height: 16px;
-  letter-spacing: 0px;
-}
-
-/* FIGURE STYLES */
-
-.font-figure-small-label {
-  font-family: var(--font-hanken-grotesk);
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 12px;
-  letter-spacing: 0px;
-}
-
-.font-figure-small-value {
-  font-family: var(--font-hanken-grotesk);
-  font-size: 10px;
-  font-weight: 400;
-  line-height: 12px;
-  letter-spacing: 0px;
-}
-
-.font-figure-keystroke {
-  font-family: var(--font-hanken-grotesk);
-  font-size: 12px;
-  font-weight: 400;
-  line-height: 16px;
-  letter-spacing: -0.6px;
-}
-
-/* SCROLL BAR */
-
-.default-scrollbar::-webkit-scrollbar {
-  width: 6px;
-}
-
-.default-scrollbar::-webkit-scrollbar-track {
-  background: #f1f1f1;
-}
-
-.default-scrollbar::-webkit-scrollbar-thumb {
-  background: #888;
-  border-radius: 4px;
-}
-
-.default-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: #555;
-}
-
-.default-scrollbar {
-  scrollbar-width: thin;
-  scrollbar-color: #888 transparent;
-  overflow: overlay;
-  overflow-y: scroll;
-  overflow-x: hidden;
-}
-
-.scrollbar {
-  width: 100%;
-  height: 100%;
-}
-
-.inputscroll::-webkit-scrollbar-track {
-  background: #e5e7eb;
-  scrollbar-width: none;
-}
-
-::-webkit-scrollbar {
-  width: 0px;
-  /* Vertical scrollbar width */
-  height: 8px;
-  /* Horizontal scrollbar height */
-}
-
-::-webkit-scrollbar-track {
-  background: transparent;
-  /* background: theme("colors.scrollbar.track"); */
-  /* Track background color */
-}
-
-/* Style the scrollbar handle */
-::-webkit-scrollbar-thumb {
-  background: transparent;
-  /* background: theme("colors.scrollbar.thumb"); */
-  /* Handle color */
-  border-radius: 10px;
-}
-
-/* Handle on hover */
-::-webkit-scrollbar-thumb:hover {
-  background: transparent;
-  /* background: theme("colors.scrollbar.thumb-hover"); */
-  /* Handle color on hover */
-}
-
-.dark-scrollbar::-webkit-scrollbar-thumb {
-  background: transparent;
-  /* background: theme("colors.scrollbar.dark.thumb"); */
-  /* Handle color */
-  border-radius: 10px;
-}
-
-.dark-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: transparent;
-  /* background: theme("colors.scrollbar.dark.thumb-hover"); */
-  /* Handle color on hover */
-}
-
-/* TEXTAREA */
-
-textarea::-webkit-scrollbar {
-  width: 8px;
-}
-
-textarea::-webkit-scrollbar-track {
-  background: var(--scrollbar-track);
-  border-radius: 4px;
-}
-
-textarea::-webkit-scrollbar-thumb {
-  background: var(--scrollbar-thumb);
-  border-radius: 4px;
-}
-
-textarea::-webkit-scrollbar-thumb:hover {
-  background: var(--scrollbar-thumb-hover);
-}
-
-textarea {
-  resize: vertical;
-}
-
-/* For Firefox */
-textarea {
-  scrollbar-width: thin;
-  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+@layer base {
+  textarea {
+    resize: vertical;
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  }
 }
 
 .nextjs-portal {
@@ -440,53 +334,8 @@ textarea {
   display: none !important;
 }
 
-/* Used to create alternatie to React Markdown */
 .preserve-lines {
   white-space: pre-wrap;
-  /* Preserves whitespace and wraps text */
-}
-
-.loading-text {
-  color: #e5e5e5;
-
-  background: linear-gradient(
-    -90deg,
-    #a3a3a3 0%,
-    #000000 5%,
-    #a3a3a3 10%,
-    #a3a3a3 100%
-  );
-  background-size: 200% 100%;
-  background-clip: text;
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  animation: shimmerTransition 2.5s ease-out infinite;
-}
-
-.dark .loading-text {
-  color: #1a1a1a;
-
-  background: linear-gradient(
-    -90deg,
-    #5c5c5c 0%,
-    #ffffff 5%,
-    #5c5c5c 10%,
-    #5c5c5c 100%
-  );
-  background-size: 200% 100%;
-  background-clip: text;
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-}
-
-@keyframes shimmerTransition {
-  0% {
-    background-position: 100% 0;
-  }
-
-  100% {
-    background-position: -100% 0;
-  }
 }
 
 .collapsible {
@@ -507,8 +356,6 @@ textarea {
   overscroll-behavior-y: none;
 }
 
-/* CUSTOM ANIMATIONS */
-
 @keyframes fadeIn {
   from {
     opacity: 0;
@@ -525,6 +372,76 @@ textarea {
   animation: fadeIn 0.2s ease-out forwards;
 }
 
+/* The chat browser agent cursor's click ripple: one ping that ends hidden */
+@keyframes agent-cursor-ripple {
+  to {
+    opacity: 0;
+    transform: scale(2);
+  }
+}
+
+.animate-agent-cursor-ripple {
+  animation: agent-cursor-ripple 1s cubic-bezier(0, 0, 0.2, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-agent-cursor-ripple {
+    animation: none;
+    visibility: hidden;
+  }
+}
+
+@keyframes waveform {
+  0%,
+  100% {
+    transform: scaleY(0.3);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.animate-waveform {
+  animation: waveform 0.8s ease-in-out infinite;
+}
+
 .container {
   margin-bottom: 1rem;
+}
+
+@media (hover: none) {
+  .chat-message-actions button {
+    position: relative;
+    overflow: visible;
+    margin: 5px;
+  }
+
+  .chat-message-actions button::after {
+    position: absolute;
+    inset: -5px;
+    content: "";
+  }
+}
+
+/* A centred chat column starts and ends on even whole pixels: centring in an
+   odd-width area would put every rail on a half pixel. Unlayered, so it
+   wins over the self-center / mx-auto centring utilities. */
+.chat-column-snap {
+  align-self: flex-start;
+  margin-inline-start: max(
+    0px,
+    round(
+      down,
+      (100% - var(--app-chat-column-width, var(--width-chat-message-max))) / 2,
+      2px
+    )
+  );
+  margin-inline-end: auto;
+  /* Even when it fills a narrow area, so its end edge stays even too. */
+  width: round(down, 100%, 2px);
+}
+
+/* One indent level: a step's text past its icon, and list and quote text. */
+:root {
+  --chat-indent: 1.875rem;
 }

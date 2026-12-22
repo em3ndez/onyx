@@ -1,0 +1,82 @@
+"""Constants for license enforcement and per-feature tier gating.
+
+Two related concerns live here, both consumed by the `tier_gate` middleware:
+
+1. `LICENSE_ENFORCEMENT_ALLOWED_PREFIXES` — paths that bypass license
+   enforcement entirely (auth, billing, health checks, etc.).
+2. `PATH_PREFIX_MIN_TIER` — minimum tier required to access a given path
+   prefix. Longest-prefix-wins. Every entry is ENTERPRISE, so a prefix
+   covers its nested paths and none of them has an entry.
+
+Import these constants in both production code and tests to ensure
+consistency.
+
+Multi-tenant cloud gating lives in `multi_tenant_gating_config.py` and is
+deliberately separate — cloud uses subscriptions, not licenses.
+"""
+
+from ee.onyx.server.scim.constants import SCIM_DISCOVERY_PATHS
+from onyx.server.gateway.configs import GATEWAY_PATH_PREFIX, LLM_GATEWAY_MIN_TIER
+from onyx.server.settings.models import Tier
+
+# Paths that are ALWAYS accessible, even when license is expired/gated.
+# These enable users to:
+#   /auth - Log in/out (users can't fix billing if locked out of auth)
+#   /license - Fetch, upload, or check license status
+#   /health - Health checks for load balancers/orchestrators
+#   /me - Basic user info needed for UI rendering
+#   /settings, /enterprise-settings - View app status and branding
+#   /billing - Unified billing API
+#   /proxy - Self-hosted proxy endpoints (have own license-based auth)
+#   /mcp/oauth/client-metadata - Public OAuth client identity
+#   /tenants/billing-* - Legacy billing endpoints (backwards compatibility)
+#   /manage/users, /users - User management (needed for seat limit resolution)
+#   /notifications - Needed for UI to load properly
+#   /scim/v2/{ServiceProviderConfig,ResourceTypes,Schemas} - Static SCIM discovery docs
+LICENSE_ENFORCEMENT_ALLOWED_PREFIXES: frozenset[str] = frozenset(
+    {
+        "/auth",
+        "/license",
+        "/health",
+        "/me",
+        "/settings",
+        "/enterprise-settings",
+        "/billing",
+        "/admin/billing",
+        "/proxy",
+        "/mcp/oauth/client-metadata",
+        # Legacy tenant billing endpoints (kept for backwards compatibility)
+        "/tenants/billing-information",
+        "/tenants/create-customer-portal-session",
+        "/tenants/create-subscription-session",
+        # User management - needed to remove users when seat limit exceeded
+        "/manage/users",
+        "/manage/admin/users",
+        "/manage/admin/valid-domains",
+        "/manage/admin/deactivate-user",
+        "/manage/admin/delete-user",
+        "/users",
+        "/notifications",
+        *SCIM_DISCOVERY_PATHS,
+    }
+)
+
+
+PATH_PREFIX_MIN_TIER: dict[str, Tier] = {
+    "/admin/chat-sessions": Tier.ENTERPRISE,
+    "/admin/chat-session-history": Tier.ENTERPRISE,
+    "/admin/query-history": Tier.ENTERPRISE,
+    "/admin/usage-report": Tier.ENTERPRISE,
+    "/admin/service-status": Tier.ENTERPRISE,  # OpenSearch cluster status
+    "/admin/api-key": Tier.ENTERPRISE,  # service-account keys (no user-bound variant)
+    "/admin/enterprise-settings": Tier.ENTERPRISE,  # admin writes; public /enterprise-settings stays open
+    "/manage/admin/user-group": Tier.ENTERPRISE,  # groups + RBAC (Curator roles, group-scoped access)
+    GATEWAY_PATH_PREFIX: LLM_GATEWAY_MIN_TIER,  # external LLM gateway API
+    "/manage/admin/standard-answer": Tier.ENTERPRISE,
+    "/admin/spending-limits": Tier.ENTERPRISE,
+    "/admin/hooks": Tier.ENTERPRISE,  # outbound webhooks
+    "/admin/log-export": Tier.ENTERPRISE,  # deployment-wide log export
+    "/analytics": Tier.ENTERPRISE,  # admin analytics and assistant stats
+    "/evals": Tier.ENTERPRISE,
+    "/scim": Tier.ENTERPRISE,  # SCIM protocol
+}

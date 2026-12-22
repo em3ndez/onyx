@@ -1,31 +1,31 @@
 "use client";
 
+import { useTranslations } from "next-intl";
 import { Label, SubLabel } from "@/components/Field";
-import { usePopup } from "@/components/admin/connectors/Popup";
-import { SettingsContext } from "@/components/settings/SettingsProvider";
-import Button from "@/refresh-components/buttons/Button";
-import { Callout } from "@/components/ui/callout";
-import Text from "@/components/ui/text";
-import { useContext, useState } from "react";
-import InputTextArea from "@/refresh-components/inputs/InputTextArea";
+import { toast } from "@opal/layouts";
+import { useCustomAnalyticsScript } from "@/lib/analytics/hooks";
+import {
+  Button,
+  InputPasswordTypeIn,
+  InputTextArea,
+  Text,
+} from "@opal/components";
+import { markdown } from "@opal/utils";
+import { useState } from "react";
+import { Spacer } from "@opal/components";
+import { useSettings } from "@/lib/settings/hooks";
 
-export function CustomAnalyticsUpdateForm() {
-  const settings = useContext(SettingsContext);
-  const customAnalyticsScript = settings?.customAnalyticsScript;
+export default function CustomAnalyticsUpdateForm() {
+  const t = useTranslations("admin.customAnalytics");
+  const { appName } = useSettings();
+  const customAnalyticsScript = useCustomAnalyticsScript();
 
   const [newCustomAnalyticsScript, setNewCustomAnalyticsScript] =
     useState<string>(customAnalyticsScript || "");
   const [secretKey, setSecretKey] = useState<string>("");
 
-  const { popup, setPopup } = usePopup();
-
-  if (!settings) {
-    return <Callout type="danger" title="Failed to fetch settings"></Callout>;
-  }
-
   return (
     <div>
-      {popup}
       <form
         onSubmit={async (e) => {
           e.preventDefault();
@@ -44,33 +44,20 @@ export function CustomAnalyticsUpdateForm() {
             }
           );
           if (response.ok) {
-            setPopup({
-              type: "success",
-              message: "Custom analytics script updated successfully!",
-            });
+            toast.success(t("updateSuccess.message"));
           } else {
             const errorMsg = (await response.json()).detail;
-            setPopup({
-              type: "error",
-              message: `Failed to update custom analytics script: "${errorMsg}"`,
-            });
+            toast.error(t("updateFailed.message", { error: errorMsg }));
           }
           setSecretKey("");
         }}
       >
         <div className="mb-4">
-          <Label>Script</Label>
-          <Text className="mb-3">
-            Specify the Javascript that should run on page load in order to
-            initialize your custom tracking/analytics.
-          </Text>
-          <Text className="mb-2">
-            Do not include the{" "}
-            <span className="font-mono">&lt;script&gt;&lt;/script&gt;</span>{" "}
-            tags. If you upload a script below but you are not recieving any
-            events in your analytics platform, try removing all extra whitespace
-            before each line of JavaScript.
-          </Text>
+          <Label>{t("script.label")}</Label>
+          <Text as="p">{t("script.description")}</Text>
+          <Spacer rem={0.75} />
+          <Text as="p">{markdown(t("script.instructions"))}</Text>
+          <Spacer rem={0.5} />
           <InputTextArea
             value={newCustomAnalyticsScript}
             onChange={(event) =>
@@ -79,32 +66,22 @@ export function CustomAnalyticsUpdateForm() {
           />
         </div>
 
-        <Label>Secret Key</Label>
+        <Label>{t("secretKey.label")}</Label>
         <SubLabel>
           <>
-            For security reasons, you must provide a secret key to update this
-            script. This should be the value of the{" "}
-            <i>CUSTOM_ANALYTICS_SECRET_KEY</i> environment variable set when
-            initially setting up Onyx.
+            {t.rich("secretKey.description", {
+              i: (chunks) => <i>{chunks}</i>,
+              appName,
+            })}
           </>
         </SubLabel>
-        <input
-          className={`
-            border
-            border-border
-            rounded
-            w-full
-            py-2
-            px-3
-            mt-1`}
-          type="password"
+        <Spacer rem={0.25} />
+        <InputPasswordTypeIn
           value={secretKey}
           onChange={(e) => setSecretKey(e.target.value)}
         />
-
-        <Button className="mt-4" type="submit">
-          Update
-        </Button>
+        <Spacer rem={1} />
+        <Button type="submit">{t("updateButton.label")}</Button>
       </form>
     </div>
   );

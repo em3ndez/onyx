@@ -1,312 +1,374 @@
 import abc
-from dataclasses import dataclass
+from collections.abc import Iterable
 from datetime import datetime
-from typing import Any
+from enum import Enum
+from typing import Self
+
+from pydantic import BaseModel, Field, model_validator
 
 from onyx.access.models import DocumentAccess
-from onyx.access.models import ExternalAccess
-from onyx.agents.agent_search.shared_graph_utils.models import QueryExpansionType
-from onyx.configs.chat_configs import TITLE_CONTENT_RATIO
-from onyx.context.search.models import IndexFilters
-from onyx.context.search.models import InferenceChunkUncleaned
-from onyx.db.enums import EmbeddingPrecision
+from onyx.configs.constants import PUBLIC_DOC_PAT, DocumentSource
+from onyx.context.search.enums import QueryType
+from onyx.context.search.models import IndexFilters, InferenceChunk
+from onyx.document_index.opensearch.constants import DEFAULT_MAX_CHUNK_SIZE
 from onyx.indexing.models import DocMetadataAwareIndexChunk
 from shared_configs.model_server_models import Embedding
 
+__all__ = [
+    "DocumentIndex",
+    "DocumentInsertionRecord",
+    "DocumentSectionRequest",
+    "IndexingMetadata",
+    "MetadataUpdateRequest",
+    "SchemaVerifiable",
+    "Indexable",
+    "Deletable",
+    "Updatable",
+    "IdRetrievalCapable",
+    "HybridCapable",
+    "RandomCapable",
+    "ContentMatchCapable",
+]
 
-@dataclass(frozen=True)
-class DocumentInsertionRecord:
+
+class TenantState(BaseModel):
+    """
+    Captures the tenant-related state for an instance of DocumentIndex.
+
+    NOTE: Tenant ID must be set in multitenant mode.
+    """
+
+    model_config = {"frozen": True}
+
+    tenant_id: str
+    multitenant: bool
+
+    def __str__(self) -> str:
+        return (
+            f"TenantState(tenant_id={self.tenant_id}, multitenant={self.multitenant})"
+        )
+
+    @model_validator(mode="after")
+    def check_tenant_id_is_set_in_multitenant_mode(self) -> Self:
+        if self.multitenant and not self.tenant_id:
+            raise ValueError("Bug: Tenant ID must be set in multitenant mode.")
+        return self
+
+
+class KeywordTermCounts(BaseModel):
+    """Terms the index analyzer produces for a query's keyword text."""
+
+    total: int
+    distinct: int
+
+
+class ContentMatchDateField(str, Enum):
+    """The document date that orders a content listing."""
+
+    UPDATED = "updated"
+    CREATED = "created"
+
+
+class ContentMatchRequest(BaseModel):
+    """Documents with a chunk whose content contains any of the phrases.
+
+    Content is the indexed chunk text, which also holds the title, the
+    document summary and the metadata values, so a phrase found only in the
+    title matches.
+    """
+
+    phrases: list[str]
+    filters: IndexFilters
+    # When set, only these documents can match. Unlike
+    # `filters.attached_document_ids`, which widens the knowledge scope, this
+    # narrows the result.
+    document_ids: list[str] | None = None
+    # A strict window on the updated date: undated documents never match.
+    # `filters.updated_at_range` instead follows search's looser rules
+    # (FILTER_SEMANTICS.md). Index dates are whole seconds, so both bounds
+    # also admit documents in their boundary second; check exact bounds in
+    # Postgres.
+    updated_after: datetime | None = None
+    updated_before: datetime | None = None
+    # Documents of these sources match only through one of the cc-pairs in
+    # `restricted_source_cc_pair_ids`, such as a source that censors records
+    # at read time except under a public connector.
+    restricted_sources: list[DocumentSource] = Field(default_factory=list)
+    restricted_source_cc_pair_ids: list[int] = Field(default_factory=list)
+
+
+class ContentMatchKey(BaseModel):
+    """A matching document and its place in a content listing."""
+
+    model_config = {"frozen": True}
+
+    document_id: str
+    date: datetime | None
+
+
+class ContentMatchCount(BaseModel):
+    count: int
+    # False when counting stopped at its limit: `count` is then a lower bound.
+    is_complete: bool
+
+
+class DocumentInsertionRecord(BaseModel):
+    """
+    Result of indexing a document.
+    """
+
+    model_config = {"frozen": True}
+
     document_id: str
     already_existed: bool
 
 
-@dataclass(frozen=True)
-class VespaChunkRequest:
+class DocumentSectionRequest(BaseModel):
+    """Request for a document section or whole document.
+
+    If no min_chunk_ind is provided it should start at the beginning of the
+    document.
+    If no max_chunk_ind is provided it should go to the end of the document.
+    """
+
+    model_config = {"frozen": True}
+
     document_id: str
     min_chunk_ind: int | None = None
     max_chunk_ind: int | None = None
+    max_chunk_size: int = DEFAULT_MAX_CHUNK_SIZE
 
-    @property
-    def is_capped(self) -> bool:
-        # If the max chunk index is not None, then the chunk request is capped
-        # If the min chunk index is None, we can assume the min is 0
-        return self.max_chunk_ind is not None
+    @model_validator(mode="after")
+    def check_chunk_index_range_is_valid(self) -> Self:
+        if (
+            self.min_chunk_ind is not None
+            and self.max_chunk_ind is not None
+            and self.min_chunk_ind > self.max_chunk_ind
+        ):
+            raise ValueError(
+                "Bug: Min chunk index must be less than or equal to max chunk index."
+            )
+        return self
 
-    @property
-    def range(self) -> int | None:
-        if self.max_chunk_ind is not None:
-            return (self.max_chunk_ind - (self.min_chunk_ind or 0)) + 1
-        return None
 
-
-@dataclass
-class IndexBatchParams:
+class IndexingMetadata(BaseModel):
     """
-    Information necessary for efficiently indexing a batch of documents
-    """
+    Information about chunk counts for efficient cleaning / updating of document
+    chunks.
 
-    doc_id_to_previous_chunk_cnt: dict[str, int]
-    doc_id_to_new_chunk_cnt: dict[str, int]
-    tenant_id: str
-    large_chunks_enabled: bool
-
-
-@dataclass
-class MinimalDocumentIndexingInfo:
-    """
-    Minimal information necessary for indexing a document
+    A common pattern to ensure that no chunks are left over is to delete all of
+    the chunks for a document and then re-index the document. This information
+    allows us to only delete the extra "tail" chunks when the document has
+    gotten shorter.
     """
 
-    doc_id: str
-    chunk_start_index: int
+    class ChunkCounts(BaseModel):
+        model_config = {"frozen": True}
+
+        old_chunk_cnt: int
+        new_chunk_cnt: int
+
+    model_config = {"frozen": True}
+
+    doc_id_to_chunk_cnt_diff: dict[str, ChunkCounts]
 
 
-@dataclass
-class EnrichedDocumentIndexingInfo(MinimalDocumentIndexingInfo):
+class MetadataUpdateRequest(BaseModel):
     """
-    Enriched information necessary for indexing a document, including version and chunk range.
-    """
-
-    old_version: bool
-    chunk_end_index: int
-
-
-@dataclass
-class DocumentMetadata:
-    """
-    Document information that needs to be inserted into Postgres on first time encountering this
-    document during indexing across any of the connectors.
+    Updates to the documents that can happen without there being an update to
+    the contents of the document.
     """
 
-    connector_id: int
-    credential_id: int
-    document_id: str
-    semantic_identifier: str
-    first_link: str
-    doc_updated_at: datetime | None = None
-    # Emails, not necessarily attached to users
-    # Users may not be in Onyx
-    primary_owners: list[str] | None = None
-    secondary_owners: list[str] | None = None
-    from_ingestion_api: bool = False
+    model_config = {"frozen": True}
 
-    external_access: ExternalAccess | None = None
-    doc_metadata: dict[str, Any] | None = None
-
-
-@dataclass
-class VespaDocumentFields:
-    """
-    Specifies fields in Vespa for a document.  Fields set to None will be ignored.
-    Perhaps we should name this in an implementation agnostic fashion, but it's more
-    understandable like this for now.
-    """
-
-    # all other fields except these 4 will always be left alone by the update request
+    document_ids: list[str]
+    # Passed in to help with potential optimizations of the implementation. The
+    # keys should be redundant with document_ids.
+    # NOTE: Generally the chunk count should always be known, however for
+    # documents still using the legacy chunk ID system it may not be. Any chunk
+    # count value < 0 should represent an unknown chunk count.
+    doc_id_to_chunk_cnt: dict[str, int]
     access: DocumentAccess | None = None
+    # An empty set clears the field.
+    cc_pair_ids: set[int] | None = None
     document_sets: set[str] | None = None
     boost: float | None = None
     hidden: bool | None = None
-    aggregated_chunk_boost_factor: float | None = None
+    secondary_index_updated: bool | None = None
+    project_ids: set[int] | None = None
+    persona_ids: set[int] | None = None
+    source_types: tuple[DocumentSource, ...] | None = None
+    # Source creation time. Patched onto existing chunks without re-embedding when
+    # a connector supplies a creation time for an already-indexed document.
+    # TODO: Can be removed after some time - used for backfill sync
+    created_at: datetime | None = None
 
-    # document_id is added for migration purposes, ideally we should not be updating this field
-    # TODO(subash): remove this field in a future migration
-    document_id: str | None = None
+
+class SecondaryIndexDocumentMissingError(Exception):
+    """A metadata update applied to the primary index but the doc isn't in the
+    secondary (FUTURE) index yet (e.g. mid reindex port). Carries the doc ids so
+    the caller can defer the secondary sync instead of failing."""
+
+    def __init__(self, document_ids: list[str]) -> None:
+        self.document_ids = document_ids
+        super().__init__(
+            f"{len(document_ids)} document(s) missing from the secondary index."
+        )
 
 
-@dataclass
-class VespaDocumentUserFields:
+class IndexRetrievalFilters(BaseModel):
     """
-    Fields that are specific to the user who is indexing the document.
+    Filters for retrieving chunks from the index.
+
+    Used to filter on permissions and other Onyx-specific metadata rather than
+    chunk content. Should be passed in for every retrieval method.
+
+    TODO(andrei): Currently unused, use this when making retrieval methods more
+    strict.
     """
 
-    user_projects: list[int] | None = None
+    model_config = {"frozen": True}
+
+    # frozenset gets around the issue of python's mutable defaults.
+    # WARNING: Falls back to only public docs as default for security. If
+    # callers want no access filtering they must explicitly supply an empty set.
+    # Doing so should be done sparingly.
+    access_control_list: frozenset[str] = frozenset({PUBLIC_DOC_PAT})
 
 
-@dataclass
-class UpdateRequest:
+class SchemaVerifiable(abc.ABC):
     """
-    For all document_ids, update the allowed_users and the boost to the new values
-    Does not update any of the None fields
-    """
-
-    minimal_document_indexing_info: list[MinimalDocumentIndexingInfo]
-    # all other fields except these 4 will always be left alone by the update request
-    access: DocumentAccess | None = None
-    document_sets: set[str] | None = None
-    boost: float | None = None
-    hidden: bool | None = None
-
-
-class Verifiable(abc.ABC):
-    """
-    Class must implement document index schema verification. For example, verify that all of the
-    necessary attributes for indexing, querying, filtering, and fields to return from search are
-    all valid in the schema.
-
-    Parameters:
-    - index_name: The name of the primary index currently used for querying
-    - secondary_index_name: The name of the secondary index being built in the background, if it
-            currently exists. Some functions on the document index act on both the primary and
-            secondary index, some act on just one.
+    Class must implement document index schema verification. For example, verify
+    that all of the necessary attributes for indexing, querying, filtering, and
+    fields to return from search are all valid in the schema.
     """
 
     @abc.abstractmethod
-    def __init__(
-        self,
-        index_name: str,
-        secondary_index_name: str | None,
-        *args: Any,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(*args, **kwargs)
-        self.index_name = index_name
-        self.secondary_index_name = secondary_index_name
-
-    @abc.abstractmethod
-    def ensure_indices_exist(
-        self,
-        primary_embedding_dim: int,
-        primary_embedding_precision: EmbeddingPrecision,
-        secondary_index_embedding_dim: int | None,
-        secondary_index_embedding_precision: EmbeddingPrecision | None,
-    ) -> None:
+    def verify_and_create_index_if_necessary(self, embedding_dim: int) -> None:
         """
-        Verify that the document index exists and is consistent with the expectations in the code.
+        Verifies that the document index exists and is consistent with the
+        expectations in the code.
 
-        Parameters:
-        - primary_embedding_dim: Vector dimensionality for the vector similarity part of the search
-        - primary_embedding_precision: Precision of the vector similarity part of the search
-        - secondary_index_embedding_dim: Vector dimensionality of the secondary index being built
-                behind the scenes. The secondary index should only be built when switching
-                embedding models therefore this dim should be different from the primary index.
-        - secondary_index_embedding_precision: Precision of the vector similarity part of the secondary index
-        """
-        raise NotImplementedError
+        For certain search engines, the schema needs to be created before
+        indexing can happen. This call should create the schema if it does not
+        exist.
 
-    @staticmethod
-    @abc.abstractmethod
-    def register_multitenant_indices(
-        indices: list[str],
-        embedding_dims: list[int],
-        embedding_precisions: list[EmbeddingPrecision],
-    ) -> None:
-        """
-        Register multitenant indices with the document index.
+        Args:
+            embedding_dim: Vector dimensionality for the vector similarity part
+                of the search.
         """
         raise NotImplementedError
 
 
 class Indexable(abc.ABC):
     """
-    Class must implement the ability to index document chunks
+    Class must implement the ability to index document chunks.
     """
 
     @abc.abstractmethod
     def index(
         self,
-        chunks: list[DocMetadataAwareIndexChunk],
-        index_batch_params: IndexBatchParams,
-    ) -> set[DocumentInsertionRecord]:
-        """
-        Takes a list of document chunks and indexes them in the document index
+        chunks: Iterable[DocMetadataAwareIndexChunk],
+        indexing_metadata: IndexingMetadata,
+    ) -> list[DocumentInsertionRecord]:
+        """Indexes an iterable of document chunks into the document index.
 
-        NOTE: When a document is reindexed/updated here, it must clear all of the existing document
-        chunks before reindexing. This is because the document may have gotten shorter since the
-        last run. Therefore, upserting the first 0 through n chunks may leave some old chunks that
-        have not been written over.
+        This is often a batch operation including chunks from multiple
+        documents.
 
-        NOTE: The chunks of a document are never separated into separate index() calls. So there is
-        no worry of receiving the first 0 through n chunks in one index call and the next n through
-        m chunks of a docu in the next index call.
+        NOTE: When a document is reindexed/updated here and has gotten shorter,
+        it is important to delete the extra chunks at the end to ensure there
+        are no stale chunks in the index. The implementation should do this.
 
-        NOTE: Due to some asymmetry between the primary and secondary indexing logic, this function
-        only needs to index chunks into the PRIMARY index. Do not update the secondary index here,
-        it is done automatically outside of this code.
+        NOTE: The chunks of a document are never separated into separate index()
+        calls. So there is no worry of receiving the first 0 through n chunks in
+        one index call and the next n through m chunks of a document in the next
+        index call.
 
-        Parameters:
-        - chunks: Document chunks with all of the information needed for indexing to the document
-                index.
-        - tenant_id: The tenant id of the user whose chunks are being indexed
-        - large_chunks_enabled: Whether large chunks are enabled
+        Args:
+            chunks: Document chunks with all of the information needed for
+                indexing to the document index.
+            indexing_metadata: Information about chunk counts for efficient
+                cleaning / updating.
 
         Returns:
-            List of document ids which map to unique documents and are used for deduping chunks
-            when updating, as well as if the document is newly indexed or already existed and
-            just updated
+            List of document IDs which map to unique documents as well as if the
+                document is newly indexed or had already existed and was just
+                updated.
         """
         raise NotImplementedError
 
 
 class Deletable(abc.ABC):
     """
-    Class must implement the ability to delete document by a given unique document id.
+    Class must implement the ability to delete a document by a given unique
+    document ID.
     """
 
     @abc.abstractmethod
-    def delete_single(
+    def delete(
         self,
-        doc_id: str,
-        *,
-        tenant_id: str,
-        chunk_count: int | None,
+        # TODO(andrei): Fine for now but this can probably be a batch operation
+        # that takes in a list of IDs.
+        document_id: str,
+        chunk_count: int | None = None,
+        # TODO(andrei): Shouldn't this also have some acl filtering at minimum?
     ) -> int:
         """
-        Given a single document id, hard delete it from the document index
+        Hard deletes all of the chunks for the corresponding document in the
+        document index.
 
-        Parameters:
-        - doc_id: document id as specified by the connector
+        TODO(andrei): Not a pressing issue now but think about what we want the
+        contract of this method to be in the event the specified document ID
+        does not exist.
+
+        Args:
+            document_id: The unique identifier for the document as represented
+                in Onyx, not necessarily in the document index.
+            chunk_count: The number of chunks in the document. May be useful for
+                improving the efficiency of the delete operation. Defaults to
+                None.
+
+        Returns:
+            The number of chunks deleted.
         """
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def delete_documents(self, document_ids: list[str]) -> int:
+        """Hard deletes every chunk of the given documents in one request per
+        index. Missing documents are not an error. Returns the chunks deleted."""
         raise NotImplementedError
 
 
 class Updatable(abc.ABC):
     """
-    Class must implement the ability to update certain attributes of a document without needing to
-    update all of the fields. Specifically, needs to be able to update:
+    Class must implement the ability to update certain attributes of a document
+    without needing to update all of the fields. Specifically, needs to be able
+    to update:
     - Access Control List
     - Document-set membership
     - Boost value (learning from feedback mechanism)
-    - Whether the document is hidden or not, hidden documents are not returned from search
+    - Whether the document is hidden or not; hidden documents are not returned
+      from search
+    - Which Projects the document is a part of
     """
 
     @abc.abstractmethod
-    def update_single(
+    def update(
         self,
-        doc_id: str,
-        *,
-        tenant_id: str,
-        chunk_count: int | None,
-        fields: VespaDocumentFields | None,
-        user_fields: VespaDocumentUserFields | None,
-    ) -> int:
-        """
-        Updates all chunks for a document with the specified fields.
-        None values mean that the field does not need an update.
+        update_requests: list[MetadataUpdateRequest],
+    ) -> None:
+        """Updates some set of chunks.
 
-        The rationale for a single update function is that it allows retries and parallelism
-        to happen at a higher / more strategic level, is simpler to read, and allows
-        us to individually handle error conditions per document.
+        The document and fields to update are specified in the update requests.
+        Each update request in the list applies its changes to a list of
+        document IDs. None values mean that the field does not need an update.
 
-        Parameters:
-        - fields: the fields to update in the document. Any field set to None will not be changed.
-
-        Return:
-            None
-        """
-        raise NotImplementedError
-
-    @abc.abstractmethod
-    def update(self, update_requests: list[UpdateRequest], *, tenant_id: str) -> None:
-        """
-        Updates some set of chunks. The document and fields to update are specified in the update
-        requests. Each update request in the list applies its changes to a list of document ids.
-        None values mean that the field does not need an update.
-
-        Parameters:
-        - update_requests: for a list of document ids in the update request, apply the same updates
-                to all of the documents with those ids. This is for bulk handling efficiency. Many
-                updates are done at the connector level which have many documents for the connector
+        Args:
+            update_requests: A list of update requests, each containing a list
+                of document IDs and the fields to update. The field updates
+                apply to all of the specified documents in each update request.
         """
         raise NotImplementedError
 
@@ -314,40 +376,68 @@ class Updatable(abc.ABC):
 class IdRetrievalCapable(abc.ABC):
     """
     Class must implement the ability to retrieve either:
-    - all of the chunks of a document IN ORDER given a document id.
-    - a specific chunk given a document id and a chunk index (0 based)
+    - All of the chunks of a document IN ORDER given a document ID.
+    - A specific section (continuous set of chunks) for some document.
     """
 
     @abc.abstractmethod
     def id_based_retrieval(
         self,
-        chunk_requests: list[VespaChunkRequest],
+        chunk_requests: list[DocumentSectionRequest],
+        # TODO(andrei): Make this more strict w.r.t. acl, temporary for now.
         filters: IndexFilters,
+        # TODO(andrei): This is temporary, we will not expose this in the long
+        # run.
         batch_retrieval: bool = False,
-    ) -> list[InferenceChunkUncleaned]:
-        """
-        Fetch chunk(s) based on document id
+        # TODO(andrei): Add a param for whether to retrieve hidden docs.
+    ) -> list[InferenceChunk]:
+        """Fetches chunk(s) based on document ID.
 
-        NOTE: This is used to reconstruct a full document or an extended (multi-chunk) section
-        of a document. Downstream currently assumes that the chunking does not introduce overlaps
-        between the chunks. If there are overlaps for the chunks, then the reconstructed document
-        or extended section will have duplicate segments.
+        NOTE: This is used to reconstruct a full document or an extended
+        (multi-chunk) section of a document. Downstream currently assumes that
+        the chunking does not introduce overlaps between the chunks. If there
+        are overlaps for the chunks, then the reconstructed document or extended
+        section will have duplicate segments.
 
-        Parameters:
-        - chunk_requests: requests containing the document id and the chunk range to retrieve
-        - filters: Filters to apply to retrieval
-        - batch_retrieval: If True, perform a batch retrieval
+        Args:
+            chunk_requests: Requests containing the document ID and the chunk
+                range to retrieve.
 
         Returns:
-            list of chunks for the document id or the specific chunk by the specified chunk index
-            and document id
+            List of sections from the documents specified.
+        """
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def leading_chunks_retrieval(
+        self,
+        filters: IndexFilters,
+        max_chunk_index: int,
+    ) -> list[InferenceChunk]:
+        """Fetches chunks 0 to max_chunk_index, inclusive, of every document
+        in filters.attached_document_ids, in one call.
+
+        Args:
+            filters: Filters for the retrieval. attached_document_ids must be
+                set, and it alone chooses the documents: the other knowledge
+                filters (hierarchy nodes, document sets, persona, project)
+                must be empty.
+            max_chunk_index: The last chunk index to retrieve per document.
+
+        Raises:
+            ValueError: attached_document_ids is empty, another knowledge
+                filter is set, or the request could return more chunks than
+                one query allows.
+
+        Returns:
+            The chunks found, in no particular order.
         """
         raise NotImplementedError
 
 
 class HybridCapable(abc.ABC):
     """
-    Class must implement hybrid (keyword + vector) search functionality
+    Class must implement hybrid (keyword + vector) search functionality.
     """
 
     @abc.abstractmethod
@@ -355,120 +445,203 @@ class HybridCapable(abc.ABC):
         self,
         query: str,
         query_embedding: Embedding,
+        # TODO(andrei): This param is not great design, get rid of it.
         final_keywords: list[str] | None,
+        query_type: QueryType,
+        # TODO(andrei): Make this more strict w.r.t. acl, temporary for now.
         filters: IndexFilters,
-        hybrid_alpha: float,
-        time_decay_multiplier: float,
         num_to_retrieve: int,
-        ranking_profile_type: QueryExpansionType,
-        offset: int = 0,
-        title_content_ratio: float | None = TITLE_CONTENT_RATIO,
-    ) -> list[InferenceChunkUncleaned]:
-        """
-        Run hybrid search and return a list of inference chunks.
+    ) -> list[InferenceChunk]:
+        """Runs hybrid search and returns a list of inference chunks.
 
-        NOTE: the query passed in here is the unprocessed plain text query. Preprocessing is
-        expected to be handled by this function as it may depend on the index implementation.
-        Things like query expansion, synonym injection, stop word removal, lemmatization, etc. are
-        done here.
-
-        Parameters:
-        - query: unmodified user query. This is needed for getting the matching highlighted
-                keywords
-        - query_embedding: vector representation of the query, must be of the correct
-                dimensionality for the primary index
-        - final_keywords: Final keywords to be used from the query, defaults to query if not set
-        - filters: standard filter object
-        - hybrid_alpha: weighting between the keyword and vector search results. It is important
-                that the two scores are normalized to the same range so that a meaningful
-                comparison can be made. 1 for 100% weighting on vector score, 0 for 100% weighting
-                on keyword score.
-        - time_decay_multiplier: how much to decay the document scores as they age. Some queries
-                based on the persona settings, will have this be a 2x or 3x of the default
-        - num_to_retrieve: number of highest matching chunks to return
-        - offset: number of highest matching chunks to skip (kind of like pagination)
+        Args:
+            query: Unmodified user query. This may be needed for getting the
+                matching highlighted keywords or for logging purposes.
+            query_embedding: Vector representation of the query. Must be of the
+                correct dimensionality for the primary index.
+            final_keywords: Final keywords to be used from the query; defaults
+                to query if not set.
+            query_type: Semantic or keyword type query; may use different
+                scoring logic for each.
+            filters: Filters for things like permissions, source type, time,
+                etc.
+            num_to_retrieve: Number of highest matching chunks to return.
 
         Returns:
-            best matching chunks based on weighted sum of keyword and vector/semantic search scores
+            Score-ranked (highest first) list of highest matching chunks.
         """
         raise NotImplementedError
 
-
-class AdminCapable(abc.ABC):
-    """
-    Class must implement a search for the admin "Explorer" page. The assumption here is that the
-    admin is not "searching" for knowledge but has some document already in mind. They are either
-    looking to positively boost it because they know it's a good reference document, looking to
-    negatively boost it as a way of "deprecating", or hiding the document.
-
-    Assuming the admin knows the document name, this search has high emphasis on the title match.
-
-    Suggested implementation:
-    Keyword only, BM25 search with 5x weighting on the title field compared to the contents
-    """
-
     @abc.abstractmethod
-    def admin_retrieval(
+    def keyword_retrieval(
         self,
         query: str,
         filters: IndexFilters,
         num_to_retrieve: int,
-        offset: int = 0,
-    ) -> list[InferenceChunkUncleaned]:
-        """
-        Run the special search for the admin document explorer page
+        include_hidden: bool = False,
+    ) -> list[InferenceChunk]:
+        """Runs keyword-only search and returns a list of inference chunks.
 
-        Parameters:
-        - query: unmodified user query. Though in this flow probably unmodified is best
-        - filters: standard filter object
-        - num_to_retrieve: number of highest matching chunks to return
-        - offset: number of highest matching chunks to skip (kind of like pagination)
+        Args:
+            query: User query.
+            filters: Filters for things like permissions, source type, time,
+                etc.
+            num_to_retrieve: Number of highest matching chunks to return.
+            include_hidden: When True, surface chunks belonging to documents
+                marked hidden. Defaults to False (user-facing search). The admin
+                search UI passes True so admins can inspect/unhide documents
+                that ordinary users cannot see.
 
         Returns:
-            list of best matching chunks for the explorer page query
+            Score-ranked (highest first) list of highest matching chunks.
+        """
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def count_keyword_terms(self, query: str) -> KeywordTermCounts:
+        """Analyzes the keyword text hybrid retrieval would send for this query.
+
+        Args:
+            query: User query.
+
+        Returns:
+            The total and distinct terms the index analyzer produces.
+        """
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def semantic_retrieval(
+        self,
+        query_embedding: Embedding,
+        filters: IndexFilters,
+        num_to_retrieve: int,
+    ) -> list[InferenceChunk]:
+        """Runs semantic-only search and returns a list of inference chunks.
+
+        Args:
+            query_embedding: Vector representation of the query. Must be of the
+                correct dimensionality for the primary index.
+            filters: Filters for things like permissions, source type, time,
+                etc.
+            num_to_retrieve: Number of highest matching chunks to return.
+
+        Returns:
+            Score-ranked (highest first) list of highest matching chunks.
         """
         raise NotImplementedError
 
 
 class RandomCapable(abc.ABC):
-    """Class must implement random document retrieval capability"""
+    """
+    Class must implement random document retrieval.
+    """
 
     @abc.abstractmethod
     def random_retrieval(
         self,
+        # TODO(andrei): Make this more strict w.r.t. acl, temporary for now.
         filters: IndexFilters,
         num_to_retrieve: int = 10,
-    ) -> list[InferenceChunkUncleaned]:
-        """Retrieve random chunks matching the filters"""
+        dirty: bool | None = None,
+    ) -> list[InferenceChunk]:
+        """Retrieves random chunks matching the filters.
+
+        Args:
+            filters: Filters for things like permissions, source type, time,
+                etc.
+            num_to_retrieve: Number of chunks to retrieve. Defaults to 10.
+            dirty: If set, retrieve chunks whose "dirty" flag matches this
+                argument. If None, there is no restriction on retrieved chunks
+                with respect to that flag. A chunk is considered dirty if there
+                is a secondary index but the chunk's state has not been ported
+                over to it yet. Defaults to None.
+
+        Returns:
+            List of chunks matching the filters.
+        """
         raise NotImplementedError
 
 
-class BaseIndex(
-    Verifiable,
+class ContentMatchCapable(abc.ABC):
+    """
+    Class must implement exhaustive, paged matching of documents by content.
+    """
+
+    @abc.abstractmethod
+    def match_documents_by_content(
+        self,
+        request: ContentMatchRequest,
+        date_field: ContentMatchDateField,
+        descending: bool,
+        after: ContentMatchKey | None,
+        limit: int,
+    ) -> list[ContentMatchKey]:
+        """Returns one page of the documents that match, each once.
+
+        Documents come in `date_field` order, then document ID in the same
+        direction. Documents without the date come last. Each page reads the
+        live index, like a keyset listing in Postgres: a document whose date
+        changes between pages can be skipped or listed twice.
+
+        Args:
+            request: The phrases, filters and optional document IDs.
+            date_field: The date that orders the documents.
+            descending: Whether the newest documents come first.
+            after: The last document of the previous page, or None for the
+                first page.
+            limit: The most documents to return.
+        """
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def count_documents_by_content(
+        self,
+        request: ContentMatchRequest,
+        max_count: int,
+        deadline: float | None = None,
+    ) -> ContentMatchCount:
+        """Counts the distinct documents that match, up to about `max_count`.
+
+        Args:
+            request: The phrases, filters and optional document IDs.
+            max_count: Counting stops once it reaches this many documents.
+            deadline: A `time.monotonic()` value. Counting stops after the
+                first page that ends past it.
+
+        A search timeout after the first page ends the count early with the
+        pages already counted.
+        """
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def count_phrase_terms(self, phrase: str) -> int:
+        """The number of terms a content match searches for this phrase: 0
+        when the index analyzer drops every word, such as common words."""
+        raise NotImplementedError
+
+
+class DocumentIndex(
+    SchemaVerifiable,
     Indexable,
     Updatable,
     Deletable,
-    AdminCapable,
+    HybridCapable,
     IdRetrievalCapable,
     RandomCapable,
+    ContentMatchCapable,
     abc.ABC,
 ):
     """
-    All basic document index functionalities excluding the actual querying approach.
+    A valid document index that can plug into all Onyx flows must implement all
+    of these functionalities.
 
-    As a summary, document indices need to be able to
+    As a high-level summary, document indices need to be able to:
     - Verify the schema definition is valid
     - Index new documents
     - Update specific attributes of existing documents
     - Delete documents
-    - Provide a search for the admin document explorer page
-    - Retrieve documents based on document id
-    """
-
-
-class DocumentIndex(HybridCapable, BaseIndex, abc.ABC):
-    """
-    A valid document index that can plug into all Onyx flows must implement all of these
-    functionalities, though "technically" it does not need to be keyword or vector capable as
-    currently all default search flows use Hybrid Search.
+    - Run hybrid search
+    - Retrieve document or sections of documents based on document id
+    - Retrieve sets of random documents
+    - Match documents by content, exhaustively
     """

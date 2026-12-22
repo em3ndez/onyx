@@ -34,6 +34,9 @@ class PostHogFeatureFlagProvider(FeatureFlagProvider):
         Returns:
             True if the feature is enabled for the user, False otherwise.
         """
+        if not posthog:
+            return False
+
         try:
             posthog.set(
                 distinct_id=user_id,
@@ -49,6 +52,27 @@ class PostHogFeatureFlagProvider(FeatureFlagProvider):
 
         except Exception as e:
             logger.error(
-                f"Error checking feature flag {flag_key} for user {user_id}: {e}"
+                "Error checking feature flag %s for user %s: %s", flag_key, user_id, e
             )
             return False
+
+    def feature_variant_for_tenant(
+        self, flag_key: str, tenant_id: str
+    ) -> str | bool | None:
+        if not posthog:
+            return None
+
+        try:
+            return posthog.get_feature_flag(
+                flag_key,
+                tenant_id,
+                person_properties={"tenant_id": tenant_id},
+            )
+        except Exception as e:
+            logger.error(
+                "Error fetching feature flag variant %s for tenant %s: %s",
+                flag_key,
+                tenant_id,
+                e,
+            )
+            return None

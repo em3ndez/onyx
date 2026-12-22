@@ -1,39 +1,36 @@
 "use client";
 
+import { useNavigation } from "@opal/navigation";
+import { IconLoader } from "@opal/loaders";
+import { getSourceMetadata } from "@/lib/connectors/utils";
 import { useState, useEffect } from "react";
-import Button from "@/refresh-components/buttons/Button";
+import { useTranslations } from "next-intl";
 import {
-  ConfigurableSources,
-  CredentialFieldSpec,
+  Button,
+  Divider,
+  Dropdown,
+  InputCheckbox,
+  Text,
+} from "@opal/components";
+import {
   ConfigurationFieldSpec,
   FederatedConnectorCreateRequest,
   FederatedConnectorDetail,
-  CredentialSchemaResponse,
 } from "@/lib/types";
-import { getSourceMetadata } from "@/lib/sources";
-import { SourceIcon } from "@/components/SourceIcon";
+import {
+  CredentialFieldSpec,
+  CredentialSchemaResponse,
+} from "@/lib/credentials/types";
+import type { ConfigurableSources } from "@/lib/connectors/types/source";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { useRouter } from "next/navigation";
-import Text from "@/refresh-components/texts/Text";
-import { AlertTriangle, Check, Loader2, Trash2Icon, Info } from "lucide-react";
-import { BackButton } from "@/components/BackButton";
-import Title from "@/components/ui/title";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import { DropdownMenuItemWithTooltip } from "@/components/ui/dropdown-menu-with-tooltip";
-import { usePopup } from "@/components/admin/connectors/Popup";
+import { richNodes } from "@opal/utils";
+import { AlertTriangle, Check } from "lucide-react";
+import { SettingsLayouts, toast } from "@opal/layouts";
 
-import { Badge } from "@/components/ui/badge";
-import SvgSettings from "@/icons/settings";
-import SimpleLoader from "@/refresh-components/loaders/SimpleLoader";
-import SimpleTooltip from "@/refresh-components/SimpleTooltip";
-import { ListFieldInput } from "@/refresh-components/inputs/ListFieldInput";
-import Checkbox from "@/refresh-components/inputs/Checkbox";
-import Separator from "@/refresh-components/Separator";
+import { InputList } from "@opal/components";
+import { SvgSettings, SvgTrash } from "@opal/icons";
+import { useConnectorReturn } from "@/lib/connectors/returnTo";
 
 export interface FederatedConnectorFormProps {
   connector: ConfigurableSources;
@@ -60,9 +57,14 @@ interface FormState {
   connectorError: string | null;
 }
 
+type FederatedFormTranslate = ReturnType<
+  typeof useTranslations<"admin.federated.form">
+>;
+
 async function validateCredentials(
   source: string,
-  credentials: CredentialForm
+  credentials: CredentialForm,
+  t: FederatedFormTranslate
 ): Promise<{ success: boolean; message: string }> {
   try {
     const response = await fetch(
@@ -81,23 +83,28 @@ async function validateCredentials(
       return {
         success: false,
         message:
-          errorData.detail || `Validation failed: ${response.statusText}`,
+          errorData.detail ||
+          t("validation.failedStatus", { statusText: response.statusText }),
       };
     }
 
     const result = await response.json();
     return {
       success: result,
-      message: result ? "Credentials are valid" : "Credentials are invalid",
+      message: result ? t("validation.valid") : t("validation.invalid"),
     };
   } catch (error) {
-    return { success: false, message: `Validation error: ${error}` };
+    return {
+      success: false,
+      message: t("validation.error", { error: String(error) }),
+    };
   }
 }
 
 async function createFederatedConnector(
   source: string,
   credentials: CredentialForm,
+  t: FederatedFormTranslate,
   config?: ConfigForm
 ): Promise<{ success: boolean; message: string }> {
   try {
@@ -116,23 +123,27 @@ async function createFederatedConnector(
     if (response.ok) {
       return {
         success: true,
-        message: "Federated connector created successfully!",
+        message: t("create.success"),
       };
     } else {
       const errorData = await response.json();
       return {
         success: false,
-        message: errorData.detail || "Failed to create federated connector",
+        message: errorData.detail || t("create.failed"),
       };
     }
   } catch (error) {
-    return { success: false, message: `Error: ${error}` };
+    return {
+      success: false,
+      message: t("genericError.text", { error: String(error) }),
+    };
   }
 }
 
 async function updateFederatedConnector(
   id: number,
-  credentials: CredentialForm,
+  credentials: CredentialForm | null,
+  t: FederatedFormTranslate,
   config?: ConfigForm
 ): Promise<{ success: boolean; message: string }> {
   try {
@@ -142,7 +153,7 @@ async function updateFederatedConnector(
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        credentials,
+        credentials: credentials ?? undefined,
         config: config || {},
       }),
     });
@@ -150,22 +161,26 @@ async function updateFederatedConnector(
     if (response.ok) {
       return {
         success: true,
-        message: "Federated connector updated successfully!",
+        message: t("update.success"),
       };
     } else {
       const errorData = await response.json();
       return {
         success: false,
-        message: errorData.detail || "Failed to update federated connector",
+        message: errorData.detail || t("update.failed"),
       };
     }
   } catch (error) {
-    return { success: false, message: `Error: ${error}` };
+    return {
+      success: false,
+      message: t("genericError.text", { error: String(error) }),
+    };
   }
 }
 
 async function deleteFederatedConnector(
-  id: number
+  id: number,
+  t: FederatedFormTranslate
 ): Promise<{ success: boolean; message: string }> {
   try {
     const response = await fetch(`/api/federated/${id}`, {
@@ -175,17 +190,20 @@ async function deleteFederatedConnector(
     if (response.ok) {
       return {
         success: true,
-        message: "Federated connector deleted successfully!",
+        message: t("delete.success"),
       };
     } else {
       const errorData = await response.json();
       return {
         success: false,
-        message: errorData.detail || "Failed to delete federated connector",
+        message: errorData.detail || t("delete.failed"),
       };
     }
   } catch (error) {
-    return { success: false, message: `Error: ${error}` };
+    return {
+      success: false,
+      message: t("genericError.text", { error: String(error) }),
+    };
   }
 }
 
@@ -195,13 +213,16 @@ export function FederatedConnectorForm({
   preloadedConnectorData,
   preloadedCredentialSchema,
 }: FederatedConnectorFormProps) {
-  const router = useRouter();
+  const t = useTranslations("admin.federated.form");
+  const navigation = useNavigation();
+  const returnTo = useConnectorReturn();
   const sourceMetadata = getSourceMetadata(connector);
   const isEditMode = connectorId !== undefined;
-  const { popup, setPopup } = usePopup();
 
   const [formState, setFormState] = useState<FormState>({
-    credentials: preloadedConnectorData?.credentials || {},
+    // In edit mode, don't populate credentials with masked values from the API.
+    // Masked values (e.g. "••••••••••••") would be saved back and corrupt the real credentials.
+    credentials: isEditMode ? {} : preloadedConnectorData?.credentials || {},
     config: preloadedConnectorData?.config || {},
     schema: preloadedCredentialSchema?.credentials || null,
     configurationSchema: null,
@@ -209,6 +230,7 @@ export function FederatedConnectorForm({
     configurationSchemaError: null,
     connectorError: null,
   });
+  const [credentialsModified, setCredentialsModified] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitMessage, setSubmitMessage] = useState<string | null>(null);
   const [submitSuccess, setSubmitSuccess] = useState<boolean | null>(null);
@@ -217,8 +239,10 @@ export function FederatedConnectorForm({
   const [isLoadingSchema, setIsLoadingSchema] = useState(
     !preloadedCredentialSchema
   );
+  const [configValidationErrors, setConfigValidationErrors] = useState<
+    Record<string, string>
+  >({});
 
-  // Fetch credential schema if not preloaded
   useEffect(() => {
     const fetchCredentialSchema = async () => {
       if (!preloadedCredentialSchema) {
@@ -244,7 +268,7 @@ export function FederatedConnectorForm({
           console.error("Error fetching credential schema:", error);
           setFormState((prev) => ({
             ...prev,
-            schemaError: `Failed to load credential schema: ${error}`,
+            schemaError: t("schemaLoadError.message", { error: String(error) }),
           }));
         } finally {
           setIsLoadingSchema(false);
@@ -255,7 +279,6 @@ export function FederatedConnectorForm({
     fetchCredentialSchema();
   }, [connector, preloadedCredentialSchema]);
 
-  // Fetch configuration schema for connector configuration
   useEffect(() => {
     const fetchConfigurationSchema = async () => {
       try {
@@ -302,7 +325,9 @@ export function FederatedConnectorForm({
         console.error("Error fetching configuration schema:", error);
         setFormState((prev) => ({
           ...prev,
-          configurationSchemaError: `Failed to load configuration schema: ${error}`,
+          configurationSchemaError: t("configSchemaLoadError.message", {
+            error: String(error),
+          }),
         }));
       }
     };
@@ -310,27 +335,25 @@ export function FederatedConnectorForm({
     fetchConfigurationSchema();
   }, [connector, isEditMode]);
 
-  // Show loading state at the top level if schema is loading
+  const title = isEditMode
+    ? t("title.edit", { name: sourceMetadata.displayName })
+    : t("title.setup", { name: sourceMetadata.displayName });
+  const description =
+    sourceMetadata.federatedTooltip || t("federatedTooltip.default");
+
   if (isLoadingSchema) {
     return (
-      <div className="mx-auto w-[800px]">
-        {popup}
-        <div className="flex flex-col items-center justify-center py-16">
-          <Loader2 className="h-8 w-8 animate-spin text-blue-500 mb-4" />
-          <div className="text-center">
-            <p className="text-lg font-medium text-gray-700 mb-2">
-              Loading credential schema...
-            </p>
-            <p className="text-sm text-gray-500">
-              Retrieving required fields for this connector type
-            </p>
-          </div>
-        </div>
-      </div>
+      <SettingsLayouts.Loading
+        icon={sourceMetadata.icon}
+        title={title}
+        description={description}
+        divider
+      />
     );
   }
 
   const handleCredentialChange = (key: string, value: string) => {
+    setCredentialsModified(true);
     setFormState((prev) => ({
       ...prev,
       credentials: {
@@ -352,6 +375,11 @@ export function FederatedConnectorForm({
 
   const handleValidateCredentials = async () => {
     if (!formState.schema) return;
+    if (isEditMode && !credentialsModified) {
+      setSubmitMessage(t("validateBeforeEdit.message"));
+      setSubmitSuccess(false);
+      return;
+    }
 
     setIsValidating(true);
     setSubmitMessage(null);
@@ -360,12 +388,13 @@ export function FederatedConnectorForm({
     try {
       const result = await validateCredentials(
         connector,
-        formState.credentials
+        formState.credentials,
+        t
       );
       setSubmitMessage(result.message);
       setSubmitSuccess(result.success);
     } catch (error) {
-      setSubmitMessage(`Validation error: ${error}`);
+      setSubmitMessage(t("validation.error", { error: String(error) }));
       setSubmitSuccess(false);
     } finally {
       setIsValidating(false);
@@ -375,37 +404,26 @@ export function FederatedConnectorForm({
   const handleDeleteConnector = async () => {
     if (!connectorId) return;
 
-    const confirmed = window.confirm(
-      "Are you sure you want to delete this federated connector? This action cannot be undone."
-    );
+    const confirmed = window.confirm(t("deleteConfirm.message"));
 
     if (!confirmed) return;
 
     setIsDeleting(true);
 
     try {
-      const result = await deleteFederatedConnector(connectorId);
+      const result = await deleteFederatedConnector(connectorId, t);
 
       if (result.success) {
-        setPopup({
-          message: result.message,
-          type: "success",
-        });
+        toast.success(result.message);
         // Redirect after a short delay
         setTimeout(() => {
-          router.push("/admin/indexing/status");
+          navigation.go("/admin/indexing-status");
         }, 500);
       } else {
-        setPopup({
-          message: result.message,
-          type: "error",
-        });
+        toast.error(result.message);
       }
     } catch (error) {
-      setPopup({
-        message: `Error deleting connector: ${error}`,
-        type: "error",
-      });
+      toast.error(t("deleteError.toast", { error: String(error) }));
     } finally {
       setIsDeleting(false);
     }
@@ -418,8 +436,9 @@ export function FederatedConnectorForm({
     setSubmitSuccess(null);
 
     try {
-      // Validate required fields
-      if (formState.schema) {
+      const shouldValidateCredentials = !isEditMode || credentialsModified;
+
+      if (formState.schema && shouldValidateCredentials) {
         const missingRequired = Object.entries(formState.schema)
           .filter(
             ([key, field]) => field.required && !formState.credentials[key]
@@ -428,7 +447,7 @@ export function FederatedConnectorForm({
 
         if (missingRequired.length > 0) {
           setSubmitMessage(
-            `Missing required fields: ${missingRequired.join(", ")}`
+            t("missingFields.message", { fields: missingRequired.join(", ") })
           );
           setSubmitSuccess(false);
           setIsSubmitting(false);
@@ -436,29 +455,49 @@ export function FederatedConnectorForm({
         }
       }
 
-      // Validate credentials before creating/updating
-      const validation = await validateCredentials(
-        connector,
-        formState.credentials
-      );
-      if (!validation.success) {
-        setSubmitMessage(`Credential validation failed: ${validation.message}`);
+      const configErrors = getConfigValidationErrors();
+      if (Object.keys(configErrors).length > 0) {
+        setConfigValidationErrors(configErrors);
+        // Show the first error message
+        const firstError = Object.values(configErrors)[0] as string;
+        setSubmitMessage(firstError);
         setSubmitSuccess(false);
         setIsSubmitting(false);
         return;
       }
+      setConfigValidationErrors({});
 
-      // Create or update the connector
+      // Validate credentials before creating/updating (skip in edit mode when unchanged)
+      if (shouldValidateCredentials) {
+        const validation = await validateCredentials(
+          connector,
+          formState.credentials,
+          t
+        );
+        if (!validation.success) {
+          setSubmitMessage(
+            t("credentialValidationFailed.message", {
+              message: validation.message,
+            })
+          );
+          setSubmitSuccess(false);
+          setIsSubmitting(false);
+          return;
+        }
+      }
+
       const result =
         isEditMode && connectorId
           ? await updateFederatedConnector(
               connectorId,
-              formState.credentials,
+              credentialsModified ? formState.credentials : null,
+              t,
               formState.config
             )
           : await createFederatedConnector(
               connector,
               formState.credentials,
+              t,
               formState.config
             );
 
@@ -467,13 +506,14 @@ export function FederatedConnectorForm({
       setIsSubmitting(false);
 
       if (result.success) {
-        // Redirect after a short delay
+        // Redirect after a short delay, to a page to go back to when one was
+        // given (such as the playground's onboarding).
         setTimeout(() => {
-          router.push("/admin/indexing/status");
+          navigation.go(returnTo ?? "/admin/indexing-status");
         }, 500);
       }
     } catch (error) {
-      setSubmitMessage(`Error: ${error}`);
+      setSubmitMessage(t("genericError.text", { error: String(error) }));
       setSubmitSuccess(false);
       setIsSubmitting(false);
     }
@@ -501,7 +541,7 @@ export function FederatedConnectorForm({
     if (!formState.schema) {
       return (
         <div className="text-sm text-gray-500">
-          No credential schema available for this connector type.
+          {t("noCredentialSchema.message")}
         </div>
       );
     }
@@ -514,16 +554,22 @@ export function FederatedConnectorForm({
             className="flex items-center justify-between gap-4 py-2"
           >
             <div className="flex-1">
-              <Text mainUiAction text04 className="mb-1">
-                {fieldKey
-                  .replace(/_/g, " ")
-                  .replace(/\b\w/g, (l) => l.toUpperCase())}
-                {fieldSpec.required && (
-                  <span className="text-red-500 ml-1">*</span>
-                )}
-              </Text>
+              <div className="mb-1">
+                <Text as="p" font="main-ui-action" color="text-04">
+                  {richNodes(
+                    <>
+                      {fieldKey
+                        .replace(/_/g, " ")
+                        .replace(/\b\w/g, (l) => l.toUpperCase())}
+                      {fieldSpec.required && (
+                        <span className="text-red-500 ms-1">*</span>
+                      )}
+                    </>
+                  )}
+                </Text>
+              </div>
               {fieldSpec.description && (
-                <Text mainUiMuted text03>
+                <Text as="p" font="main-ui-muted" color="text-03">
                   {fieldSpec.description}
                 </Text>
               )}
@@ -532,14 +578,16 @@ export function FederatedConnectorForm({
               id={fieldKey}
               type={fieldSpec.secret ? "password" : "text"}
               placeholder={
-                fieldSpec.example
-                  ? String(fieldSpec.example)
-                  : fieldSpec.description
+                isEditMode && !credentialsModified
+                  ? t("credentialField.keepCurrentPlaceholder")
+                  : fieldSpec.example
+                    ? String(fieldSpec.example)
+                    : fieldSpec.description
               }
               value={formState.credentials[fieldKey] || ""}
               onChange={(e) => handleCredentialChange(fieldKey, e.target.value)}
               className="w-96"
-              required={fieldSpec.required}
+              required={!isEditMode && fieldSpec.required}
             />
           </div>
         ))}
@@ -547,13 +595,35 @@ export function FederatedConnectorForm({
     );
   };
 
-  // Helper to determine if channels input should be disabled for Slack
   const disableSlackChannelInput = (fieldKey: string): boolean => {
     if (connector !== "slack" || fieldKey !== "channels") {
       return false;
     }
-    // Disable channels field when search_all_channels is true
     return formState.config.search_all_channels === true;
+  };
+
+  const isSlackChannelsRequired = (): boolean => {
+    if (connector !== "slack") {
+      return false;
+    }
+    return formState.config.search_all_channels === false;
+  };
+
+  const getConfigValidationErrors = (): Record<string, string> => {
+    const errors: Record<string, string> = {};
+
+    if (connector === "slack") {
+      if (
+        formState.config.search_all_channels === false &&
+        (!formState.config.channels ||
+          !Array.isArray(formState.config.channels) ||
+          formState.config.channels.length === 0)
+      ) {
+        errors.channels = t("channelsRequired.error");
+      }
+    }
+
+    return errors;
   };
 
   const renderConfigFields = () => {
@@ -569,10 +639,12 @@ export function FederatedConnectorForm({
     if (!formState.configurationSchema) {
       return (
         <div className="text-sm text-gray-500">
-          No search configuration available for this connector type.
+          {t("noConfigSchema.message")}
         </div>
       );
     }
+
+    const channelInputPlaceholder = t("channelInput.placeholder");
 
     return (
       <>
@@ -585,7 +657,7 @@ export function FederatedConnectorForm({
               <div key={fieldKey} className="space-y-2 w-full">
                 {isBoolType ? (
                   <div className="flex items-center gap-3 py-2">
-                    <Checkbox
+                    <InputCheckbox
                       checked={
                         formState.config[fieldKey] !== undefined
                           ? Boolean(formState.config[fieldKey])
@@ -596,13 +668,13 @@ export function FederatedConnectorForm({
                       }
                     />
                     <div className="flex-1">
-                      <Text mainUiAction text04>
+                      <Text as="p" font="main-ui-action" color="text-04">
                         {fieldKey
                           .replace(/_/g, " ")
                           .replace(/\b\w/g, (l) => l.toUpperCase())}
                       </Text>
                       {fieldSpec.description && (
-                        <Text mainUiMuted text03>
+                        <Text as="p" font="main-ui-muted" color="text-03">
                           {fieldSpec.description}
                         </Text>
                       )}
@@ -612,46 +684,75 @@ export function FederatedConnectorForm({
                   <>
                     {isListType ? (
                       <>
-                        <Text mainUiAction text04>
-                          {fieldSpec.description ||
-                            fieldKey
-                              .replace(/_/g, " ")
-                              .replace(/\b\w/g, (l) => l.toUpperCase())}
-                          {fieldSpec.required && (
-                            <span className="text-red-500 ml-1">*</span>
+                        <Text as="p" font="main-ui-action" color="text-04">
+                          {richNodes(
+                            <>
+                              {fieldSpec.description ||
+                                fieldKey
+                                  .replace(/_/g, " ")
+                                  .replace(/\b\w/g, (l) => l.toUpperCase())}
+                              {(fieldSpec.required ||
+                                (fieldKey === "channels" &&
+                                  isSlackChannelsRequired())) && (
+                                <span className="text-red-500 ms-1">*</span>
+                              )}
+                            </>
                           )}
                         </Text>
-                        <ListFieldInput
+                        <InputList
                           values={
                             Array.isArray(formState.config[fieldKey])
-                              ? formState.config[fieldKey]
+                              ? (formState.config[fieldKey] as string[])
                               : []
                           }
-                          onChange={(values) =>
-                            handleConfigChange(fieldKey, values)
-                          }
+                          onChange={(values) => {
+                            handleConfigChange(fieldKey, values);
+                            if (
+                              fieldKey === "channels" &&
+                              configValidationErrors.channels
+                            ) {
+                              setConfigValidationErrors((prev) => {
+                                const { channels, ...rest } = prev;
+                                return rest;
+                              });
+                            }
+                          }}
                           placeholder={
-                            fieldSpec.example &&
-                            Array.isArray(fieldSpec.example)
-                              ? `e.g., ${fieldSpec.example.join(", ")}`
-                              : "Type and press Enter to add an item"
+                            fieldKey === "channels" ||
+                            fieldKey === "exclude_channels"
+                              ? channelInputPlaceholder
+                              : t("listInput.placeholder")
                           }
                           disabled={disableSlackChannelInput(fieldKey)}
+                          error={!!configValidationErrors[fieldKey]}
                         />
+                        {configValidationErrors[fieldKey] && (
+                          <div className="mt-1">
+                            <Text as="p" color="status-error-05">
+                              {configValidationErrors[fieldKey]}
+                            </Text>
+                          </div>
+                        )}
                       </>
                     ) : (
                       <div className="flex items-center justify-between gap-4 py-2">
                         <div className="flex-1">
-                          <Text mainUiAction text04 className="mb-1">
-                            {fieldKey
-                              .replace(/_/g, " ")
-                              .replace(/\b\w/g, (l) => l.toUpperCase())}
-                            {fieldSpec.required && (
-                              <span className="text-red-500 ml-1">*</span>
-                            )}
-                          </Text>
+                          <div className="mb-1">
+                            <Text as="p" font="main-ui-action" color="text-04">
+                              {richNodes(
+                                <>
+                                  {fieldKey
+                                    .replace(/_/g, " ")
+                                    .replace(/\b\w/g, (l) => l.toUpperCase())}
+                                  {fieldSpec.required && (
+                                    <span className="text-red-500 ms-1">*</span>
+                                  )}
+                                </>
+                              )}
+                            </Text>
+                          </div>
                           {fieldSpec.description && (
-                            <Text mainUiMuted text03>
+                            <Text as="p" font="main-ui-muted" color="text-03">
                               {fieldSpec.description}
                             </Text>
                           )}
@@ -692,120 +793,112 @@ export function FederatedConnectorForm({
   };
 
   return (
-    <div className="mx-auto w-[800px]">
-      {popup}
-      <BackButton routerOverride="/admin/indexing/status" />
+    <SettingsLayouts.Root>
+      <SettingsLayouts.Header
+        icon={sourceMetadata.icon}
+        title={title}
+        description={description}
+        badge={{ title: t("federatedBadge.label") }}
+        cancel="/admin/indexing-status"
+        actions={
+          isEditMode
+            ? [
+                <Dropdown key="manage">
+                  <Dropdown.Trigger asChild>
+                    <Button prominence="secondary" icon={SvgSettings}>
+                      {t("manageButton.label")}
+                    </Button>
+                  </Dropdown.Trigger>
+                  <Dropdown.Data
+                    label={t("manageButton.label")}
+                    items={[
+                      {
+                        kind: "action",
+                        id: "delete",
+                        icon: SvgTrash,
+                        danger: true,
+                        disabled: isDeleting,
+                        title: isDeleting
+                          ? t("deleteItem.deleting")
+                          : t("deleteItem.label"),
+                        tooltip: isDeleting
+                          ? t("deleteItem.inProgressTooltip")
+                          : undefined,
+                        onSelect: handleDeleteConnector,
+                      },
+                    ]}
+                  />
+                </Dropdown>,
+              ]
+            : undefined
+        }
+        divider
+      />
+      <SettingsLayouts.Body>
+        <Card className="px-8 py-4">
+          <CardContent className="p-0">
+            <form onSubmit={handleSubmit}>
+              <Text as="p" font="heading-section" color="text-05">
+                {t("credentials.heading")}
+              </Text>
+              <Text as="p" font="main-ui-muted" color="text-05">
+                {t("credentials.description")}
+              </Text>
+              <div className="space-y-4">{renderCredentialFields()}</div>
+              <Divider />
+              <Text as="p" font="heading-section" color="text-05">
+                {t("configuration.heading")}
+              </Text>
+              <div className="space-y-4">{renderConfigFields()}</div>
 
-      <div className="flex items-center justify-between h-16 pb-2 border-b border-neutral-200 dark:border-neutral-600">
-        <div className="my-auto">
-          <SourceIcon iconSize={32} sourceType={connector} />
-        </div>
+              <div className="flex gap-2 pt-4 w-full justify-end">
+                {submitMessage && (
+                  <div
+                    className={`flex items-center gap-2 p-2 rounded-md ${
+                      submitSuccess
+                        ? "bg-green-50 text-green-700 border border-green-200"
+                        : "bg-red-50 text-red-700 border border-red-200"
+                    }`}
+                  >
+                    {submitSuccess ? (
+                      <Check size={16} />
+                    ) : (
+                      <AlertTriangle size={16} />
+                    )}
+                    <span className="text-sm">{submitMessage}</span>
+                  </div>
+                )}
 
-        <div className="ml-2 overflow-hidden text-ellipsis whitespace-nowrap flex-1 mr-4">
-          <div className="text-2xl font-bold text-text-default flex items-center gap-2">
-            <span>
-              {isEditMode ? "Edit" : "Setup"} {sourceMetadata.displayName}
-            </span>
-            <Badge variant="outline" className="text-xs">
-              Federated
-            </Badge>
-            <SimpleTooltip
-              tooltip={
-                sourceMetadata.federatedTooltip ||
-                "This is a federated connector. It will result in greater latency and lower search quality compared to regular connectors."
-              }
-              side="bottom"
-            >
-              <Info className="cursor-help" size={16} />
-            </SimpleTooltip>
-          </div>
-        </div>
-
-        {isEditMode && (
-          <div className="ml-auto flex gap-x-2">
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <div>
-                  <Button secondary leftIcon={SvgSettings}>
-                    Manage
+                <div className="ms-auto">
+                  <Button
+                    type="button"
+                    prominence="secondary"
+                    onClick={handleValidateCredentials}
+                    disabled={isValidating || !formState.schema}
+                  >
+                    {isValidating
+                      ? t("validateButton.validating")
+                      : t("validateButton.label")}
                   </Button>
                 </div>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItemWithTooltip
-                  onClick={handleDeleteConnector}
-                  disabled={isDeleting}
-                  className="flex items-center gap-x-2 cursor-pointer px-3 py-2 text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300"
-                  tooltip={isDeleting ? "Deletion in progress" : undefined}
+                <Button
+                  type="submit"
+                  disabled={isSubmitting || !formState.schema}
+                  icon={isSubmitting ? IconLoader : undefined}
                 >
-                  <Trash2Icon className="h-4 w-4" />
-                  <span>{isDeleting ? "Deleting..." : "Delete"}</span>
-                </DropdownMenuItemWithTooltip>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
-        )}
-      </div>
-
-      <Title className="mb-2 mt-6" size="md">
-        Federated Connector Configuration
-      </Title>
-
-      <Card className="px-8 py-4">
-        <CardContent className="p-0">
-          <form onSubmit={handleSubmit}>
-            <Text headingH3>Credentials</Text>
-            <Text mainUiMuted>Enter the credentials for this connector.</Text>
-            <div className="space-y-4">{renderCredentialFields()}</div>
-            <Separator />
-            <Text headingH3>Configuration</Text>
-            <div className="space-y-4">{renderConfigFields()}</div>
-
-            <div className="flex gap-2 pt-4 w-full justify-end">
-              {submitMessage && (
-                <div
-                  className={`flex items-center gap-2 p-2 rounded-md ${
-                    submitSuccess
-                      ? "bg-green-50 text-green-700 border border-green-200"
-                      : "bg-red-50 text-red-700 border border-red-200"
-                  }`}
-                >
-                  {submitSuccess ? (
-                    <Check size={16} />
-                  ) : (
-                    <AlertTriangle size={16} />
-                  )}
-                  <span className="text-sm">{submitMessage}</span>
-                </div>
-              )}
-
-              <Button
-                type="button"
-                secondary
-                onClick={handleValidateCredentials}
-                disabled={isValidating || !formState.schema}
-                className="flex ml-auto"
-              >
-                {isValidating ? "Validating..." : "Validate"}
-              </Button>
-              <Button
-                type="submit"
-                disabled={isSubmitting || !formState.schema}
-                className="flex"
-                leftIcon={isSubmitting ? SimpleLoader : undefined}
-              >
-                {isSubmitting
-                  ? isEditMode
-                    ? "Updating..."
-                    : "Creating..."
-                  : isEditMode
-                    ? "Update"
-                    : "Create"}
-              </Button>
-            </div>
-          </form>
-        </CardContent>
-      </Card>
-    </div>
+                  {isSubmitting
+                    ? isEditMode
+                      ? t("submitButton.updating")
+                      : t("submitButton.creating")
+                    : isEditMode
+                      ? t("submitButton.update")
+                      : t("submitButton.create")}
+                </Button>
+              </div>
+            </form>
+          </CardContent>
+        </Card>
+      </SettingsLayouts.Body>
+    </SettingsLayouts.Root>
   );
 }

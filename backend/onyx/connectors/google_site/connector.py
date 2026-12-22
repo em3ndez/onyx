@@ -1,19 +1,14 @@
 import os
 import re
-from typing import Any
-from typing import cast
+from typing import Any, cast
 
-from bs4 import BeautifulSoup
-from bs4 import Tag
+from bs4 import BeautifulSoup, Tag
 
 from onyx.configs.app_configs import INDEX_BATCH_SIZE
 from onyx.configs.constants import DocumentSource
-from onyx.connectors.interfaces import GenerateDocumentsOutput
-from onyx.connectors.interfaces import LoadConnector
-from onyx.connectors.models import Document
-from onyx.connectors.models import TextSection
-from onyx.file_processing.extract_file_text import load_files_from_zip
-from onyx.file_processing.extract_file_text import read_text_file
+from onyx.connectors.interfaces import GenerateDocumentsOutput, LoadConnector
+from onyx.connectors.models import Document, HierarchyNode, TextSection
+from onyx.file_processing.extract_file_text import load_files_from_zip, read_text_file
 from onyx.file_processing.html_utils import web_html_cleanup
 from onyx.file_store.file_store import get_default_file_store
 from onyx.utils.logger import setup_logger
@@ -65,15 +60,13 @@ class GoogleSitesConnector(LoadConnector):
         pass
 
     def load_from_state(self) -> GenerateDocumentsOutput:
-        documents: list[Document] = []
+        documents: list[Document | HierarchyNode] = []
 
         file_content_io = get_default_file_store().read_file(self.zip_path, mode="b")
 
-        # load the HTML files
         files = load_files_from_zip(file_content_io)
         count = 0
         for file_info, file_io in files:
-            # skip non-published files
             if "/PUBLISHED/" not in file_info.filename:
                 continue
 
@@ -84,7 +77,6 @@ class GoogleSitesConnector(LoadConnector):
             file_content, _ = read_text_file(file_io)
             soup = BeautifulSoup(file_content, "html.parser")
 
-            # get the link out of the navbar
             header = cast(Tag, soup.find("header"))
             nav = cast(Tag, header.find("nav"))
             path = find_google_sites_page_path_from_navbar(nav, "", 1)
@@ -95,13 +87,10 @@ class GoogleSitesConnector(LoadConnector):
                     + "This page will not have a working link.\n\n"
                     + f"# of broken links so far - {count}"
                 )
-            logger.info(f"Path to page: {path}")
-            # cleanup the hidden `Skip to main content` and `Skip to navigation` that
-            # appears at the top of every page
+            logger.info("Path to page: %s", path)
             for div in soup.find_all("div", attrs={"data-is-touch-wrapper": "true"}):
                 div.extract()
 
-            # get the body of the page
             parsed_html = web_html_cleanup(
                 soup, additional_element_types_to_discard=["header", "nav"]
             )

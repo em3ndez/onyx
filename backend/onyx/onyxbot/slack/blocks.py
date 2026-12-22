@@ -2,49 +2,58 @@ from datetime import datetime
 from typing import cast
 
 import pytz
-import timeago  # type: ignore
-from slack_sdk.models.blocks import ActionsBlock
-from slack_sdk.models.blocks import Block
-from slack_sdk.models.blocks import ButtonElement
-from slack_sdk.models.blocks import ContextBlock
-from slack_sdk.models.blocks import DividerBlock
-from slack_sdk.models.blocks import HeaderBlock
-from slack_sdk.models.blocks import Option
-from slack_sdk.models.blocks import RadioButtonsElement
-from slack_sdk.models.blocks import SectionBlock
+import timeago
+from slack_sdk.models.blocks import (
+    ActionsBlock,
+    Block,
+    ButtonElement,
+    ContextBlock,
+    DividerBlock,
+    HeaderBlock,
+    Option,
+    RadioButtonsElement,
+    SectionBlock,
+)
 from slack_sdk.models.blocks.basic_components import MarkdownTextObject
 from slack_sdk.models.blocks.block_elements import ImageElement
 
-from onyx.chat.models import ChatBasicResponse
-from onyx.configs.app_configs import DISABLE_GENERATIVE_AI
+from onyx.chat.models import ChatBasicResponse, ChatFullResponse
 from onyx.configs.app_configs import WEB_DOMAIN
-from onyx.configs.constants import DocumentSource
-from onyx.configs.constants import SearchFeedbackType
+from onyx.configs.constants import DocumentSource, SearchFeedbackType
 from onyx.configs.onyxbot_configs import ONYX_BOT_NUM_DOCS_TO_DISPLAY
-from onyx.context.search.models import SavedSearchDoc
+from onyx.context.search.models import SearchDoc
 from onyx.db.chat import get_chat_session_by_message_id
 from onyx.db.engine.sql_engine import get_session_with_current_tenant
 from onyx.db.models import ChannelConfig
-from onyx.onyxbot.slack.constants import CONTINUE_IN_WEB_UI_ACTION_ID
-from onyx.onyxbot.slack.constants import DISLIKE_BLOCK_ACTION_ID
-from onyx.onyxbot.slack.constants import FEEDBACK_DOC_BUTTON_BLOCK_ACTION_ID
-from onyx.onyxbot.slack.constants import FOLLOWUP_BUTTON_ACTION_ID
-from onyx.onyxbot.slack.constants import FOLLOWUP_BUTTON_RESOLVED_ACTION_ID
-from onyx.onyxbot.slack.constants import IMMEDIATE_RESOLVED_BUTTON_ACTION_ID
-from onyx.onyxbot.slack.constants import KEEP_TO_YOURSELF_ACTION_ID
-from onyx.onyxbot.slack.constants import LIKE_BLOCK_ACTION_ID
-from onyx.onyxbot.slack.constants import SHOW_EVERYONE_ACTION_ID
-from onyx.onyxbot.slack.formatting import format_slack_message
+from onyx.onyxbot.slack.constants import (
+    CONTINUE_IN_WEB_UI_ACTION_ID,
+    DISLIKE_BLOCK_ACTION_ID,
+    FOLLOWUP_BUTTON_ACTION_ID,
+    FOLLOWUP_BUTTON_RESOLVED_ACTION_ID,
+    IMMEDIATE_RESOLVED_BUTTON_ACTION_ID,
+    KEEP_TO_YOURSELF_ACTION_ID,
+    LIKE_BLOCK_ACTION_ID,
+    SHOW_EVERYONE_ACTION_ID,
+)
+from onyx.onyxbot.slack.formatting import (
+    escape_slack_specials,
+    format_slack_link_url,
+    format_slack_message,
+)
 from onyx.onyxbot.slack.icons import source_to_github_img_link
-from onyx.onyxbot.slack.models import ActionValuesEphemeralMessage
-from onyx.onyxbot.slack.models import ActionValuesEphemeralMessageChannelConfig
-from onyx.onyxbot.slack.models import ActionValuesEphemeralMessageMessageInfo
-from onyx.onyxbot.slack.models import SlackMessageInfo
-from onyx.onyxbot.slack.utils import build_continue_in_web_ui_id
-from onyx.onyxbot.slack.utils import build_feedback_id
-from onyx.onyxbot.slack.utils import build_publish_ephemeral_message_id
-from onyx.onyxbot.slack.utils import remove_slack_text_interactions
-from onyx.onyxbot.slack.utils import translate_vespa_highlight_to_slack
+from onyx.onyxbot.slack.models import (
+    ActionValuesEphemeralMessage,
+    ActionValuesEphemeralMessageChannelConfig,
+    ActionValuesEphemeralMessageMessageInfo,
+    SlackMessageInfo,
+)
+from onyx.onyxbot.slack.utils import (
+    build_continue_in_web_ui_id,
+    build_feedback_id,
+    build_publish_ephemeral_message_id,
+    remove_slack_text_interactions,
+)
+from onyx.utils.datetime import datetime_to_utc
 from onyx.utils.text_processing import decode_escapes
 
 _MAX_BLURB_LEN = 45
@@ -55,15 +64,11 @@ def _format_doc_updated_at(updated_at: datetime | None) -> str | None:
     if updated_at is None:
         return None
 
-    if updated_at.tzinfo is None or updated_at.tzinfo.utcoffset(updated_at) is None:
-        aware_updated_at = updated_at.replace(tzinfo=pytz.utc)
-    else:
-        aware_updated_at = updated_at.astimezone(pytz.utc)
-
-    return timeago.format(aware_updated_at, datetime.now(pytz.utc))
+    return timeago.format(datetime_to_utc(updated_at), datetime.now(pytz.utc))
 
 
 def get_feedback_reminder_blocks(thread_link: str, include_followup: bool) -> Block:
+    thread_link = format_slack_link_url(thread_link)
     text = (
         f"Please provide feedback on <{thread_link}|this answer>. "
         "This is essential to help us to improve the quality of the answers. "
@@ -100,8 +105,8 @@ def _split_text(text: str, limit: int = 3000) -> list[str]:
 
 
 def _clean_markdown_link_text(text: str) -> str:
-    # Remove any newlines within the text
-    return format_slack_message(text).replace("\n", " ").strip()
+    # Must emit no Slack link syntax: callers may nest the result in a <url|label>
+    return format_slack_message(text, render_links=False).replace("\n", " ").strip()
 
 
 def _build_qa_feedback_block(
@@ -125,14 +130,13 @@ def _build_qa_feedback_block(
 
 
 def _build_ephemeral_publication_block(
-    channel_id: str,
+    channel_id: str,  # noqa: ARG001
     chat_message_id: int,
     message_info: SlackMessageInfo,
     original_question_ts: str,
     channel_conf: ChannelConfig,
     feedback_reminder_id: str | None = None,
 ) -> Block:
-    # check whether the message is in a thread
     if (
         message_info is not None
         and message_info.msg_to_respond is not None
@@ -223,19 +227,6 @@ def get_document_feedback_blocks() -> Block:
     )
 
 
-def _build_doc_feedback_block(
-    message_id: int,
-    document_id: str,
-    document_rank: int,
-) -> ButtonElement:
-    feedback_id = build_feedback_id(message_id, document_id, document_rank)
-    return ButtonElement(
-        action_id=FEEDBACK_DOC_BUTTON_BLOCK_ACTION_ID,
-        value=feedback_id,
-        text="Give Feedback",
-    )
-
-
 def get_restate_blocks(
     msg: str,
     is_slash_command: bool,
@@ -250,67 +241,8 @@ def get_restate_blocks(
     ]
 
 
-def _build_documents_blocks(
-    documents: list[SavedSearchDoc],
-    message_id: int | None,
-    num_docs_to_display: int = ONYX_BOT_NUM_DOCS_TO_DISPLAY,
-) -> list[Block]:
-    header_text = (
-        "Retrieved Documents" if DISABLE_GENERATIVE_AI else "Reference Documents"
-    )
-    seen_docs_identifiers = set()
-    section_blocks: list[Block] = [HeaderBlock(text=header_text)]
-    included_docs = 0
-    for rank, d in enumerate(documents):
-        if d.document_id in seen_docs_identifiers:
-            continue
-        seen_docs_identifiers.add(d.document_id)
-
-        # Strip newlines from the semantic identifier for Slackbot formatting
-        doc_sem_id = d.semantic_identifier.replace("\n", " ")
-        if d.source_type == DocumentSource.SLACK.value:
-            doc_sem_id = "#" + doc_sem_id
-
-        used_chars = len(doc_sem_id) + 3
-        match_str = translate_vespa_highlight_to_slack(d.match_highlights, used_chars)
-
-        included_docs += 1
-
-        header_line = f"{doc_sem_id}\n"
-        if d.link:
-            header_line = f"<{d.link}|{doc_sem_id}>\n"
-
-        updated_at_line = ""
-        updated_at_str = _format_doc_updated_at(d.updated_at)
-        if updated_at_str:
-            updated_at_line = f"_Updated {updated_at_str}_\n"
-
-        body_text = f">{remove_slack_text_interactions(match_str)}"
-
-        block_text = header_line + updated_at_line + body_text
-
-        feedback: ButtonElement | dict = {}
-        if message_id is not None:
-            feedback = _build_doc_feedback_block(
-                message_id=message_id,
-                document_id=d.document_id,
-                document_rank=rank,
-            )
-
-        section_blocks.append(
-            SectionBlock(text=block_text, accessory=feedback),
-        )
-
-        section_blocks.append(DividerBlock())
-
-        if included_docs >= num_docs_to_display:
-            break
-
-    return section_blocks
-
-
 def _build_sources_blocks(
-    cited_documents: list[tuple[int, SavedSearchDoc]],
+    cited_documents: list[tuple[int, SearchDoc]],
     num_docs_to_display: int = ONYX_BOT_NUM_DOCS_TO_DISPLAY,
 ) -> list[Block]:
     if not cited_documents:
@@ -345,32 +277,34 @@ def _build_sources_blocks(
 
         owner_str = f"By {d.primary_owners[0]}" if d.primary_owners else None
         days_ago_str = _format_doc_updated_at(d.updated_at)
-        final_metadata_str = " | ".join(
-            ([owner_str] if owner_str else [])
-            + ([days_ago_str] if days_ago_str else [])
+        # Sits outside the link, so it needs escaping rather than a markdown
+        # pass that would reinterpret punctuation in an owner's name
+        final_metadata_str = escape_slack_specials(
+            " | ".join(
+                ([owner_str] if owner_str else [])
+                + ([days_ago_str] if days_ago_str else [])
+            )
         )
 
         document_title = _clean_markdown_link_text(doc_sem_id)
+        document_link = format_slack_link_url(d.link) if d.link else None
         img_link = source_to_github_img_link(d.source_type)
 
+        # verbatim stops Slack auto-linking indexed document text, which would
+        # otherwise absorb the surrounding * and > into a URL it detected
         section_blocks.append(
             ContextBlock(
-                elements=(
-                    [
-                        ImageElement(
-                            image_url=img_link,
-                            alt_text=f"{d.source_type.value} logo",
-                        )
-                    ]
-                    if img_link
-                    else []
-                )
-                + [
+                elements=[
+                    ImageElement(
+                        image_url=img_link,
+                        alt_text=f"{d.source_type.value} logo",
+                    ),
                     (
-                        MarkdownTextObject(text=f"{document_title}")
-                        if d.link == ""
+                        MarkdownTextObject(text=document_title, verbatim=True)
+                        if document_link is None
                         else MarkdownTextObject(
-                            text=f"*<{d.link}|[{citation_num}] {document_title}>*\n{final_metadata_str}"
+                            text=f"*<{document_link}|[{citation_num}] {document_title}>*\n{final_metadata_str}",
+                            verbatim=True,
                         )
                     ),
                 ]
@@ -383,110 +317,34 @@ def _build_sources_blocks(
     return section_blocks
 
 
-def _priority_ordered_documents_blocks(
-    answer: ChatBasicResponse,
-) -> list[Block]:
-    top_docs = answer.top_documents if answer.top_documents else None
-    if not top_docs:
-        return []
-
-    document_blocks = _build_documents_blocks(
-        documents=top_docs,
-        message_id=answer.message_id,
-    )
-    if document_blocks:
-        document_blocks = [DividerBlock()] + document_blocks
-    return document_blocks
-
-
 def _build_citations_blocks(
-    answer: ChatBasicResponse,
+    answer: ChatBasicResponse | ChatFullResponse,
 ) -> list[Block]:
     top_docs = answer.top_documents
-    citations = answer.cited_documents or {}
-    cited_docs = []
-    for citation_num, document_id in citations.items():
+    citations = answer.citation_info or []
+    cited_docs: list[tuple[int, SearchDoc]] = []
+    for citation_info in citations:
         matching_doc = next(
-            (d for d in top_docs if d.document_id == document_id),
+            (d for d in top_docs if d.document_id == citation_info.document_id),
             None,
         )
         if matching_doc:
-            cited_docs.append((citation_num, matching_doc))
+            cited_docs.append((citation_info.citation_number, matching_doc))
 
     cited_docs.sort()
     citations_block = _build_sources_blocks(cited_documents=cited_docs)
     return citations_block
 
 
-def _build_answer_blocks(
-    answer: ChatBasicResponse, fallback_answer: str
-) -> list[SectionBlock]:
-    if not answer.answer:
-        answer_blocks = [SectionBlock(text=fallback_answer)]
-    else:
-        # replaces markdown links with slack format links
-        formatted_answer = format_slack_message(answer.answer)
-        answer_processed = decode_escapes(
-            remove_slack_text_interactions(formatted_answer)
-        )
-        answer_blocks = [
-            SectionBlock(text=text) for text in _split_text(answer_processed)
-        ]
-    return answer_blocks
-
-
-def _build_qa_response_blocks(
-    answer: ChatBasicResponse,
+def _build_main_response_blocks(
+    answer: ChatBasicResponse | ChatFullResponse,
 ) -> list[Block]:
-    top_documents = answer.top_documents
-    if not top_documents:
-        # This should not happen, even with no docs retrieved, there is still info returned
-        raise RuntimeError("Failed to retrieve docs, cannot answer question.")
 
-    if DISABLE_GENERATIVE_AI:
-        return []
+    formatted_answer = format_slack_message(answer.answer)
+    answer_processed = decode_escapes(remove_slack_text_interactions(formatted_answer))
+    answer_blocks = [SectionBlock(text=text) for text in _split_text(answer_processed)]
 
-    filter_block: Block | None = None
-    # TODO: add back in
-    # if (
-    #     retrieval_info.applied_time_cutoff
-    #     or retrieval_info.recency_bias_multiplier > 1
-    #     or retrieval_info.applied_source_filters
-    # ):
-    #     filter_text = "Filters: "
-    #     if retrieval_info.applied_source_filters:
-    #         sources_str = ", ".join(
-    #             [s.value for s in retrieval_info.applied_source_filters]
-    #         )
-    #         filter_text += f"`Sources in [{sources_str}]`"
-    #         if (
-    #             retrieval_info.applied_time_cutoff
-    #             or retrieval_info.recency_bias_multiplier > 1
-    #         ):
-    #             filter_text += " and "
-    #     if retrieval_info.applied_time_cutoff is not None:
-    #         time_str = retrieval_info.applied_time_cutoff.strftime("%b %d, %Y")
-    #         filter_text += f"`Docs Updated >= {time_str}` "
-    #     if retrieval_info.recency_bias_multiplier > 1:
-    #         if retrieval_info.applied_time_cutoff is not None:
-    #             filter_text += "+ "
-    #         filter_text += "`Prioritize Recently Updated Docs`"
-
-    #     filter_block = SectionBlock(text=f"_{filter_text}_")
-
-    answer_blocks = _build_answer_blocks(
-        answer=answer,
-        fallback_answer="Sorry, I was unable to find an answer, but I did find some potentially relevant docs 🤓",
-    )
-
-    response_blocks: list[Block] = []
-
-    if filter_block is not None:
-        response_blocks.append(filter_block)
-
-    response_blocks.extend(answer_blocks)
-
-    return response_blocks
+    return cast(list[Block], answer_blocks)
 
 
 def _build_continue_in_web_ui_block(
@@ -560,14 +418,12 @@ def build_follow_up_resolved_blocks(
 
 
 def build_slack_response_blocks(
-    answer: ChatBasicResponse,
+    answer: ChatBasicResponse | ChatFullResponse,
     message_info: SlackMessageInfo,
     channel_conf: ChannelConfig | None,
-    use_citations: bool,
     feedback_reminder_id: str | None,
     skip_ai_feedback: bool = False,
     offer_ephemeral_publication: bool = False,
-    expecting_search_result: bool = False,
     skip_restated_question: bool = False,
 ) -> list[Block]:
     """
@@ -582,19 +438,7 @@ def build_slack_response_blocks(
     else:
         restate_question_block = []
 
-    if expecting_search_result:
-        answer_blocks = _build_qa_response_blocks(
-            answer=answer,
-        )
-
-    else:
-        answer_blocks = cast(
-            list[Block],
-            _build_answer_blocks(
-                answer=answer,
-                fallback_answer="Sorry, I was unable to generate an answer.",
-            ),
-        )
+    answer_blocks = _build_main_response_blocks(answer)
 
     web_follow_up_block = []
     if channel_conf and channel_conf.get("show_continue_in_web_ui"):
@@ -642,11 +486,8 @@ def build_slack_response_blocks(
         )
 
     citations_blocks = []
-    document_blocks = []
-    if use_citations and answer.cited_documents:
+    if answer.citation_info:
         citations_blocks = _build_citations_blocks(answer)
-    else:
-        document_blocks = _priority_ordered_documents_blocks(answer)
 
     citations_divider = [DividerBlock()] if citations_blocks else []
     buttons_divider = [DividerBlock()] if web_follow_up_block or follow_up_block else []
@@ -658,7 +499,6 @@ def build_slack_response_blocks(
         + ai_feedback_block
         + citations_divider
         + citations_blocks
-        + document_blocks
         + buttons_divider
         + web_follow_up_block
         + follow_up_block

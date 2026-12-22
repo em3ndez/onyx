@@ -1,12 +1,9 @@
 import argparse
 import os
 import time
-from datetime import datetime
-from datetime import timedelta
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 
 from openai import OpenAI
-
 
 ASSISTANT_NAME = "Topic Analyzer"
 SYSTEM_PROMPT = """
@@ -76,7 +73,7 @@ def analyze_topics(topics: list[str]) -> None:
         name=ASSISTANT_NAME,
         instructions=SYSTEM_PROMPT,
         tools=[{"type": "SearchTool"}],  # type: ignore
-        model="gpt-4o",
+        model="gpt-6-sol",
     )
 
     # Process each topic individually

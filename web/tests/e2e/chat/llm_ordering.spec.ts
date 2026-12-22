@@ -1,43 +1,69 @@
-import { test, expect } from "@chromatic-com/playwright";
-import { loginAs } from "../utils/auth";
-import { verifyCurrentModel } from "../utils/chatActions";
-import { ensureImageGenerationEnabled } from "../utils/assistantUtils";
+import { test, expect } from "@tests/e2e/fixtures/base";
+import { loginAs } from "@tests/e2e/utils/auth";
+import { ChatPage } from "@tests/e2e/chat/ChatPage";
+import { ensureImageGenerationEnabled } from "@tests/e2e/utils/agentUtils";
+import { OnyxApiClient } from "@tests/e2e/utils/onyxApiClient";
 
-test("Non-image-generation model visibility in chat input bar", async ({
-  page,
-}) => {
-  // Setup: Clear cookies and log in as admin
-  await page.context().clearCookies();
-  await loginAs(page, "admin");
+test.describe("LLM Ordering", () => {
+  let imageGenProviderId: number | null = null;
 
-  // Ensure Image Generation is enabled in default assistant
-  await ensureImageGenerationEnabled(page);
+  test.beforeEach(async ({ page }) => {
+    await page.context().clearCookies();
+    await loginAs(page, "admin");
 
-  // Navigate to the chat page
-  await page.goto("http://localhost:3000/chat");
-  await page.waitForSelector("#onyx-chat-input-textarea", { timeout: 10000 });
+    const apiClient = new OnyxApiClient(page.request);
 
-  const testModelDisplayName = "GPT 4o Mini";
+    // Create image generation model so the checkbox appears
+    try {
+      imageGenProviderId = await apiClient.createImageGenerationModel(
+        `test-image-gen-${Date.now()}`
+      );
+    } catch (error) {
+      console.warn(`Failed to create image generation model: ${error}`);
+    }
+  });
 
-  // Open the LLM popover by clicking the model selector button
-  const llmPopoverTrigger = page.locator('[data-testid="llm-popover-trigger"]');
-  await llmPopoverTrigger.click();
+  test.afterEach(async ({ page }) => {
+    const apiClient = new OnyxApiClient(page.request);
 
-  // Wait for the popover to open
-  await page.waitForSelector('[role="dialog"]', { timeout: 5000 });
+    if (imageGenProviderId !== null) {
+      try {
+        await apiClient.deleteImageGenerationModel(imageGenProviderId);
+        imageGenProviderId = null;
+      } catch (error) {
+        console.warn(`Failed to delete image gen model: ${error}`);
+      }
+    }
+  });
 
-  // Verify that the non-vision model appears in the list
-  // The model name is displayed via getDisplayNameForModel, so we search for text containing the model name
-  // Use .first() since there might be multiple providers with the same model
-  const modelButton = page
-    .locator('[role="dialog"]')
-    .locator("button")
-    .filter({ hasText: testModelDisplayName })
-    .first();
+  test("Non-image-generation model visibility in chat input bar", async ({
+    page,
+  }) => {
+    await ensureImageGenerationEnabled(page);
 
-  await expect(modelButton).toBeVisible();
+    await page.goto("/app");
+    await page.waitForSelector("#onyx-chat-input-textbox", { timeout: 10000 });
 
-  // Optionally, select the model to verify it works
-  await modelButton.click();
-  await verifyCurrentModel(page, testModelDisplayName);
+    const chatPage = new ChatPage(page);
+    const originalModelText = await chatPage.readModelPillText();
+
+    await chatPage.openModelList();
+    await expect(chatPage.modelOptions.first()).toBeVisible({ timeout: 5000 });
+
+    // Pick the first non-selected model so the pill text changes after the switch
+    const nonSelectedItem = chatPage.unselectedModelOptions.first();
+    const hasNonSelected = (await nonSelectedItem.count()) > 0;
+    const targetItem = hasNonSelected
+      ? nonSelectedItem
+      : chatPage.modelOptions.first();
+
+    await expect(targetItem).toBeVisible();
+    // Waits until the first pill shows the picked row's model.
+    await chatPage.chooseModelOption(targetItem);
+    await expect(chatPage.modelPills).toHaveCount(1);
+
+    if (hasNonSelected) {
+      await chatPage.expectModelPillNot(originalModelText);
+    }
+  });
 });

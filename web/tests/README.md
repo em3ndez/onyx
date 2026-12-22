@@ -2,9 +2,14 @@
 
 Comprehensive guide for writing integration tests in the Onyx web application using Jest and React Testing Library.
 
+> Playwright end-to-end tests live under `web/tests/e2e/`. See `web/tests/e2e/README.md` for the rules that apply there (Page Object Model, auto-retrying matchers).
+
 ## Table of Contents
 
 - [Running Tests](#running-tests)
+- [Test timing](#test-timing)
+- [Assertions](#assertions)
+- [Clean output](#clean-output)
 - [Core Concepts](#core-concepts)
 - [Writing Tests](#writing-tests)
 - [Query Selectors](#query-selectors)
@@ -19,23 +24,68 @@ Comprehensive guide for writing integration tests in the Onyx web application us
 
 ```bash
 # Run all tests
-npm test
+bun run test
 
 # Run specific test file
-npm test -- EmailPasswordForm.test
+bun run test -- EmailPasswordForm.test
 
 # Run tests matching pattern
-npm test -- --testPathPattern="auth"
+bun run test -- --testPathPattern="auth"
 
-# Run without coverage
-npm test -- --no-coverage
+# Run with coverage (report in web/coverage/lcov-report)
+bun run test:coverage
 
 # Run in watch mode
-npm test -- --watch
+bun run test -- --watch
 
 # Run with verbose output
-npm test -- --verbose
+bun run test -- --verbose
 ```
+
+## Test timing
+
+oxlint rejects real-time waits (`setTimeout` or a frame inside a `Promise`), per-test
+timeouts and retries, and skips without a reason. Wait with `waitFor` or drive Jest fake
+timers. To disable a test, put `// Skip: <reason> <issue URL>` directly above it.
+
+## Assertions
+
+oxlint rejects a Jest test without an assertion. A `findBy*` query is not an assertion: put it
+in `expect(...)`. A helper that asserts must have a name that starts with `expect`. oxlint also
+rejects `test.only`, two tests with the same title, a commented-out test and an `expect` outside
+a test.
+
+## Clean output
+
+A test fails when it makes a request that it does not mock, or when it writes to
+`console.error` or `console.warn`. `tests/setup/jest.setup.ts` enforces both rules.
+The setup drops two kinds of lines without a failure: `[Toast]` lines, which tests
+assert through the DOM, and React's message that the environment does not support
+`act(...)`.
+
+- **Requests:** The default `fetch` rejects and `XMLHttpRequest.send` throws. The test
+  fails with the method and URL.
+  Mock each request that the component makes. See [Mocking fetch API](#mocking-fetch-api).
+- **Expected console output:** When a test exercises an error path that logs, spy on the
+  console and assert the call:
+
+  ```typescript
+  const consoleError = jest
+    .spyOn(console, "error")
+    .mockImplementation(() => {});
+  // ...trigger the error...
+  expect(consoleError).toHaveBeenCalledWith(
+    "Failed to load settings:",
+    expect.any(Error)
+  );
+  ```
+
+  The setup removes console spies before each test, so a spy never hides output in a
+  later test.
+
+- **`not wrapped in act(...)`:** A state update happened after the test's last `act`.
+  Use `setupUser()` for interactions, and wait for the final UI state with `findBy*`
+  or `waitFor` before the test ends.
 
 ## Core Concepts
 
@@ -778,9 +828,9 @@ render(<Component />)
 
 See comprehensive test examples:
 
-- `src/app/auth/login/EmailPasswordForm.test.tsx` - Login/signup workflows, validation
-- `src/app/chat/input-prompts/InputPrompts.test.tsx` - CRUD operations, conditional rendering
-- `src/app/admin/configuration/llm/CustomLLMProviderUpdateForm.test.tsx` - Complex forms, multi-step workflows
+- `src/components/admin/connectors/AccessTypeForm.test.tsx` - Form defaults that depend on permissions
+- `src/views/SkillsPage.test.tsx` - Optimistic updates, conditional rendering
+- `src/sections/modals/skills/CreateSkillModal.test.tsx` - Modal workflows, pending and error states
 
 ## Built-in Mocks
 

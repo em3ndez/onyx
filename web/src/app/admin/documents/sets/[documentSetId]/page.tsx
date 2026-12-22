@@ -1,58 +1,44 @@
 "use client";
+import { useNavigation } from "@opal/navigation";
 import { use } from "react";
+import { useTranslations } from "next-intl";
 
 import { ErrorCallout } from "@/components/ErrorCallout";
 import { refreshDocumentSets, useDocumentSets } from "../hooks";
-import { useConnectorStatus, useUserGroups } from "@/lib/hooks";
-import { ThreeDotsLoader } from "@/components/Loading";
-import { AdminPageTitle } from "@/components/admin/Title";
-import { BookmarkIcon } from "@/components/icons/icons";
-import { BackButton } from "@/components/BackButton";
+import { useConnectorStatus } from "@/lib/hooks";
+import { SettingsLayouts } from "@opal/layouts";
+import { ADMIN_ROUTES } from "@/lib/admin-routes";
 import CardSection from "@/components/admin/CardSection";
 import { DocumentSetCreationForm } from "../DocumentSetCreationForm";
-import { useRouter } from "next/navigation";
-import { usePopup } from "@/components/admin/connectors/Popup";
+import { useSettings } from "@/lib/settings/hooks";
+
+const route = ADMIN_ROUTES.DOCUMENT_SETS;
 
 function Main({ documentSetId }: { documentSetId: number }) {
-  const router = useRouter();
-  const { popup, setPopup } = usePopup();
+  const t = useTranslations("admin.documents");
+  const navigation = useNavigation();
+  const { vectorDbEnabled } = useSettings();
 
-  const {
-    data: documentSets,
-    isLoading: isDocumentSetsLoading,
-    error: documentSetsError,
-  } = useDocumentSets();
+  const { data: documentSets, error: documentSetsError } = useDocumentSets();
 
-  const {
-    data: ccPairs,
-    isLoading: isCCPairsLoading,
-    error: ccPairsError,
-  } = useConnectorStatus();
-
-  // EE only
-  const { data: userGroups, isLoading: userGroupsIsLoading } = useUserGroups();
-
-  if (isDocumentSetsLoading || isCCPairsLoading || userGroupsIsLoading) {
-    return (
-      <div className="flex justify-center items-center min-h-[400px]">
-        <ThreeDotsLoader />
-      </div>
-    );
-  }
+  const { data: ccPairs, error: ccPairsError } = useConnectorStatus(
+    30000,
+    vectorDbEnabled
+  );
 
   if (documentSetsError || !documentSets) {
     return (
       <ErrorCallout
-        errorTitle="Failed to fetch document sets"
+        errorTitle={t("sets.fetchSetsFailed.title")}
         errorMsg={documentSetsError}
       />
     );
   }
 
-  if (ccPairsError || !ccPairs) {
+  if (vectorDbEnabled && (ccPairsError || !ccPairs)) {
     return (
       <ErrorCallout
-        errorTitle="Failed to fetch Connectors"
+        errorTitle={t("sets.fetchConnectorsFailed.title")}
         errorMsg={ccPairsError}
       />
     );
@@ -64,48 +50,52 @@ function Main({ documentSetId }: { documentSetId: number }) {
   if (!documentSet) {
     return (
       <ErrorCallout
-        errorTitle="Document set not found"
-        errorMsg={`Document set with id ${documentSetId} not found`}
+        errorTitle={t("sets.notFound.title")}
+        errorMsg={t("sets.notFound.message", { id: String(documentSetId) })}
       />
     );
   }
 
   return (
-    <div>
-      {popup}
-
-      <AdminPageTitle
-        icon={<BookmarkIcon size={32} />}
-        title={documentSet.name}
+    <CardSection>
+      <DocumentSetCreationForm
+        ccPairs={ccPairs ?? []}
+        onClose={() => {
+          refreshDocumentSets();
+          navigation.go("/admin/documents/sets");
+        }}
+        existingDocumentSet={documentSet}
       />
-
-      <CardSection>
-        <DocumentSetCreationForm
-          ccPairs={ccPairs}
-          userGroups={userGroups}
-          onClose={() => {
-            refreshDocumentSets();
-            router.push("/admin/documents/sets");
-          }}
-          setPopup={setPopup}
-          existingDocumentSet={documentSet}
-        />
-      </CardSection>
-    </div>
+    </CardSection>
   );
 }
 
 export default function Page(props: {
   params: Promise<{ documentSetId: string }>;
 }) {
+  const t = useTranslations("admin.documents");
   const params = use(props.params);
   const documentSetId = parseInt(params.documentSetId);
 
+  const { vectorDbEnabled } = useSettings();
+  const { isLoading: isDocumentSetsLoading } = useDocumentSets();
+  const { isLoading: isCCPairsLoading } = useConnectorStatus(
+    30000,
+    vectorDbEnabled
+  );
   return (
-    <div className="container mx-auto">
-      <BackButton />
-
-      <Main documentSetId={documentSetId} />
-    </div>
+    <SettingsLayouts.Root
+      loading={isDocumentSetsLoading || (vectorDbEnabled && isCCPairsLoading)}
+    >
+      <SettingsLayouts.Header
+        icon={route.icon}
+        title={t("sets.edit.header.title")}
+        divider
+        cancel
+      />
+      <SettingsLayouts.Body>
+        <Main documentSetId={documentSetId} />
+      </SettingsLayouts.Body>
+    </SettingsLayouts.Root>
   );
 }

@@ -1,5 +1,6 @@
 import { cookies } from "next/headers";
 import { HOST_URL, INTERNAL_URL } from "./constants";
+import { processCookies } from "@/lib/users/svcSS";
 
 export function buildClientUrl(path: string) {
   if (path.startsWith("/")) {
@@ -22,7 +23,6 @@ export class UrlBuilder {
     try {
       this.url = new URL(baseUrl);
     } catch {
-      // Handle relative URLs by prepending a base
       this.url = new URL(baseUrl, "http://placeholder.com");
     }
   }
@@ -40,7 +40,6 @@ export class UrlBuilder {
   }
 
   toString(): string {
-    // Extract just the path and query parts for relative URLs
     if (this.url.origin === "http://placeholder.com") {
       return `${this.url.pathname}${this.url.search}`;
     }
@@ -57,15 +56,17 @@ export class UrlBuilder {
 }
 
 export async function fetchSS(url: string, options?: RequestInit) {
-  const init = options || {
+  const cookieString = processCookies(await cookies());
+
+  const init: RequestInit = {
     credentials: "include",
     cache: "no-store",
+    ...options,
     headers: {
-      cookie: (await cookies())
-        .getAll()
-        .map((cookie) => `${cookie.name}=${cookie.value}`)
-        .join("; "),
+      ...options?.headers,
+      cookie: cookieString,
     },
   };
+
   return fetch(buildUrl(url), init);
 }

@@ -1,4 +1,9 @@
-import Separator from "@/refresh-components/Separator";
+"use client";
+
+import { NavLink } from "@opal/navigation";
+import { Section } from "@opal/layouts";
+import { IconLoader } from "@opal/loaders";
+import { useLocale, useTranslations } from "next-intl";
 import {
   Table,
   TableHead,
@@ -7,66 +12,65 @@ import {
   TableCell,
   TableHeader,
 } from "@/components/ui/table";
-import Text from "@/components/ui/text";
-
-import { FiDownload } from "react-icons/fi";
-import InputSelect from "@/refresh-components/inputs/InputSelect";
-import { ThreeDotsLoader } from "@/components/Loading";
-import { ChatSessionMinimal } from "../usage/types";
+import { InputSingleSelect } from "@opal/components";
+import { ChatSessionMinimal } from "@/app/ee/admin/performance/usage/types";
 import { timestampToReadableDate } from "@/lib/dateUtils";
-import { FiFrown, FiMinus, FiSmile, FiMeh } from "react-icons/fi";
-import { Dispatch, SetStateAction, useCallback, useState } from "react";
+import { Dispatch, SetStateAction, useState } from "react";
 import { Feedback, TaskStatus } from "@/lib/types";
-import {
-  DateRange,
-  AdminDateRangeSelector,
-} from "../../../../../components/dateRangeSelectors/AdminDateRangeSelector";
+import { DateRange } from "@opal/components";
 import { PageSelector } from "@/components/PageSelector";
-import Link from "next/link";
-import { FeedbackBadge } from "./FeedbackBadge";
-import KickoffCSVExport from "./KickoffCSVExport";
+import { FeedbackBadge } from "@/app/ee/admin/performance/query-history/FeedbackBadge";
+import KickoffCSVExport from "@/app/ee/admin/performance/query-history/KickoffCSVExport";
 import CardSection from "@/components/admin/CardSection";
 import usePaginatedFetch from "@/hooks/usePaginatedFetch";
 import { ErrorCallout } from "@/components/ErrorCallout";
 import { errorHandlingFetcher } from "@/lib/fetcher";
 import useSWR from "swr";
-import { TaskQueueState } from "./types";
-import { withRequestId } from "./utils";
+import { TaskQueueState } from "@/app/ee/admin/performance/query-history/types";
+import { withRequestId } from "@/app/ee/admin/performance/query-history/utils";
 import {
   DOWNLOAD_QUERY_HISTORY_URL,
   LIST_QUERY_HISTORY_URL,
   NUM_IN_PAGE,
   ITEMS_PER_PAGE,
   PAGES_PER_BATCH,
-  PREVIOUS_CSV_TASK_BUTTON_NAME,
-} from "./constants";
-import { humanReadableFormatWithTime } from "@/lib/time";
-import { Modal } from "@/components/Modal";
-import Button from "@/refresh-components/buttons/Button";
+} from "@/app/ee/admin/performance/query-history/constants";
+import {
+  humanReadableFormatShort,
+  humanReadableFormatWithTime,
+} from "@opal/time";
+import { Modal, useCreateModal } from "@opal/components";
+import { Button, Divider, Text } from "@opal/components";
 import { Badge } from "@/components/ui/badge";
-import SvgMinusCircle from "@/icons/minus-circle";
-import SvgThumbsDown from "@/icons/thumbs-down";
-import SvgThumbsUp from "@/icons/thumbs-up";
+import {
+  SvgDownloadCloud,
+  SvgFileText,
+  SvgMinus,
+  SvgMinusCircle,
+  SvgThumbsDown,
+  SvgThumbsUp,
+} from "@opal/icons";
 
 function QueryHistoryTableRow({
   chatSessionMinimal,
 }: {
   chatSessionMinimal: ChatSessionMinimal;
 }) {
+  const t = useTranslations("admin.queryHistory");
   return (
     <TableRow
       key={chatSessionMinimal.id}
       className="hover:bg-accent-background cursor-pointer relative select-none"
     >
-      <TableCell>
-        <Text className="whitespace-normal line-clamp-5">
+      <TableCell className="max-w-xs">
+        <Text color="text-05" maxLines={5}>
           {chatSessionMinimal.first_user_message ||
             chatSessionMinimal.name ||
             "-"}
         </Text>
       </TableCell>
       <TableCell>
-        <Text className="whitespace-normal line-clamp-5">
+        <Text color="text-05" maxLines={5}>
           {chatSessionMinimal.first_ai_message || "-"}
         </Text>
       </TableCell>
@@ -74,16 +78,18 @@ function QueryHistoryTableRow({
         <FeedbackBadge feedback={chatSessionMinimal.feedback_type} />
       </TableCell>
       <TableCell>{chatSessionMinimal.user_email || "-"}</TableCell>
-      <TableCell>{chatSessionMinimal.assistant_name || "Unknown"}</TableCell>
+      <TableCell>
+        {chatSessionMinimal.assistant_name || t("assistant.unknown.label")}
+      </TableCell>
       <TableCell>
         {timestampToReadableDate(chatSessionMinimal.time_created)}
       </TableCell>
       {/* Wrapping in <td> to avoid console warnings */}
       <td className="w-0 p-0">
-        <Link
-          href={`/admin/performance/query-history/${chatSessionMinimal.id}`}
-          className="absolute w-full h-full left-0"
-        ></Link>
+        <NavLink
+          href={`/ee/admin/performance/query-history/${chatSessionMinimal.id}`}
+          className="absolute w-full h-full start-0 top-0"
+        ></NavLink>
       </td>
     </TableRow>
   );
@@ -96,50 +102,56 @@ function SelectFeedbackType({
   value: Feedback | "all";
   onValueChange: (value: Feedback | "all") => void;
 }) {
+  const t = useTranslations("admin.queryHistory");
+  const tInputSelect = useTranslations("common.inputSelect");
   return (
-    <div>
-      <Text className="my-auto mr-2 font-medium mb-1">Feedback Type</Text>
-      <div className="max-w-sm space-y-6">
-        <InputSelect
-          value={value}
-          onValueChange={onValueChange as (value: string) => void}
-        >
-          <InputSelect.Trigger />
-
-          <InputSelect.Content>
-            <InputSelect.Item value="all" icon={SvgMinusCircle}>
-              Any
-            </InputSelect.Item>
-            <InputSelect.Item value="like" icon={SvgThumbsUp}>
-              Like
-            </InputSelect.Item>
-            <InputSelect.Item value="dislike" icon={SvgThumbsDown}>
-              Dislike
-            </InputSelect.Item>
-            <InputSelect.Item value="mixed" icon={FiMeh}>
-              Mixed
-            </InputSelect.Item>
-          </InputSelect.Content>
-        </InputSelect>
-      </div>
-    </div>
+    <Section alignItems="start" gap={1}>
+      <Text as="p" color="text-05">
+        {t("filters.feedbackType.label")}
+      </Text>
+      <InputSingleSelect
+        readingAid
+        value={value}
+        onValueChange={onValueChange as (value: string) => void}
+        defaultOption="all"
+        placeholder={tInputSelect("placeholder.fallback")}
+        options={[
+          { value: "all", title: t("filters.any.label"), icon: SvgMinusCircle },
+          { value: "like", title: t("feedback.like.label"), icon: SvgThumbsUp },
+          {
+            value: "dislike",
+            title: t("feedback.dislike.label"),
+            icon: SvgThumbsDown,
+          },
+          { value: "mixed", title: t("feedback.mixed.label"), icon: SvgMinus },
+        ]}
+      />
+    </Section>
   );
 }
 
 function ExportBadge({ status }: { status: TaskStatus }) {
-  if (status === "SUCCESS") return <Badge variant="success">Success</Badge>;
+  const t = useTranslations("admin.queryHistory");
+  if (status === "SUCCESS")
+    return <Badge variant="success">{t("exportStatus.success.label")}</Badge>;
   else if (status === "FAILURE")
-    return <Badge variant="destructive">Failure</Badge>;
+    return (
+      <Badge variant="destructive">{t("exportStatus.failure.label")}</Badge>
+    );
   else if (status === "PENDING" || status === "STARTED")
-    return <Badge variant="in_progress">Pending</Badge>;
+    return (
+      <Badge variant="in_progress">{t("exportStatus.pending.label")}</Badge>
+    );
   else return <></>;
 }
 
 function PreviousQueryHistoryExportsModal({
-  setShowModal,
+  onClose,
 }: {
-  setShowModal: Dispatch<SetStateAction<boolean>>;
+  onClose: () => void;
 }) {
+  const t = useTranslations("admin.queryHistory");
+  const locale = useLocale();
   const { data: queryHistoryTasks } = useSWR<TaskQueueState[]>(
     LIST_QUERY_HISTORY_URL,
     errorHandlingFetcher,
@@ -156,7 +168,6 @@ function PreviousQueryHistoryExportsModal({
     startTime: queryHistory.start_time,
   }));
 
-  // sort based off of "most-recently-exported" CSV file.
   tasks.sort((task_a, task_b) => {
     if (task_a.startTime < task_b.startTime) return 1;
     else if (task_a.startTime > task_b.startTime) return -1;
@@ -171,78 +182,101 @@ function PreviousQueryHistoryExportsModal({
   );
 
   return (
-    <Modal
-      title="Previous Query History Exports"
-      onOutsideClick={() => setShowModal(false)}
-      className="overflow-y-scroll h-1/2"
-    >
-      <div className="flex flex-col h-full w-full py-4">
-        <div className="flex flex-1">
+    <Modal open onOpenChange={onClose}>
+      <Modal.Content width="full" height="full">
+        <Modal.Header
+          icon={SvgFileText}
+          title={t("exportsModal.header.title")}
+          onClose={onClose}
+        />
+        <Modal.Body>
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Generated At</TableHead>
-                <TableHead>Start Range</TableHead>
-                <TableHead>End Range</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead>Download</TableHead>
+                <TableHead>{t("exportsModal.generatedAt.header")}</TableHead>
+                <TableHead>{t("exportsModal.startRange.header")}</TableHead>
+                <TableHead>{t("exportsModal.endRange.header")}</TableHead>
+                <TableHead>{t("exportsModal.status.header")}</TableHead>
+                <TableHead>{t("exportsModal.download.header")}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {paginatedTasks.map((task, index) => (
                 <TableRow key={index}>
                   <TableCell>
-                    {humanReadableFormatWithTime(task.startTime)}
+                    {humanReadableFormatWithTime(task.startTime, locale)}
                   </TableCell>
-                  <TableCell>{task.start.toDateString()}</TableCell>
-                  <TableCell>{task.end.toDateString()}</TableCell>
+                  <TableCell>
+                    {humanReadableFormatShort(task.start, locale)}
+                  </TableCell>
+                  <TableCell>
+                    {humanReadableFormatShort(task.end, locale)}
+                  </TableCell>
                   <TableCell>
                     <ExportBadge status={task.status} />
                   </TableCell>
                   <TableCell>
-                    {task.status === "SUCCESS" ? (
-                      <Link
-                        className="flex justify-center"
-                        href={withRequestId(
-                          DOWNLOAD_QUERY_HISTORY_URL,
-                          task.taskId
-                        )}
-                      >
-                        <FiDownload color="primary" />
-                      </Link>
-                    ) : (
-                      <FiDownload color="primary" className="opacity-20" />
-                    )}
+                    <Button
+                      variant="default"
+                      prominence="tertiary"
+                      icon={SvgDownloadCloud}
+                      size="sm"
+                      disabled={task.status !== "SUCCESS"}
+                      tooltip={
+                        task.status !== "SUCCESS"
+                          ? t("exportsModal.notReady.tooltip")
+                          : undefined
+                      }
+                      href={
+                        task.status === "SUCCESS"
+                          ? withRequestId(
+                              DOWNLOAD_QUERY_HISTORY_URL,
+                              task.taskId
+                            )
+                          : undefined
+                      }
+                    />
                   </TableCell>
                 </TableRow>
               ))}
             </TableBody>
           </Table>
-        </div>
 
-        <div className="flex mt-3">
-          <div className="mx-auto">
+          <Section>
             <PageSelector
               currentPage={taskPage}
               totalPages={totalTaskPages}
               onPageChange={setTaskPage}
             />
-          </div>
-        </div>
-      </div>
+          </Section>
+        </Modal.Body>
+      </Modal.Content>
     </Modal>
   );
 }
 
-export function QueryHistoryTable() {
-  const [dateRange, setDateRange] = useState<DateRange>(undefined);
-  const [filters, setFilters] = useState<{
-    feedback_type?: Feedback | "all";
-    start_time?: string;
-    end_time?: string;
-  }>({});
+export type QueryHistoryFilters = Record<
+  string,
+  string | number | boolean | string[] | Date
+> & {
+  feedback_type?: Feedback | "all";
+  start_time?: string;
+  end_time?: string;
+};
 
-  const [showModal, setShowModal] = useState(false);
+interface QueryHistoryTableProps {
+  dateRange: DateRange;
+  filters: QueryHistoryFilters;
+  setFilters: Dispatch<SetStateAction<QueryHistoryFilters>>;
+}
+
+export function QueryHistoryTable({
+  dateRange,
+  filters,
+  setFilters,
+}: QueryHistoryTableProps) {
+  const t = useTranslations("admin.queryHistory");
+  const exportsModal = useCreateModal();
 
   const {
     currentPageData: chatSessionData,
@@ -258,29 +292,10 @@ export function QueryHistoryTable() {
     filter: filters,
   });
 
-  const onTimeRangeChange = useCallback((value: DateRange) => {
-    setDateRange(value);
-
-    if (value?.from && value?.to) {
-      setFilters((prev) => ({
-        ...prev,
-        start_time: value.from.toISOString(),
-        end_time: value.to.toISOString(),
-      }));
-    } else {
-      setFilters((prev) => {
-        const newFilters = { ...prev };
-        delete newFilters.start_time;
-        delete newFilters.end_time;
-        return newFilters;
-      });
-    }
-  }, []);
-
   if (error) {
     return (
       <ErrorCallout
-        errorTitle="Error fetching query history"
+        errorTitle={t("table.fetchError.title")}
         errorMsg={error?.message}
       />
     );
@@ -305,67 +320,69 @@ export function QueryHistoryTable() {
                 });
               }}
             />
-
-            <AdminDateRangeSelector
-              value={dateRange}
-              onValueChange={onTimeRangeChange}
-            />
           </div>
           <div className="flex flex-row w-full items-center gap-x-2">
             <KickoffCSVExport dateRange={dateRange} />
-            <Button secondary onClick={() => setShowModal(true)}>
-              {PREVIOUS_CSV_TASK_BUTTON_NAME}
+            <Button
+              prominence="secondary"
+              onClick={() => exportsModal.toggle(true)}
+            >
+              {t("previousExports.label")}
             </Button>
           </div>
         </div>
-        <Separator />
-        <Table className="mt-5">
-          <TableHeader>
-            <TableRow>
-              <TableHead>First User Message</TableHead>
-              <TableHead>First AI Response</TableHead>
-              <TableHead>Feedback</TableHead>
-              <TableHead>User</TableHead>
-              <TableHead>Persona</TableHead>
-              <TableHead>Date</TableHead>
-            </TableRow>
-          </TableHeader>
-          {isLoading ? (
-            <TableBody>
+        <Divider />
+        <Section>
+          <Table className="mt-5">
+            <TableHeader>
               <TableRow>
-                <TableCell colSpan={6} className="text-center">
-                  <ThreeDotsLoader />
-                </TableCell>
+                <TableHead>{t("table.firstUserMessage.header")}</TableHead>
+                <TableHead>{t("table.firstAiResponse.header")}</TableHead>
+                <TableHead>{t("table.feedback.header")}</TableHead>
+                <TableHead>{t("table.user.header")}</TableHead>
+                <TableHead>{t("table.persona.header")}</TableHead>
+                <TableHead>{t("table.date.header")}</TableHead>
               </TableRow>
-            </TableBody>
-          ) : (
-            <TableBody>
-              {chatSessionData?.map((chatSessionMinimal) => (
-                <QueryHistoryTableRow
-                  key={chatSessionMinimal.id}
-                  chatSessionMinimal={chatSessionMinimal}
-                />
-              ))}
-            </TableBody>
-          )}
-        </Table>
+            </TableHeader>
+            {isLoading ? (
+              <TableBody>
+                <TableRow>
+                  <TableCell colSpan={6} className="text-center">
+                    <div className="flex justify-center">
+                      <IconLoader className="h-6 w-6" />
+                    </div>
+                  </TableCell>
+                </TableRow>
+              </TableBody>
+            ) : (
+              <TableBody>
+                {chatSessionData?.map((chatSessionMinimal) => (
+                  <QueryHistoryTableRow
+                    key={chatSessionMinimal.id}
+                    chatSessionMinimal={chatSessionMinimal}
+                  />
+                ))}
+              </TableBody>
+            )}
+          </Table>
 
-        {chatSessionData && (
-          <div className="mt-3 flex">
-            <div className="mx-auto">
+          {chatSessionData && (
+            <Section>
               <PageSelector
                 totalPages={totalPages}
                 currentPage={currentPage}
                 onPageChange={goToPage}
               />
-            </div>
-          </div>
-        )}
+            </Section>
+          )}
+        </Section>
       </CardSection>
 
-      {showModal && (
-        <PreviousQueryHistoryExportsModal setShowModal={setShowModal} />
-      )}
+      <exportsModal.Provider>
+        <PreviousQueryHistoryExportsModal
+          onClose={() => exportsModal.toggle(false)}
+        />
+      </exportsModal.Provider>
     </>
   );
 }

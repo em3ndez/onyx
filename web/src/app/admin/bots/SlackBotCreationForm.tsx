@@ -1,15 +1,14 @@
 "use client";
 
 import CardSection from "@/components/admin/CardSection";
-import { usePopup } from "@/components/admin/connectors/Popup";
-import { useRouter } from "next/navigation";
+import { useTranslations } from "next-intl";
 import { useState } from "react";
 import { SlackTokensForm } from "./SlackTokensForm";
-import { SourceIcon } from "@/components/SourceIcon";
-import { AdminPageTitle } from "@/components/admin/Title";
-import { ValidSources } from "@/lib/types";
+import { SettingsLayouts } from "@opal/layouts";
+import { SvgSlack } from "@opal/logos";
 
-export const NewSlackBotForm = () => {
+export function NewSlackBotForm() {
+  const t = useTranslations("admin.slackBots");
   const [formValues] = useState({
     name: "",
     enabled: true,
@@ -17,26 +16,22 @@ export const NewSlackBotForm = () => {
     app_token: "",
     user_token: "",
   });
-  const { popup, setPopup } = usePopup();
-  const router = useRouter();
 
   return (
-    <div>
-      <AdminPageTitle
-        icon={<SourceIcon iconSize={36} sourceType={ValidSources.Slack} />}
-        title="New Slack Bot"
+    <SettingsLayouts.Root>
+      <SettingsLayouts.Header
+        icon={SvgSlack}
+        title={t("newBot.header.title")}
+        divider
+        cancel
       />
-      <CardSection>
-        {popup}
-        <div className="p-4">
-          <SlackTokensForm
-            isUpdate={false}
-            initialValues={formValues}
-            setPopup={setPopup}
-            router={router}
-          />
-        </div>
-      </CardSection>
-    </div>
+      <SettingsLayouts.Body>
+        <CardSection>
+          <div className="p-4">
+            <SlackTokensForm isUpdate={false} initialValues={formValues} />
+          </div>
+        </CardSection>
+      </SettingsLayouts.Body>
+    </SettingsLayouts.Root>
   );
-};
+}

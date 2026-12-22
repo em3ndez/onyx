@@ -1,30 +1,45 @@
 import json
 from collections.abc import Iterator
-from datetime import datetime
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import List
 
 import requests
-from retry import retry
 
-from onyx.configs.app_configs import INDEX_BATCH_SIZE
+from onyx.configs.app_configs import INDEX_BATCH_SIZE, REQUEST_TIMEOUT_SECONDS
 from onyx.configs.constants import DocumentSource
 from onyx.connectors.cross_connector_utils.rate_limit_wrapper import (
-    rl_requests,
+    wrap_request_to_handle_ratelimiting,
 )
-from onyx.connectors.interfaces import GenerateDocumentsOutput
-from onyx.connectors.interfaces import LoadConnector
-from onyx.connectors.interfaces import PollConnector
-from onyx.connectors.interfaces import SecondsSinceUnixEpoch
-from onyx.connectors.models import ConnectorMissingCredentialError
-from onyx.connectors.models import Document
-from onyx.connectors.models import TextSection
+from onyx.connectors.interfaces import (
+    GenerateDocumentsOutput,
+    LoadConnector,
+    PollConnector,
+    SecondsSinceUnixEpoch,
+)
+from onyx.connectors.models import (
+    ConnectorMissingCredentialError,
+    Document,
+    HierarchyNode,
+    TextSection,
+)
+from onyx.connectors.outbound_http import connector_http_session
 from onyx.file_processing.html_utils import parse_html_page_basic
 from onyx.utils.logger import setup_logger
+from onyx.utils.retry_wrapper import retry_builder
 
 logger = setup_logger()
 
 _FRESHDESK_ID_PREFIX = "FRESHDESK_"
+
+# Freshdesk's /api/v2/tickets endpoint hard-caps pagination at 300 pages and
+# returns 400 for page >= 301. To get past this on accounts with more than
+# (per_page * 300) matching tickets, we roll the ``updated_since`` window
+# forward to the last ticket's ``updated_at`` and restart from page 1.
+# Source: https://developers.freshdesk.com/api/#list_all_tickets
+_FRESHDESK_MAX_PAGE = 300
+# 100 is the per_page maximum allowed by the API; using it minimizes the
+# number of pages and the number of window rolls.
+_FRESHDESK_PER_PAGE = 100
 
 
 _TICKET_FIELDS_TO_INCLUDE = {
@@ -71,11 +86,27 @@ _STATUS_NUMBER_TYPE_MAP: dict[int, str] = {
 
 
 # TODO: unify this with other generic rate limited requests with retries (e.g. Axero, Notion?)
-@retry(tries=3, delay=1, backoff=2)
+@retry_builder(tries=3, delay=1, backoff=2)
 def _rate_limited_freshdesk_get(
-    url: str, auth: tuple, params: dict
+    session: requests.Session, url: str, auth: tuple, params: dict
 ) -> requests.Response:
-    return rl_requests.get(url, auth=auth, params=params)
+    return wrap_request_to_handle_ratelimiting(session.get)(
+        url, auth=auth, params=params, timeout=REQUEST_TIMEOUT_SECONDS
+    )
+
+
+def _parse_freshdesk_datetime(raw: str | None) -> datetime | None:
+    """Freshdesk timestamps are ISO-8601 with a trailing 'Z'.
+
+    The API documents that fields like ``due_by``/``fr_due_by`` may be returned
+    as ``null`` — see https://developers.freshdesk.com/api/. This is also
+    significantly more frequent on accounts created after 25 Aug 2025, where
+    the new SLA engine recalculates ``due_by`` for a few seconds after every
+    ticket update.
+    """
+    if not raw:
+        return None
+    return datetime.fromisoformat(raw)
 
 
 def _create_metadata_from_ticket(ticket: dict) -> dict:
@@ -84,7 +115,6 @@ def _create_metadata_from_ticket(ticket: dict) -> dict:
     email_data: set[str] = set()
 
     for key, value in ticket.items():
-        # Skip fields that aren't useful for embedding
         if key not in _TICKET_FIELDS_TO_INCLUDE:
             continue
 
@@ -92,7 +122,6 @@ def _create_metadata_from_ticket(ticket: dict) -> dict:
         if not value or value == "[]":
             continue
 
-        # Convert strings or lists to strings
         stringified_value: str | list[str]
         if isinstance(value, list):
             stringified_value = [str(item) for item in value]
@@ -110,32 +139,29 @@ def _create_metadata_from_ticket(ticket: dict) -> dict:
     if email_data:
         metadata["emails"] = list(email_data)
 
-    # Convert source numbers to human-parsable string
     if source_number := ticket.get("source"):
         metadata["source"] = _SOURCE_NUMBER_TYPE_MAP.get(
             source_number, "Unknown Source Type"
         )
 
-    # Convert priority numbers to human-parsable string
     if priority_number := ticket.get("priority"):
         metadata["priority"] = _PRIORITY_NUMBER_TYPE_MAP.get(
             priority_number, "Unknown Priority"
         )
 
-    # Convert status to human-parsable string
     if status_number := ticket.get("status"):
         metadata["status"] = _STATUS_NUMBER_TYPE_MAP.get(
             status_number, "Unknown Status"
         )
 
-    due_by = datetime.fromisoformat(ticket["due_by"].replace("Z", "+00:00"))
-    metadata["overdue"] = str(datetime.now(timezone.utc) > due_by)
+    due_by = _parse_freshdesk_datetime(ticket.get("due_by"))
+    if due_by is not None:
+        metadata["overdue"] = str(datetime.now(timezone.utc) > due_by)
 
     return metadata
 
 
 def _create_doc_from_ticket(ticket: dict, domain: str) -> Document:
-    # Use the ticket description as the text
     text = f"Ticket description: {parse_html_page_basic(ticket.get('description_text', ''))}"
     metadata = _create_metadata_from_ticket(ticket)
 
@@ -153,9 +179,8 @@ def _create_doc_from_ticket(ticket: dict, domain: str) -> Document:
         source=DocumentSource.FRESHDESK,
         semantic_identifier=ticket["subject"],
         metadata=metadata,
-        doc_updated_at=datetime.fromisoformat(
-            ticket["updated_at"].replace("Z", "+00:00")
-        ),
+        doc_updated_at=_parse_freshdesk_datetime(ticket.get("updated_at")),
+        doc_created_at=_parse_freshdesk_datetime(ticket.get("created_at")),
     )
 
 
@@ -176,14 +201,12 @@ class FreshdeskConnector(PollConnector, LoadConnector):
         # Clean and normalize the domain URL
         domain = str(domain).strip().lower()
 
-        # Remove any trailing slashes
         domain = domain.rstrip("/")
 
         # Remove protocol if present
         if domain.startswith(("http://", "https://")):
             domain = domain.replace("http://", "").replace("https://", "")
 
-        # Remove .freshdesk.com suffix and any API paths if present
         if ".freshdesk.com" in domain:
             domain = domain.split(".freshdesk.com")[0]
 
@@ -192,9 +215,12 @@ class FreshdeskConnector(PollConnector, LoadConnector):
 
         self.api_key = str(api_key)
         self.domain = domain
+        self._session = connector_http_session()
 
     def _fetch_tickets(
-        self, start: datetime | None = None, end: datetime | None = None
+        self,
+        start: datetime | None = None,
+        end: datetime | None = None,  # noqa: ARG002
     ) -> Iterator[List[dict]]:
         """
         'end' is not currently used, so we may double fetch tickets created after the indexing
@@ -209,18 +235,23 @@ class FreshdeskConnector(PollConnector, LoadConnector):
             raise ConnectorMissingCredentialError("freshdesk")
 
         base_url = f"https://{self.domain}.freshdesk.com/api/v2/tickets"
+        # Sort by updated_at ascending so the last ticket on each page has the
+        # largest updated_at — required to roll the updated_since window
+        # forward when we hit the 300-page cap.
         params: dict[str, int | str] = {
             "include": "description",
-            "per_page": 50,
+            "per_page": _FRESHDESK_PER_PAGE,
             "page": 1,
+            "order_by": "updated_at",
+            "order_type": "asc",
         }
 
         if start:
             params["updated_since"] = start.isoformat()
 
         while True:
-            # Freshdesk API uses API key as the username and any value as the password.
             response = _rate_limited_freshdesk_get(
+                self._session,
                 base_url,
                 auth=(self.api_key, "CanYouBelieveFreshdeskDoesThis"),
                 params=params,
@@ -232,7 +263,9 @@ class FreshdeskConnector(PollConnector, LoadConnector):
 
             tickets = json.loads(response.content)
             logger.info(
-                f"Fetched {len(tickets)} tickets from Freshdesk API (Page {params['page']})"
+                "Fetched %s tickets from Freshdesk API (Page %s)",
+                len(tickets),
+                params["page"],
             )
 
             yield tickets
@@ -240,12 +273,42 @@ class FreshdeskConnector(PollConnector, LoadConnector):
             if len(tickets) < int(params["per_page"]):
                 break
 
+            if int(params["page"]) >= _FRESHDESK_MAX_PAGE:
+                # Hit Freshdesk's hard pagination cap. Advance the
+                # updated_since window to the last ticket's updated_at and
+                # restart from page 1. updated_since is inclusive, so any
+                # tickets sharing that exact timestamp will be re-yielded;
+                # downstream document upsert dedups by id.
+                # technically this breaks if 30,000 tickets have the same
+                # updated_at, but I think we'll accept that risk.
+                last_updated_at = tickets[-1].get("updated_at")
+                if not last_updated_at:
+                    logger.warning(
+                        "Freshdesk ticket missing updated_at at page cap; "
+                        "stopping pagination to avoid infinite loop."
+                    )
+                    break
+                logger.info(
+                    "Reached Freshdesk %s-page cap; rolling updated_since "
+                    "window forward to %s and restarting pagination.",
+                    _FRESHDESK_MAX_PAGE,
+                    last_updated_at,
+                )
+                if last_updated_at == params.get("updated_since"):
+                    raise RuntimeError(
+                        "Last updated_at is the same as the updated_since window; "
+                        "stopping pagination to avoid infinite loop."
+                    )
+                params["updated_since"] = last_updated_at
+                params["page"] = 1
+                continue
+
             params["page"] = int(params["page"]) + 1
 
     def _process_tickets(
         self, start: datetime | None = None, end: datetime | None = None
     ) -> GenerateDocumentsOutput:
-        doc_batch: List[Document] = []
+        doc_batch: List[Document | HierarchyNode] = []
 
         for ticket_batch in self._fetch_tickets(start, end):
             for ticket in ticket_batch:

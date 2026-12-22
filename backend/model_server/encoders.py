@@ -1,25 +1,21 @@
 import asyncio
+import threading
 import time
-from typing import Any
-from typing import Optional
-from typing import TYPE_CHECKING
+from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter
-from fastapi import HTTPException
-from fastapi import Request
+from fastapi import APIRouter, HTTPException, Request
 
+from model_server.embedding_model_loader import load_embedding_model
 from model_server.utils import simple_log_function_time
 from onyx.utils.logger import setup_logger
-from shared_configs.configs import INDEXING_ONLY
+from shared_configs.embedding_models import get_local_model_spec
 from shared_configs.enums import EmbedTextType
-from shared_configs.model_server_models import Embedding
-from shared_configs.model_server_models import EmbedRequest
-from shared_configs.model_server_models import EmbedResponse
-from shared_configs.model_server_models import RerankRequest
-from shared_configs.model_server_models import RerankResponse
+from shared_configs.model_server_models import Embedding, EmbedRequest, EmbedResponse
 
 if TYPE_CHECKING:
-    from sentence_transformers import CrossEncoder, SentenceTransformer
+    from sentence_transformers import SentenceTransformer
 
 logger = setup_logger()
 
@@ -27,11 +23,66 @@ router = APIRouter(prefix="/encoder")
 
 
 _GLOBAL_MODELS_DICT: dict[str, "SentenceTransformer"] = {}
-_RERANK_MODEL: Optional["CrossEncoder"] = None
+# The longest sequence that each model's RoPE caches are pre-warmed to.
+_ROPE_PREWARMED_TO: dict[str, int] = {}
 
-# If we are not only indexing, dont want retry very long
-_RETRY_DELAY = 10 if INDEXING_ONLY else 0.1
-_RETRY_TRIES = 10 if INDEXING_ONLY else 2
+# One lock per model, so a model loads once even if requests race.
+_MODEL_LOCKS: dict[str, threading.Lock] = {}
+_MODEL_LOCKS_GUARD = threading.Lock()
+
+# Loads (downloads included) run here, off the event loop. Requests for the same
+# model and context length share one job, so requests that wait on a download
+# hold no threads.
+# Two workers: at most PRESENT + FUTURE weights load at once, which caps memory.
+_MODEL_LOAD_EXECUTOR = ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="embedding-model-load"
+)
+_PENDING_MODEL_JOBS: dict[tuple[str, int], Future["SentenceTransformer"]] = {}
+_PENDING_MODEL_JOBS_GUARD = threading.Lock()
+
+# Registry models get room for the query/passage prefix, which the chunker does
+# not count, so the prefix does not cut off the end of a full chunk.
+REGISTRY_MODEL_PREFIX_HEADROOM_TOKENS = 32
+
+
+def _model_lock(model_name: str) -> threading.Lock:
+    with _MODEL_LOCKS_GUARD:
+        lock = _MODEL_LOCKS.get(model_name)
+        if lock is None:
+            lock = threading.Lock()
+            _MODEL_LOCKS[model_name] = lock
+        return lock
+
+
+def _target_max_seq_length(model_name: str, max_context_length: int) -> int:
+    if get_local_model_spec(model_name) is not None:
+        return max_context_length + REGISTRY_MODEL_PREFIX_HEADROOM_TOKENS
+    return max_context_length
+
+
+def _prewarm_rope(
+    model_name: str, st_model: "SentenceTransformer", target_len: int
+) -> None:
+    """
+    Build RoPE cos/sin caches once on the final device/dtype so later forwards only read.
+    Works by calling the underlying HF model directly with dummy IDs/attention.
+    """
+    try:
+        # ensure > max seq after tokenization
+        # Ideally we would use the saved tokenizer, but whatever it's ok
+        # we'll make an assumption about tokenization here
+        long_text = "x " * (target_len * 2)
+        _ = st_model.encode(
+            [long_text],
+            batch_size=1,
+            convert_to_tensor=True,
+            show_progress_bar=False,
+            normalize_embeddings=False,
+        )
+        _ROPE_PREWARMED_TO[model_name] = target_len
+        logger.info("RoPE pre-warm successful")
+    except Exception as e:
+        logger.warning("RoPE pre-warm skipped/failed: %s", e)
 
 
 def get_embedding_model(
@@ -39,65 +90,64 @@ def get_embedding_model(
     max_context_length: int,
 ) -> "SentenceTransformer":
     """
-    Loads or returns a cached SentenceTransformer, sets max_seq_length, pins device,
-    pre-warms rotary caches once, and wraps encode() with a lock to avoid cache races.
+    Loads or returns a cached SentenceTransformer, sets max_seq_length and
+    pre-warms rotary caches.
+
+    Blocking: a first load can download gigabytes. Async code must use
+    `_get_embedding_model_off_loop`.
     """
-    from sentence_transformers import SentenceTransformer  # type: ignore
+    max_seq_length = _target_max_seq_length(model_name, max_context_length)
 
-    def _prewarm_rope(st_model: "SentenceTransformer", target_len: int) -> None:
-        """
-        Build RoPE cos/sin caches once on the final device/dtype so later forwards only read.
-        Works by calling the underlying HF model directly with dummy IDs/attention.
-        """
-        try:
-            # ensure > max seq after tokenization
-            # Ideally we would use the saved tokenizer, but whatever it's ok
-            # we'll make an assumption about tokenization here
-            long_text = "x " * (target_len * 2)
-            _ = st_model.encode(
-                [long_text],
-                batch_size=1,
-                convert_to_tensor=True,
-                show_progress_bar=False,
-                normalize_embeddings=False,
+    with _model_lock(model_name):
+        model = _GLOBAL_MODELS_DICT.get(model_name)
+        if model is None:
+            logger.notice("Loading %s", model_name)
+            # Raises on failure, so a failed or rejected model is never cached.
+            model = load_embedding_model(model_name)
+            model.max_seq_length = max_seq_length
+            _prewarm_rope(model_name, model, max_seq_length)
+            _GLOBAL_MODELS_DICT[model_name] = model
+        elif max_seq_length != model.max_seq_length:
+            model.max_seq_length = max_seq_length
+            # Caches built for a longer sequence also serve a shorter one.
+            if max_seq_length > _ROPE_PREWARMED_TO.get(model_name, 0):
+                _prewarm_rope(model_name, model, max_seq_length)
+
+    return model
+
+
+def _forget_model_job(
+    job_key: tuple[str, int], job: Future["SentenceTransformer"]
+) -> None:
+    with _PENDING_MODEL_JOBS_GUARD:
+        if _PENDING_MODEL_JOBS.get(job_key) is job:
+            del _PENDING_MODEL_JOBS[job_key]
+
+
+async def _get_embedding_model_off_loop(
+    model_name: str, max_context_length: int
+) -> "SentenceTransformer":
+    """`get_embedding_model` without blocking the event loop."""
+    model = _GLOBAL_MODELS_DICT.get(model_name)
+    if model is not None and model.max_seq_length == _target_max_seq_length(
+        model_name, max_context_length
+    ):
+        return model
+
+    job_key = (model_name, max_context_length)
+    with _PENDING_MODEL_JOBS_GUARD:
+        job = _PENDING_MODEL_JOBS.get(job_key)
+        is_new_job = job is None
+        if job is None:
+            job = _MODEL_LOAD_EXECUTOR.submit(
+                get_embedding_model, model_name, max_context_length
             )
-            logger.info("RoPE pre-warm successful")
-        except Exception as e:
-            logger.warning(f"RoPE pre-warm skipped/failed: {e}")
+            _PENDING_MODEL_JOBS[job_key] = job
+    if is_new_job:
+        job.add_done_callback(partial(_forget_model_job, job_key))
 
-    global _GLOBAL_MODELS_DICT
-
-    if model_name not in _GLOBAL_MODELS_DICT:
-        logger.notice(f"Loading {model_name}")
-        model = SentenceTransformer(
-            model_name_or_path=model_name,
-            trust_remote_code=True,
-        )
-        model.max_seq_length = max_context_length
-        _prewarm_rope(model, max_context_length)
-        _GLOBAL_MODELS_DICT[model_name] = model
-    else:
-        model = _GLOBAL_MODELS_DICT[model_name]
-        if max_context_length != model.max_seq_length:
-            model.max_seq_length = max_context_length
-            prev = getattr(model, "_rope_prewarmed_to", 0)
-            if max_context_length > int(prev or 0):
-                _prewarm_rope(model, max_context_length)
-
-    return _GLOBAL_MODELS_DICT[model_name]
-
-
-def get_local_reranking_model(
-    model_name: str,
-) -> "CrossEncoder":
-    global _RERANK_MODEL
-    from sentence_transformers import CrossEncoder  # type: ignore
-
-    if _RERANK_MODEL is None:
-        logger.notice(f"Loading {model_name}")
-        model = CrossEncoder(model_name)
-        _RERANK_MODEL = model
-    return _RERANK_MODEL
+    # A cancelled request must not cancel the job that other requests share.
+    return await asyncio.shield(asyncio.wrap_future(job))
 
 
 ENCODING_RETRIES = 3
@@ -116,7 +166,7 @@ def _concurrent_embedding(
             # the model to fail to encode texts. It's pretty rare and we want to allow
             # concurrent embedding, hence we retry (the specific error is
             # "RuntimeError: Already borrowed" and occurs in the transformers library)
-            logger.warning(f"Error encoding texts, retrying: {e}")
+            logger.warning("Error encoding texts, retrying: %s", e)
             time.sleep(ENCODING_RETRY_DELAY)
     return model.encode(texts, normalize_embeddings=normalize_embeddings)
 
@@ -149,12 +199,15 @@ async def embed_text(
 
     if model_name is not None:
         logger.info(
-            f"Embedding {len(texts)} texts with {total_chars} total characters with local model: {model_name}"
+            "Embedding %s texts with %s total characters with local model: %s",
+            len(texts),
+            total_chars,
+            model_name,
         )
 
         prefixed_texts = [f"{prefix}{text}" for text in texts] if prefix else texts
 
-        local_model = get_embedding_model(
+        local_model = await _get_embedding_model_off_loop(
             model_name=model_name, max_context_length=max_context_length
         )
         # Run CPU-bound embedding in a thread pool
@@ -171,32 +224,25 @@ async def embed_text(
 
         elapsed = time.monotonic() - start
         logger.info(
-            f"Successfully embedded {len(texts)} texts with {total_chars} total characters "
-            f"with local model {model_name} in {elapsed:.2f}"
+            "Successfully embedded %s texts with %s total characters with local model %s in %s",
+            len(texts),
+            total_chars,
+            model_name,
+            format(elapsed, ".2f"),
         )
         logger.info(
-            f"event=embedding_model "
-            f"texts={len(texts)} "
-            f"chars={total_chars} "
-            f"model={model_name} "
-            f"gpu={gpu_type} "
-            f"elapsed={elapsed:.2f}"
+            "event=embedding_model texts=%s chars=%s model=%s gpu=%s elapsed=%s",
+            len(texts),
+            total_chars,
+            model_name,
+            gpu_type,
+            format(elapsed, ".2f"),
         )
     else:
         logger.error("Model name not specified for embedding")
         raise ValueError("Model name must be provided to run embeddings.")
 
     return embeddings
-
-
-@simple_log_function_time()
-async def local_rerank(query: str, docs: list[str], model_name: str) -> list[float]:
-    cross_encoder = get_local_reranking_model(model_name)
-    # Run CPU-bound reranking in a thread pool
-    return await asyncio.get_event_loop().run_in_executor(
-        None,
-        lambda: cross_encoder.predict([(query, doc) for doc in docs]).tolist(),  # type: ignore
-    )
 
 
 @router.post("/bi-encoder-embed")
@@ -249,44 +295,10 @@ async def process_embed_request(
         )
     except Exception as e:
         logger.exception(
-            f"Error during embedding process: provider={embed_request.provider_type} model={embed_request.model_name}"
+            "Error during embedding process: provider=%s model=%s",
+            embed_request.provider_type,
+            embed_request.model_name,
         )
         raise HTTPException(
             status_code=500, detail=f"Error during embedding process: {e}"
-        )
-
-
-@router.post("/cross-encoder-scores")
-async def process_rerank_request(rerank_request: RerankRequest) -> RerankResponse:
-    """Cross encoders can be purely black box from the app perspective"""
-    # Only local models should use this endpoint - API providers should make direct API calls
-    if rerank_request.provider_type is not None:
-        raise ValueError(
-            f"Model server reranking endpoint should only be used for local models. "
-            f"API provider '{rerank_request.provider_type}' should make direct API calls instead."
-        )
-
-    if INDEXING_ONLY:
-        raise RuntimeError("Indexing model server should not call intent endpoint")
-
-    if not rerank_request.documents or not rerank_request.query:
-        raise HTTPException(
-            status_code=400, detail="Missing documents or query for reranking"
-        )
-    if not all(rerank_request.documents):
-        raise ValueError("Empty documents cannot be reranked.")
-
-    try:
-        # At this point, provider_type is None, so handle local reranking
-        sim_scores = await local_rerank(
-            query=rerank_request.query,
-            docs=rerank_request.documents,
-            model_name=rerank_request.model_name,
-        )
-        return RerankResponse(scores=sim_scores)
-
-    except Exception as e:
-        logger.exception(f"Error during reranking process:\n{str(e)}")
-        raise HTTPException(
-            status_code=500, detail="Failed to run Cross-Encoder reranking"
         )

@@ -1,7 +1,6 @@
 import json
 import os
-from datetime import datetime
-from datetime import timezone
+from datetime import datetime, timezone
 
 import pytest
 
@@ -16,8 +15,6 @@ from tests.integration.common_utils.managers.credential import CredentialManager
 from tests.integration.common_utils.managers.file import FileManager
 from tests.integration.common_utils.managers.user import UserManager
 from tests.integration.common_utils.test_models import DATestUser
-from tests.integration.common_utils.vespa import vespa_fixture
-
 
 # This is a placeholder - you'll need to create this zip file with actual test files
 TEST_FILES_BASE = "tests/integration/tests/indexing/file_connector/test_files"
@@ -34,18 +31,15 @@ TEST_METADATA_FILE = f"{TEST_FILES_BASE}/.onyx_metadata.json"
     ],
 )
 def test_zip_metadata_handling(
-    reset: None,
-    vespa_client: vespa_fixture,
+    reset: None,  # noqa: ARG001
     zip_path: str,
     has_metadata: bool,
 ) -> None:
     before = datetime.now(timezone.utc)
-    # Create an admin user
     admin_user: DATestUser = UserManager.create(
-        email="admin@onyx-test.com",
+        email="admin@example.com",
     )
 
-    # Upload the test zip file (simulate this happening from frontend)
     upload_response = FileManager.upload_file_for_connector(
         file_path=zip_path,
         file_name=os.path.basename(zip_path),
@@ -56,19 +50,17 @@ def test_zip_metadata_handling(
     file_paths = upload_response.file_paths
     assert file_paths, "File upload failed - no file paths returned"
     if has_metadata:
-        metadata = upload_response.zip_metadata
-        assert metadata, "Metadata should be present"
+        zip_metadata_file_id = upload_response.zip_metadata_file_id
+        assert zip_metadata_file_id, "Metadata file ID should be present"
     else:
-        metadata = {}
+        zip_metadata_file_id = None
 
-    # Create a dummy credential for the file connector
     credential = CredentialManager.create(
         source=DocumentSource.FILE,
         credential_json={},
         user_performing_action=admin_user,
     )
 
-    # Create the connector
     connector_name = f"FileConnector-{int(datetime.now().timestamp())}"
     connector = ConnectorManager.create(
         name=connector_name,
@@ -77,14 +69,13 @@ def test_zip_metadata_handling(
         connector_specific_config={
             "file_locations": file_paths,
             "file_names": [os.path.basename(file_path) for file_path in file_paths],
-            "zip_metadata": metadata,
+            "zip_metadata_file_id": zip_metadata_file_id,
         },
         access_type=AccessType.PUBLIC,
         groups=[],
         user_performing_action=admin_user,
     )
 
-    # Link the credential to the connector
     cc_pair = CCPairManager.create(
         credential_id=credential.id,
         connector_id=connector.id,
@@ -92,7 +83,6 @@ def test_zip_metadata_handling(
         user_performing_action=admin_user,
     )
 
-    # Run the connector to index the files
     CCPairManager.run_once(
         cc_pair, from_beginning=True, user_performing_action=admin_user
     )
@@ -100,20 +90,17 @@ def test_zip_metadata_handling(
         cc_pair=cc_pair, after=before, user_performing_action=admin_user
     )
 
-    # Get the indexed documents
     with get_session_with_current_tenant() as db_session:
         documents = get_documents_for_cc_pair(db_session, cc_pair.id)
 
-    # Expected metadata from the .onyx_metadata.json file
     with open(TEST_METADATA_FILE, "r") as f:
         expected_metadata = json.load(f)
 
-    # Verify each document has the correct metadata
     for doc in documents:
         filename = doc.semantic_id
         if filename in expected_metadata:
             expected = expected_metadata[filename]
-            assert (
-                doc.semantic_id == expected["display_name"]
-            ), f"Display name mismatch for {filename}"
+            assert doc.semantic_id == expected["display_name"], (
+                f"Display name mismatch for {filename}"
+            )
             assert doc.link == expected["link"], f"Link mismatch for {filename}"

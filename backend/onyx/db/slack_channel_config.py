@@ -2,19 +2,19 @@ from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
-from onyx.configs.chat_configs import MAX_CHUNKS_FED_TO_CHAT
-from onyx.context.search.enums import RecencyBiasSetting
-from onyx.db.constants import DEFAULT_PERSONA_SLACK_CHANNEL_NAME
-from onyx.db.constants import SLACK_BOT_PERSONA_PREFIX
-from onyx.db.models import ChannelConfig
-from onyx.db.models import Persona
-from onyx.db.models import Persona__DocumentSet
-from onyx.db.models import SlackChannelConfig
-from onyx.db.models import User
-from onyx.db.persona import mark_persona_as_deleted
-from onyx.db.persona import upsert_persona
+from onyx.db.constants import (
+    DEFAULT_PERSONA_SLACK_CHANNEL_NAME,
+    SLACK_BOT_PERSONA_PREFIX,
+)
+from onyx.db.models import (
+    ChannelConfig,
+    Persona,
+    Persona__DocumentSet,
+    SlackChannelConfig,
+)
+from onyx.db.persona import mark_persona_as_deleted, upsert_persona
 from onyx.db.tools import get_builtin_tool
 from onyx.tools.tool_implementations.search.search_tool import SearchTool
 from onyx.utils.errors import EERequiredError
@@ -24,7 +24,7 @@ from onyx.utils.variable_functionality import (
 
 
 def _build_persona_name(channel_name: str | None) -> str:
-    return f"{SLACK_BOT_PERSONA_PREFIX}{channel_name if channel_name else DEFAULT_PERSONA_SLACK_CHANNEL_NAME}"
+    return f"{SLACK_BOT_PERSONA_PREFIX}{channel_name or DEFAULT_PERSONA_SLACK_CHANNEL_NAME}"
 
 
 def _cleanup_relationships(db_session: Session, persona_id: int) -> None:
@@ -44,14 +44,11 @@ def create_slack_channel_persona(
     channel_name: str | None,
     document_set_ids: list[int],
     existing_persona_id: int | None = None,
-    num_chunks: float = MAX_CHUNKS_FED_TO_CHAT,
-    enable_auto_filters: bool = False,
 ) -> Persona:
     """NOTE: does not commit changes"""
 
     search_tool = get_builtin_tool(db_session=db_session, tool_type=SearchTool)
 
-    # create/update persona associated with the Slack channel
     persona_name = _build_persona_name(channel_name)
     persona_id_to_update = existing_persona_id
     if persona_id_to_update is None:
@@ -72,17 +69,11 @@ def create_slack_channel_persona(
         system_prompt="",
         task_prompt="",
         datetime_aware=True,
-        num_chunks=num_chunks,
-        llm_relevance_filter=True,
-        llm_filter_extraction=enable_auto_filters,
-        recency_bias=RecencyBiasSetting.AUTO,
         tool_ids=[search_tool.id],
         document_set_ids=document_set_ids,
-        llm_model_provider_override=None,
-        llm_model_version_override=None,
         starter_messages=None,
         is_public=True,
-        is_default_persona=False,
+        is_featured=False,
         db_session=db_session,
         commit=False,
     )
@@ -90,7 +81,10 @@ def create_slack_channel_persona(
     return persona
 
 
-def _no_ee_standard_answer_categories(*args: Any, **kwargs: Any) -> list:
+def _no_ee_standard_answer_categories(
+    *args: Any,  # noqa: ARG001
+    **kwargs: Any,  # noqa: ARG001
+) -> list:
     return []
 
 
@@ -131,7 +125,8 @@ def insert_slack_channel_config(
         existing_default = db_session.scalar(
             select(SlackChannelConfig).where(
                 SlackChannelConfig.slack_bot_id == slack_bot_id,
-                SlackChannelConfig.is_default is True,  # type: ignore
+                SlackChannelConfig.is_default  # ty: ignore[invalid-argument-type]
+                is True,
             )
         )
         if existing_default:
@@ -161,7 +156,7 @@ def update_slack_channel_config(
     channel_config: ChannelConfig,
     standard_answer_category_ids: list[int],
     enable_auto_filters: bool,
-    disabled: bool,
+    disabled: bool,  # noqa: ARG001
 ) -> SlackChannelConfig:
     slack_channel_config = db_session.scalar(
         select(SlackChannelConfig).where(
@@ -191,7 +186,6 @@ def update_slack_channel_config(
             f"Some or all categories with ids {standard_answer_category_ids} do not exist"
         )
 
-    # update the config
     slack_channel_config.persona_id = persona_id
     slack_channel_config.channel_config = channel_config
     slack_channel_config.standard_answer_categories = list(
@@ -207,7 +201,6 @@ def update_slack_channel_config(
 def remove_slack_channel_config(
     db_session: Session,
     slack_channel_config_id: int,
-    user: User | None,
 ) -> None:
     slack_channel_config = db_session.scalar(
         select(SlackChannelConfig).where(
@@ -224,16 +217,15 @@ def remove_slack_channel_config(
         existing_persona = db_session.scalar(
             select(Persona).where(Persona.id == existing_persona_id)
         )
-        # if the existing persona was one created just for use with this Slack channel,
-        # then clean it up
         if existing_persona and existing_persona.name.startswith(
             SLACK_BOT_PERSONA_PREFIX
         ):
             _cleanup_relationships(
                 db_session=db_session, persona_id=existing_persona_id
             )
+
             mark_persona_as_deleted(
-                persona_id=existing_persona_id, user=user, db_session=db_session
+                persona_id=existing_persona_id, user=None, db_session=db_session
             )
 
     db_session.delete(slack_channel_config)
@@ -269,7 +261,9 @@ def fetch_slack_channel_config_for_channel_or_default(
     # attempt to find channel-specific config first
     if channel_name is not None:
         sc_config = db_session.scalar(
-            select(SlackChannelConfig).where(
+            select(SlackChannelConfig)
+            .options(joinedload(SlackChannelConfig.persona))
+            .where(
                 SlackChannelConfig.slack_bot_id == slack_bot_id,
                 SlackChannelConfig.channel_config["channel_name"].astext
                 == channel_name,
@@ -281,9 +275,10 @@ def fetch_slack_channel_config_for_channel_or_default(
     if sc_config:
         return sc_config
 
-    # if none found, see if there is a default
     default_sc = db_session.scalar(
-        select(SlackChannelConfig).where(
+        select(SlackChannelConfig)
+        .options(joinedload(SlackChannelConfig.persona))
+        .where(
             SlackChannelConfig.slack_bot_id == slack_bot_id,
             SlackChannelConfig.is_default == True,  # noqa: E712
         )

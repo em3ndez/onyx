@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from onyx.chat.models import ThreadMessage
+from onyx.configs.constants import MessageType
 
 
 class ChannelType(str, Enum):
@@ -22,6 +22,13 @@ class SlackContext(BaseModel):
     channel_type: ChannelType
     channel_id: str
     user_id: str
+    message_ts: str | None = None  # Used as request ID for log correlation
+
+
+class ThreadMessage(BaseModel):
+    message: str
+    sender: str | None = None
+    role: MessageType = MessageType.USER
 
 
 class SlackMessageInfo(BaseModel):
@@ -37,7 +44,6 @@ class SlackMessageInfo(BaseModel):
     slack_context: SlackContext | None = None
 
 
-# Models used to encode the relevant data for the ephemeral message actions
 class ActionValuesEphemeralMessageMessageInfo(BaseModel):
     bypass_filters: bool | None
     channel_to_respond: str | None

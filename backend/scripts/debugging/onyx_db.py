@@ -6,8 +6,9 @@ import os
 os.environ["MULTI_TENANT"] = "True"
 
 if True:  # noqa: E402
-    import csv
     import argparse
+    import csv
+    import heapq
 
     from pydantic import BaseModel
     from sqlalchemy import func
@@ -15,17 +16,14 @@ if True:  # noqa: E402
     from onyx.db.engine.sql_engine import (
         SYNC_DB_API,
         USE_IAM_AUTH,
+        SqlEngine,
         build_connection_string,
+        get_session_with_tenant,
     )
     from onyx.db.engine.tenant_utils import get_all_tenant_ids
-    from onyx.db.engine.sql_engine import get_session_with_tenant
-    from onyx.db.engine.sql_engine import SqlEngine
-    from onyx.db.models import Document
-    from onyx.db.models import User
+    from onyx.db.models import Document, User
     from onyx.utils.logger import setup_logger
     from shared_configs.contextvars import CURRENT_TENANT_ID_CONTEXTVAR
-
-    import heapq
 
     logger = setup_logger()
 
@@ -38,7 +36,6 @@ class TenantMetadata(BaseModel):
 
 
 class SQLAlchemyDebugging:
-    # Class for managing DB debugging actions.
     def __init__(self) -> None:
         pass
 
@@ -49,7 +46,7 @@ class SQLAlchemyDebugging:
         tenant_ids = get_all_tenant_ids()
         num_tenant_ids = len(tenant_ids)
 
-        logger.info(f"Found {num_tenant_ids} tenant id's.")
+        logger.info("Found %s tenant id's.", num_tenant_ids)
 
         num_processed = 0
         for tenant_id in tenant_ids:
@@ -67,16 +64,8 @@ class SQLAlchemyDebugging:
 
                     user_count = db_session.query(User).count()
 
-                    # Calculate the total number of document rows for the current tenant
                     total_documents = db_session.query(Document).count()
-                    # marginally useful to skip some tenants ... maybe we can improve on this
-                    # if total_documents < 100:
-                    #     logger.info(f"{num_processed} of {num_tenant_ids}: Tenant '{tenant_id}': "
-                    #                 f"docs={total_documents} skip=True")
-                    #     continue
 
-                    # Calculate the sum of chunk_count for the current tenant
-                    # If there are no documents or all chunk_counts are NULL, sum will be None
                     total_chunks = db_session.query(
                         func.sum(Document.chunk_count)
                     ).scalar()
@@ -84,9 +73,14 @@ class SQLAlchemyDebugging:
                     total_chunks = total_chunks or 0
 
                     logger.info(
-                        f"{num_processed} of {num_tenant_ids}: Tenant '{tenant_id}': "
-                        f"first_email={first_email} user_count={user_count} "
-                        f"docs={total_documents} chunks={total_chunks}"
+                        "%s of %s: Tenant '%s': first_email=%s user_count=%s docs=%s chunks=%s",
+                        num_processed,
+                        num_tenant_ids,
+                        tenant_id,
+                        first_email,
+                        user_count,
+                        total_documents,
+                        total_chunks,
                     )
 
                 tenants_to_total_chunks[tenant_id] = TenantMetadata(
@@ -96,11 +90,10 @@ class SQLAlchemyDebugging:
                     num_chunks=total_chunks,
                 )
             except Exception as e:
-                logger.error(f"Error processing tenant '{tenant_id}': {e}")
+                logger.error("Error processing tenant '%s': %s", tenant_id, e)
             finally:
                 CURRENT_TENANT_ID_CONTEXTVAR.reset(token)
 
-        # sort all by docs and dump to csv
         sorted_tenants = sorted(
             tenants_to_total_chunks.items(),
             key=lambda x: (x[1].num_chunks, x[1].num_docs),
@@ -112,7 +105,6 @@ class SQLAlchemyDebugging:
             writer.writerow(
                 ["tenant_id", "first_user_email", "num_user", "num_docs", "num_chunks"]
             )  # Write header
-            # Write data rows (using the sorted list)
             for tenant_id, metadata in sorted_tenants:
                 writer.writerow(
                     [
@@ -123,14 +115,13 @@ class SQLAlchemyDebugging:
                         metadata.num_chunks,
                     ]
                 )
-            logger.info(f"Successfully wrote statistics to {filename}")
+            logger.info("Successfully wrote statistics to %s", filename)
 
-        # output top k by chunks
         top_k_tenants = heapq.nlargest(
             k, tenants_to_total_chunks.items(), key=lambda x: x[1].num_docs
         )
 
-        logger.info(f"Top {k} tenants by total chunks: {top_k_tenants}")
+        logger.info("Top %s tenants by total chunks: %s", k, top_k_tenants)
 
 
 def main() -> None:
@@ -153,7 +144,7 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    logger.info(f"{args}")
+    logger.info("%s", args)
 
     connection_string = build_connection_string(
         db_api=SYNC_DB_API,

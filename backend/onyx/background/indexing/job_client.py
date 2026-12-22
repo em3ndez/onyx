@@ -9,17 +9,30 @@ import multiprocessing as mp
 import sys
 import traceback
 from collections.abc import Callable
-from dataclasses import dataclass
 from multiprocessing.context import SpawnProcess
-from typing import Any
-from typing import Literal
-from typing import Optional
+from multiprocessing.queues import Queue
+from typing import Any, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, PrivateAttr
 
 from onyx.configs.constants import POSTGRES_CELERY_WORKER_INDEXING_CHILD_APP_NAME
 from onyx.db.engine.sql_engine import SqlEngine
+from onyx.server.metrics.child_process_relay import (
+    start_relay_writer,
+    stop_relay_writer,
+)
+from onyx.utils.fleet_telemetry import (
+    EXIT_FLUSH_SECONDS,
+    start_telemetry,
+    stop_telemetry,
+)
 from onyx.utils.logger import setup_logger
-from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA
-from shared_configs.configs import TENANT_ID_PREFIX
+from onyx.utils.os_reaper import (
+    become_child_subreaper,
+    install_sigterm_drain,
+    reap_children_before_exit,
+)
+from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA, TENANT_ID_PREFIX
 from shared_configs.contextvars import CURRENT_TENANT_ID_CONTEXTVAR
 
 logger = setup_logger()
@@ -58,7 +71,12 @@ def _initializer(
         kwargs = {}
 
     logger.info("Initializing spawned worker child process.")
-    # 1. Get tenant_id from args or fallback to default
+
+    # adopt orphans (e.g. Chromium helpers) instead of leaking zombies to PID 1,
+    # and drain them even when a watchdog cancels this child with SIGTERM
+    become_child_subreaper()
+    install_sigterm_drain()
+
     tenant_id = POSTGRES_DEFAULT_SCHEMA
     for arg in reversed(args):
         if isinstance(arg, str) and arg.startswith(TENANT_ID_PREFIX):
@@ -68,18 +86,18 @@ def _initializer(
     # 2. Set the tenant context before running anything
     token = CURRENT_TENANT_ID_CONTEXTVAR.set(tenant_id)
 
-    # Reset the engine in the child process
     SqlEngine.reset_engine()
 
-    # Optionally set a custom app name for database logging purposes
     SqlEngine.set_app_name(POSTGRES_CELERY_WORKER_INDEXING_CHILD_APP_NAME)
 
-    # Initialize a new engine with desired parameters
     SqlEngine.init_engine(
         pool_size=4, max_overflow=12, pool_recycle=60, pool_pre_ping=True
     )
 
-    # Proceed with executing the target function
+    # The parent worker reports this container; the child only delivers its counters.
+    start_telemetry("indexing", report_process=False)
+    start_relay_writer()
+
     try:
         return func(*args, **kwargs)
     except SimpleJobException as e:
@@ -95,7 +113,14 @@ def _initializer(
 
         sys.exit(255)  # use 255 to indicate a generic exception
     finally:
+        stop_relay_writer()
+        # Bounded: the child exits after at most this wait, delivered or not.
+        stop_telemetry(flush_timeout=EXIT_FLUSH_SECONDS)
         CURRENT_TENANT_ID_CONTEXTVAR.reset(token)
+
+        reaped = reap_children_before_exit()
+        if reaped:
+            logger.info("Spawned worker child reaped %s orphaned processes.", reaped)
 
 
 def _run_in_process(
@@ -107,14 +132,15 @@ def _run_in_process(
     _initializer(func, queue, args, kwargs)
 
 
-@dataclass
-class SimpleJob:
+class SimpleJob(BaseModel):
     """Drop in replacement for `dask.distributed.Future`"""
+
+    model_config = ConfigDict(strict=True, arbitrary_types_allowed=True)
 
     id: int
     process: Optional["SpawnProcess"] = None
-    queue: Optional[mp.Queue] = None
-    _exception: Optional[str] = None
+    queue: Queue | None = None
+    _exception: Optional[str] = PrivateAttr(default=None)
 
     def cancel(self) -> bool:
         return self.release()
@@ -124,6 +150,40 @@ class SimpleJob:
             self.process.terminate()
             return True
         return False
+
+    def terminate_and_wait(self, sigterm_grace_seconds: float) -> bool:
+        """Best-effort hard-kill of the spawned process.
+
+        Sends SIGTERM, waits up to `sigterm_grace_seconds` for the process to exit,
+        then escalates to SIGKILL if the process is still alive. Joins after each
+        signal so the OS can reap the child. Returns True if the process was alive
+        when this was called (i.e. we actually had to do something).
+        """
+        if self.process is None:
+            return False
+        if not self.process.is_alive():
+            return False
+
+        pid = self.process.pid
+        logger.warning(
+            "SimpleJob.terminate_and_wait - sending SIGTERM to job: id=%s pid=%s",
+            self.id,
+            pid,
+        )
+        self.process.terminate()
+        self.process.join(timeout=sigterm_grace_seconds)
+
+        if self.process.is_alive():
+            logger.warning(
+                "SimpleJob.terminate_and_wait - SIGTERM grace exceeded, sending SIGKILL: id=%s pid=%s grace=%ss",
+                self.id,
+                pid,
+                sigterm_grace_seconds,
+            )
+            self.process.kill()
+            self.process.join()
+
+        return True
 
     @property
     def status(self) -> JobStatusType:
@@ -171,16 +231,22 @@ class SimpleJobClient:
         for job_id in current_job_ids:
             job = self.jobs.get(job_id)
             if job and job.done():
-                logger.debug(f"Cleaning up job with id: '{job.id}'")
+                logger.debug("Cleaning up job with id: '%s'", job.id)
                 del self.jobs[job.id]
 
-    def submit(self, func: Callable, *args: Any, pure: bool = True) -> SimpleJob | None:
+    def submit(
+        self,
+        func: Callable,
+        *args: Any,
+        pure: bool = True,  # noqa: ARG002
+    ) -> SimpleJob | None:
         """NOTE: `pure` arg is needed so this can be a drop in replacement for Dask"""
         self._cleanup_completed_jobs()
         if len(self.jobs) >= self.n_workers:
             logger.debug(
-                f"No available workers to run job. "
-                f"Currently running '{len(self.jobs)}' jobs, with a limit of '{self.n_workers}'."
+                "No available workers to run job. Currently running '%s' jobs, with a limit of '%s'.",
+                len(self.jobs),
+                self.n_workers,
             )
             return None
 

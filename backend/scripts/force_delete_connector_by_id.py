@@ -8,10 +8,8 @@ from sqlalchemy.orm import Session
 from onyx.db.document import delete_documents_complete__no_commit
 from onyx.db.enums import ConnectorCredentialPairStatus
 from onyx.db.search_settings import get_active_search_settings
-from onyx.db.tag import delete_orphan_tags__no_commit
-from shared_configs.configs import POSTGRES_DEFAULT_SCHEMA
+from onyx.db.tag import delete_orphan_tags_batched
 
-# Modify sys.path
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
 sys.path.append(parent_dir)
@@ -19,34 +17,31 @@ sys.path.append(parent_dir)
 # pylint: disable=E402
 # flake8: noqa: E402
 
-# Now import Onyx modules
+from onyx.configs.constants import DocumentSource
+from onyx.db.connector import fetch_connector_by_id
+from onyx.db.connector_credential_pair import (
+    get_connector_credential_pair,
+    get_connector_credential_pair_from_id,
+)
+from onyx.db.document import get_documents_for_connector_credential_pair
+from onyx.db.engine.sql_engine import get_session_with_current_tenant
+from onyx.db.index_attempt import (
+    cancel_indexing_attempts_for_ccpair,
+    delete_index_attempts,
+)
 from onyx.db.models import (
+    ConnectorCredentialPair,
     DocumentSet__ConnectorCredentialPair,
     UserGroup__ConnectorCredentialPair,
 )
-from onyx.db.connector import fetch_connector_by_id
-from onyx.db.document import get_documents_for_connector_credential_pair
-from onyx.db.index_attempt import (
-    delete_index_attempts,
-    cancel_indexing_attempts_for_ccpair,
-)
 from onyx.db.permission_sync_attempt import (
     delete_doc_permission_sync_attempts__no_commit,
-)
-from onyx.db.permission_sync_attempt import (
     delete_external_group_permission_sync_attempts__no_commit,
 )
-from onyx.db.models import ConnectorCredentialPair
-from onyx.document_index.interfaces import DocumentIndex
-from onyx.utils.logger import setup_logger
-from onyx.configs.constants import DocumentSource
-from onyx.db.connector_credential_pair import (
-    get_connector_credential_pair_from_id,
-    get_connector_credential_pair,
-)
-from onyx.db.engine.sql_engine import get_session_with_current_tenant
 from onyx.document_index.factory import get_default_document_index
+from onyx.document_index.interfaces import DocumentIndex
 from onyx.file_store.file_store import get_default_file_store
+from onyx.utils.logger import setup_logger
 
 # pylint: enable=E402
 # flake8: noqa: E402
@@ -80,9 +75,8 @@ def _unsafe_deletion(
             break
 
         for document in documents:
-            document_index.delete_single(
-                doc_id=document.id,
-                tenant_id=POSTGRES_DEFAULT_SCHEMA,
+            document_index.delete(
+                document.id,
                 chunk_count=document.chunk_count,
             )
 
@@ -90,7 +84,6 @@ def _unsafe_deletion(
             db_session=db_session,
             document_ids=[document.id for document in documents],
         )
-        delete_orphan_tags__no_commit(db_session=db_session)
 
         num_docs_deleted += len(documents)
 
@@ -142,9 +135,14 @@ def _unsafe_deletion(
         db_session.delete(connector)
     db_session.commit()
 
+    # runs after the commit above since it commits per batch
+    delete_orphan_tags_batched(db_session)
+
     logger.notice(
-        "Successfully deleted connector_credential_pair with connector_id:"
-        f" '{connector_id}' and credential_id: '{credential_id}'. Deleted {num_docs_deleted} docs."
+        "Successfully deleted connector_credential_pair with connector_id: '%s' and credential_id: '%s'. Deleted %s docs.",
+        connector_id,
+        credential_id,
+        num_docs_deleted,
     )
     return num_docs_deleted
 
@@ -156,7 +154,7 @@ def _delete_connector(cc_pair_id: int, db_session: Session) -> None:
         Are you SURE you want to continue? (enter 'Y' to continue): "
     )
     if user_input != "Y":
-        logger.notice(f"You entered {user_input}. Exiting!")
+        logger.notice("You entered %s. Exiting!", user_input)
         return
 
     logger.notice("Getting connector credential pair")
@@ -166,13 +164,13 @@ def _delete_connector(cc_pair_id: int, db_session: Session) -> None:
     )
 
     if not cc_pair:
-        logger.error(f"Connector credential pair with ID {cc_pair_id} not found")
+        logger.error("Connector credential pair with ID %s not found", cc_pair_id)
         return
 
     if cc_pair.status == ConnectorCredentialPairStatus.ACTIVE:
         logger.error(
-            f"Connector {cc_pair.connector.name} is active, cannot continue. \
-            Please navigate to the connector and pause before attempting again"
+            "Connector %s is active, cannot continue.             Please navigate to the connector and pause before attempting again",
+            cc_pair.connector.name,
         )
         return
 
@@ -181,8 +179,9 @@ def _delete_connector(cc_pair_id: int, db_session: Session) -> None:
 
     if cc_pair is None:
         logger.error(
-            f"Connector with ID '{connector_id}' and credential ID "
-            f"'{credential_id}' does not exist. Has it already been deleted?",
+            "Connector with ID '%s' and credential ID '%s' does not exist. Has it already been deleted?",
+            connector_id,
+            credential_id,
         )
         return
 
@@ -199,8 +198,9 @@ def _delete_connector(cc_pair_id: int, db_session: Session) -> None:
 
     if not validated_cc_pair:
         logger.error(
-            f"Cannot run deletion attempt - connector_credential_pair with Connector ID: "
-            f"{connector_id} and Credential ID: {credential_id} does not exist."
+            "Cannot run deletion attempt - connector_credential_pair with Connector ID: %s and Credential ID: %s does not exist.",
+            connector_id,
+            credential_id,
         )
 
     file_ids: list[str] = (
@@ -209,7 +209,7 @@ def _delete_connector(cc_pair_id: int, db_session: Session) -> None:
         else []
     )
     try:
-        logger.notice("Deleting information from Vespa and Postgres")
+        logger.notice("Deleting information from the document index and Postgres")
         active_search_settings = get_active_search_settings(db_session)
         document_index = get_default_document_index(
             active_search_settings.primary,
@@ -222,16 +222,16 @@ def _delete_connector(cc_pair_id: int, db_session: Session) -> None:
             cc_pair=cc_pair,
             pair_id=cc_pair_id,
         )
-        logger.notice(f"Deleted {files_deleted_count} files!")
+        logger.notice("Deleted %s files!", files_deleted_count)
 
     except Exception as e:
-        logger.error(f"Failed to delete connector due to {e}")
+        logger.error("Failed to delete connector due to %s", e)
 
     if file_ids:
         logger.notice("Deleting stored files!")
         file_store = get_default_file_store()
         for file_id in file_ids:
-            logger.notice(f"Deleting file {file_id}")
+            logger.notice("Deleting file %s", file_id)
             file_store.delete_file(file_id)
 
     db_session.commit()

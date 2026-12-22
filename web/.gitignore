@@ -1,7 +1,8 @@
 # See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
 .env.sentry-build-plugin
+
 # dependencies
-/node_modules
+node_modules
 /.pnp
 .pnp.js
 
@@ -37,10 +38,16 @@ next-env.d.ts
 
 # playwright testing temp files
 /admin*_auth.json
+/worker*_auth.json
 /user_auth.json
 /build-archive.log
 /test-results
+/output/
 
-# generated clients ... in particular, the API to the Onyx backend itself!
-/src/lib/generated
 .jest-cache
+
+# Generated from the installed PDF.js package before dev and production builds.
+/public/pdfjs/
+
+# Generated from the installed chart.js, d3, morphdom and Tabler icon font packages before dev and production builds.
+/public/widget-libs/

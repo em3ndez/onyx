@@ -22,8 +22,8 @@ You can also run the CLI directly from the command line:
 ```bash
 onyx$ python -m dotenv -f .vscode/.env run -- python backend/onyx/evals/eval_cli.py --local-dataset-path backend/onyx/evals/data/eval.json --search-permissions-email richard@onyx.app
 ```
-make sure your AUTH_TYPE=disabled when running evals locally. Save the env var ONYX_EVAL_API_KEY in your .env file so you don't 
-have to specify it every time for triggering remote runs. 
+Save the env var ONYX_EVAL_API_KEY in your .env file so you don't have to specify it every time for triggering remote runs.
+You'll need to create an API key in the admin panel to run evals.
 
 
 ### Production Environment
@@ -50,19 +50,121 @@ This will run the evaluation with the following default settings:
 - `--remote-dataset-name`: Name of remote Braintrust dataset
 - `--braintrust-project`: Braintrust project name (overrides `BRAINTRUST_PROJECT` env var)
 - `--verbose`: Enable verbose output
+- `--no-send-logs`: Skip sending logs to Braintrust (useful for local testing)
+- `--local-only`: Run evals locally without Braintrust, output results to CLI only
 
 ## Test Data
 
 The evaluation system uses test data stored in `evals/data/data.json`. This file contains a list of test cases, each with:
 - `input`: The question or prompt to test
-- `research_type`: DEEP or THOUGHTFUL
 
 Example test case:
 ```json
 {
-    "input": { 
-      "message": "What is the capital of France?",
-      "research_type": "THOUGHTFUL"
+    "input": {
+      "message": "What is the capital of France?"
     }
 }
 ```
+
+### Per-Test Configuration
+
+Configure tool preference, assertions, and model settings per-test by adding optional fields to each test case.
+
+#### Tool Configuration
+
+- `preferred_tool`: Tool type to prefer for this test. Invocation is optional.
+
+Nonempty `force_tools` inputs are rejected. Use `preferred_tool` for model guidance and
+`expected_tools` to fail an evaluation when a required tool was not called.
+- `expected_tools`: List of tool type names expected to be called
+- `require_all_tools`: If true, all expected tools must be called (default: false)
+
+#### Model Configuration
+
+- `model`: Model version to use (e.g., "gpt-6-sol", "claude-3-5-sonnet")
+- `model_provider`: Model provider (e.g., "openai", "anthropic")
+- `temperature`: Temperature for the model (default: 0.0)
+
+Example with tool and model configuration:
+```json
+[
+  {
+    "input": {
+      "message": "Find information about Python programming"
+    },
+    "expected_tools": ["SearchTool"],
+    "preferred_tool": "SearchTool",
+    "model": "gpt-6-sol"
+  },
+  {
+    "input": {
+      "message": "Search the web for recent news about AI"
+    },
+    "expected_tools": ["WebSearchTool"],
+    "model": "claude-3-5-sonnet",
+    "model_provider": "anthropic"
+  },
+  {
+    "input": {
+      "message": "Draw a picture of a cat"
+    },
+    "expected_tools": ["ImageGenerationTool"],
+    "temperature": 0.5
+  }
+]
+```
+
+### Multi-Turn Evaluations
+
+For testing realistic multi-turn conversations where each turn may require different tools, use the `messages` array format instead of a single `message`:
+
+```json
+{
+  "input": {
+    "messages": [
+      {
+        "message": "What's the latest news about OpenAI today?",
+        "expected_tools": ["WebSearchTool", "OpenURLTool"]
+      },
+      {
+        "message": "Now search our internal docs for our OpenAI integration guide",
+        "expected_tools": ["SearchTool"]
+      },
+      {
+        "message": "Thanks, that's helpful!",
+        "expected_tools": []
+      }
+    ]
+  }
+}
+```
+
+Case-level tool, assertion, and model settings provide defaults for every turn.
+Settings beside `input` override settings inside `input`. Explicit per-message settings
+override these defaults, including `null`, `false`, and empty lists.
+
+Each message in the `messages` array can have its own configuration:
+- `message`: The user message text (required)
+- `expected_tools`: List of tool types expected to be called for this turn
+- `require_all_tools`: If true, all expected tools must be called (default: false)
+- `preferred_tool`: Tool type to prefer for this turn. Invocation is optional.
+- `model`: Model version override for this turn
+- `model_provider`: Model provider override for this turn
+- `temperature`: Temperature override for this turn
+
+Multi-turn evals run within a single chat session, so the model has full context of previous turns when responding.
+
+### Available Tool Types
+
+The following built-in tool types can be used:
+- `SearchTool`: Internal document search
+- `WebSearchTool`: Internet/web search
+- `ImageGenerationTool`: Image generation
+- `OpenURLTool`: Open and read URLs
+
+### Braintrust Dashboard
+
+After running evaluations, you can view results in the Braintrust dashboard. The evaluation will report:
+- `tool_assertion`: Score of 1.0 if tool assertions passed (or no assertions configured), 0.0 if failed
+- Metadata including `tools_called`, `tools_called_count`, and assertion details

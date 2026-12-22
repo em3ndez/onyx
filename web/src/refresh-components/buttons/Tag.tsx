@@ -1,72 +1,96 @@
 "use client";
 
 import React from "react";
-import Text from "@/refresh-components/texts/Text";
-import { cn } from "@/lib/utils";
-import { SVGProps } from "react";
+import { cn, clickOnKeyDown } from "@opal/utils";
+import { Text } from "@opal/components";
+import { SvgX } from "@opal/icons";
+import type { IconProps } from "@opal/types";
 
-const getVariantClasses = (active?: boolean) => [
-  active ? "bg-background-tint-00" : "bg-background-tint-01",
-  "hover:bg-background-tint-02",
-];
+const variantStyles = {
+  display: {
+    container: "flex items-center p-1",
+    icon: "size-4 stroke-text-03",
+    text: { font: "secondary-body", color: "text-03" },
+  },
+  editable: {
+    container: "flex items-center gap-1 px-2 py-1",
+    icon: "size-3 stroke-text-03",
+    text: { font: "main-ui-body", color: "text-04" },
+  },
+} as const;
 
 export interface TagProps {
-  // Tag states:
-  active?: boolean;
-
-  // Tag content:
   label: string;
+  variant?: "display" | "editable";
+  icon?: React.FunctionComponent<IconProps>;
+  onRemove?: () => void;
+  /** Gets the mouse event on a click; none from the keyboard. */
+  onClick?: (event?: React.MouseEvent<HTMLDivElement>) => void;
   className?: string;
-  children: React.FunctionComponent<SVGProps<SVGSVGElement>>[];
-  onClick?: React.MouseEventHandler;
+  ref?: React.Ref<HTMLDivElement>;
 }
 
 export default function Tag({
-  active,
-
   label,
-  className,
-  children,
+  variant = "display",
+  icon: Icon,
+  onRemove,
   onClick,
+  className,
+  ref,
 }: TagProps) {
-  // Show max 3 icons
-  const visibleIcons = children.slice(0, 3);
+  const styles = variantStyles[variant];
+
+  const tagClassName = cn(
+    styles.container,
+    "rounded-08",
+    "bg-background-tint-02 hover:bg-background-tint-03",
+    "focus-visible:shadow-[0_0_0_2px_var(--background-tint-04)]",
+    "outline-hidden transition-colors",
+    onClick || variant === "display" ? "cursor-pointer" : undefined,
+    className
+  );
+
+  const body = (
+    <>
+      {Icon && <Icon className={styles.icon} />}
+      <Text {...styles.text}>{label}</Text>
+      {onRemove && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onRemove();
+          }}
+          className="p-0.5 stroke-text-02 hover:stroke-text-03"
+          aria-label={`Remove ${label} filter`}
+        >
+          <SvgX className="size-3" />
+        </button>
+      )}
+    </>
+  );
+
+  if (!onClick) {
+    return (
+      <div ref={ref} className={tagClassName}>
+        {body}
+      </div>
+    );
+  }
 
   return (
-    <button
-      type="button"
-      className={cn(
-        "p-1.5 rounded-08 group w-fit flex items-center gap-1 transition-all duration-200 ease-in-out",
-        getVariantClasses(active),
-        className
-      )}
+    // The tag can hold its own remove button, so it stays a div with button
+    // semantics rather than a <button> wrapping a <button>.
+    <div
+      ref={ref}
+      className={tagClassName}
+      role="button"
+      tabIndex={0}
       onClick={onClick}
+      onKeyDown={clickOnKeyDown(onClick)}
     >
-      {/* Icons container */}
-      <div className="flex items-center -space-x-1">
-        {visibleIcons.map((Icon, index) => (
-          <div
-            key={index}
-            className="relative bg-background-tint-00 border border-background-tint-01 p-0.5 rounded-04"
-            style={{ zIndex: visibleIcons.length - index }}
-          >
-            <Icon className="w-[0.6rem] h-[0.6rem] stroke-text-04" />
-          </div>
-        ))}
-      </div>
-
-      {/* Count display - only shows on hover/active */}
-      <div
-        className={cn(
-          "transition-all duration-200 ease-in-out overflow-hidden",
-          "group-hover:max-w-8 group-hover:opacity-100",
-          active ? "max-w-[10rem] opacity-100" : "max-w-0 opacity-0"
-        )}
-      >
-        <Text>{children.length}</Text>
-      </div>
-
-      <Text>{label}</Text>
-    </button>
+      {body}
+    </div>
   );
 }

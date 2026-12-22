@@ -1,30 +1,34 @@
 "use client";
 
-import { TextFormField } from "@/components/Field";
+import { useNavigation } from "@opal/navigation";
+import { FieldLabel, TextFormField } from "@/components/Field";
+import PasswordInputTypeInField from "@/refresh-components/form/PasswordInputTypeInField";
+import { useTranslations } from "next-intl";
 import { Form, Formik } from "formik";
 import * as Yup from "yup";
-import { createSlackBot, updateSlackBot } from "./new/lib";
-import Button from "@/refresh-components/buttons/Button";
-import Separator from "@/refresh-components/Separator";
+import { createSlackBot, updateSlackBot } from "@/app/admin/bots/new/lib";
+import { Button, Divider } from "@opal/components";
 import { useEffect } from "react";
+import { DOCS_ADMINS_PATH } from "@/lib/constants";
+import { toast } from "@opal/layouts";
+import { parseErrorDetail } from "@/lib/fetcher";
 
 export const SlackTokensForm = ({
   isUpdate,
   initialValues,
   existingSlackBotId,
   refreshSlackBot,
-  setPopup,
-  router,
   onValuesChange,
 }: {
   isUpdate: boolean;
   initialValues: any;
   existingSlackBotId?: number;
   refreshSlackBot?: () => void;
-  setPopup: (popup: { message: string; type: "error" | "success" }) => void;
-  router: any;
   onValuesChange?: (values: any) => void;
 }) => {
+  const t = useTranslations("admin.slackBots");
+  const navigation = useNavigation();
+
   useEffect(() => {
     if (onValuesChange) {
       onValuesChange(initialValues);
@@ -56,30 +60,43 @@ export const SlackTokensForm = ({
           if (refreshSlackBot) {
             refreshSlackBot();
           }
-          const responseJson = await response.json();
-          const botId = isUpdate ? existingSlackBotId : responseJson.id;
-          setPopup({
-            message: isUpdate
-              ? "Successfully updated Slack Bot!"
-              : "Successfully created Slack Bot!",
-            type: "success",
-          });
-          router.push(`/admin/bots/${encodeURIComponent(botId)}`);
+          let botId = existingSlackBotId;
+          if (!isUpdate) {
+            const body: unknown = await response.json().catch((): null => null);
+            if (
+              typeof body === "object" &&
+              body !== null &&
+              "id" in body &&
+              typeof body.id === "number"
+            ) {
+              botId = body.id;
+            }
+          }
+
+          toast.success(
+            isUpdate
+              ? t("tokensForm.updated.toast")
+              : t("tokensForm.created.toast")
+          );
+          if (botId !== undefined) {
+            navigation.go(`/admin/bots/${encodeURIComponent(botId)}`);
+          }
         } else {
-          const responseJson = await response.json();
-          let errorMsg = responseJson.detail || responseJson.message;
+          let errorMsg = await parseErrorDetail(
+            response,
+            response.statusText || t("error.unknownOccurred.message")
+          );
 
           if (errorMsg.includes("Invalid bot token:")) {
-            errorMsg = "Slack Bot Token is invalid";
+            errorMsg = t("tokensForm.invalidBotToken.message");
           } else if (errorMsg.includes("Invalid app token:")) {
-            errorMsg = "Slack App Token is invalid";
+            errorMsg = t("tokensForm.invalidAppToken.message");
           }
-          setPopup({
-            message: isUpdate
-              ? `Error updating Slack Bot - ${errorMsg}`
-              : `Error creating Slack Bot - ${errorMsg}`,
-            type: "error",
-          });
+          toast.error(
+            isUpdate
+              ? t("tokensForm.updateError.toast", { error: errorMsg })
+              : t("tokensForm.createError.toast", { error: errorMsg })
+          );
         }
       }}
       enableReinitialize={true}
@@ -90,7 +107,7 @@ export const SlackTokensForm = ({
             <div className="">
               <TextFormField
                 name="name"
-                label="Name This Slack Bot:"
+                label={t("tokensForm.name.label")}
                 type="text"
               />
             </div>
@@ -98,46 +115,77 @@ export const SlackTokensForm = ({
 
           {!isUpdate && (
             <div className="mt-4">
-              <Separator />
-              Please refer to our{" "}
-              <a
-                className="text-blue-500 hover:underline"
-                href="https://docs.onyx.app/admin/getting_started/slack_bot_setup"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                guide
-              </a>{" "}
-              if you are not sure how to get these tokens!
+              <Divider />
+              {t.rich("tokensForm.docsPrompt.text", {
+                link: (chunks) => (
+                  <a
+                    className="text-blue-500 hover:underline"
+                    href={`${DOCS_ADMINS_PATH}/getting_started/slack_bot_setup`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    {chunks}
+                  </a>
+                ),
+              })}
             </div>
           )}
-          <TextFormField
-            name="bot_token"
-            label="Slack Bot Token"
-            type="password"
-          />
-          <TextFormField
-            name="app_token"
-            label="Slack App Token"
-            type="password"
-          />
-          <TextFormField
-            name="user_token"
-            label="Slack User Token (Optional)"
-            type="password"
-            subtext="Optional: User OAuth token for enhanced private channel access"
-          />
+          <div className="w-full">
+            <FieldLabel
+              name="bot_token"
+              label={t("tokensForm.botToken.label")}
+            />
+            <div className="mt-1">
+              <PasswordInputTypeInField
+                name="bot_token"
+                existingValue={
+                  isUpdate ? (initialValues.bot_token ?? undefined) : undefined
+                }
+              />
+            </div>
+          </div>
+          <div className="w-full">
+            <FieldLabel
+              name="app_token"
+              label={t("tokensForm.appToken.label")}
+            />
+            <div className="mt-1">
+              <PasswordInputTypeInField
+                name="app_token"
+                existingValue={
+                  isUpdate ? (initialValues.app_token ?? undefined) : undefined
+                }
+              />
+            </div>
+          </div>
+          <div className="w-full">
+            <FieldLabel
+              name="user_token"
+              label={t("tokensForm.userToken.label")}
+              subtext={t("tokensForm.userToken.subtext")}
+            />
+            <div className="mt-1">
+              <PasswordInputTypeInField
+                name="user_token"
+                existingValue={
+                  isUpdate ? (initialValues.user_token ?? undefined) : undefined
+                }
+              />
+            </div>
+          </div>
           <div className="flex justify-end w-full mt-4">
             <Button
-              type="submit"
               disabled={
                 isSubmitting ||
                 !values.bot_token ||
                 !values.app_token ||
                 !values.name
               }
+              type="submit"
             >
-              {isUpdate ? "Update" : "Create"}
+              {isUpdate
+                ? t("tokensForm.updateButton.label")
+                : t("tokensForm.createButton.label")}
             </Button>
           </div>
         </Form>

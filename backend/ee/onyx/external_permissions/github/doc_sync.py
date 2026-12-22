@@ -1,28 +1,26 @@
 import json
 from collections.abc import Generator
 
-from github import Github
-from github.Repository import Repository
-
-from ee.onyx.external_permissions.github.utils import fetch_repository_team_slugs
-from ee.onyx.external_permissions.github.utils import form_collaborators_group_id
-from ee.onyx.external_permissions.github.utils import form_organization_group_id
 from ee.onyx.external_permissions.github.utils import (
-    form_outside_collaborators_group_id,
+    GitHubVisibility,
+    form_collaborators_group_id,
+    form_organization_group_id,
+    get_external_access_permission,
+    get_repository_visibility,
 )
-from ee.onyx.external_permissions.github.utils import get_external_access_permission
-from ee.onyx.external_permissions.github.utils import get_repository_visibility
-from ee.onyx.external_permissions.github.utils import GitHubVisibility
-from ee.onyx.external_permissions.perm_sync_types import FetchAllDocumentsFunction
-from ee.onyx.external_permissions.perm_sync_types import FetchAllDocumentsIdsFunction
+from ee.onyx.external_permissions.perm_sync_types import (
+    FetchAllDocumentsFunction,
+    FetchAllDocumentsIdsFunction,
+)
+from ee.onyx.external_permissions.utils import credential_json
 from onyx.access.models import DocExternalAccess
 from onyx.access.utils import build_ext_group_name_for_onyx
 from onyx.configs.constants import DocumentSource
-from onyx.connectors.github.connector import DocMetadata
-from onyx.connectors.github.connector import GithubConnector
+from onyx.connectors.factory import build_connector_kwargs
+from onyx.connectors.github.connector import DocMetadata, GithubConnector
+from onyx.connectors.github.models import GitHubRepository
 from onyx.db.models import ConnectorCredentialPair
-from onyx.db.utils import DocumentRow
-from onyx.db.utils import SortOrder
+from onyx.db.utils import DocumentRow, SortOrder
 from onyx.indexing.indexing_heartbeat import IndexingHeartbeatInterface
 from onyx.utils.logger import setup_logger
 
@@ -34,51 +32,28 @@ GITHUB_DOC_SYNC_LABEL = "github_doc_sync"
 def github_doc_sync(
     cc_pair: ConnectorCredentialPair,
     fetch_all_existing_docs_fn: FetchAllDocumentsFunction,
-    fetch_all_existing_docs_ids_fn: FetchAllDocumentsIdsFunction,
+    fetch_all_existing_docs_ids_fn: FetchAllDocumentsIdsFunction,  # noqa: ARG001
     callback: IndexingHeartbeatInterface | None = None,
 ) -> Generator[DocExternalAccess, None, None]:
-    """
-    Sync GitHub documents with external access permissions.
+    """Update document permissions when repository visibility changes."""
+    logger.info("Starting GitHub document sync for CC pair ID: %s", cc_pair.id)
 
-    This function checks each repository for visibility/team changes and updates
-    document permissions accordingly without using checkpoints.
-    """
-    logger.info(f"Starting GitHub document sync for CC pair ID: {cc_pair.id}")
-
-    # Initialize GitHub connector with credentials
     github_connector: GithubConnector = GithubConnector(
-        **cc_pair.connector.connector_specific_config
+        **build_connector_kwargs(
+            cc_pair.connector.source, cc_pair.connector.connector_specific_config
+        )
     )
 
-    github_connector.load_credentials(cc_pair.credential.credential_json)
+    github_connector.load_credentials(credential_json(cc_pair))
     logger.info("GitHub connector credentials loaded successfully")
 
-    if not github_connector.github_client:
-        logger.error("GitHub client initialization failed")
-        raise ValueError("github_client is required")
-
-    # Get all repositories from GitHub API
     logger.info("Fetching all repositories from GitHub API")
     try:
-        repos = []
-        if github_connector.repositories:
-            if "," in github_connector.repositories:
-                # Multiple repositories specified
-                repos = github_connector.get_github_repos(
-                    github_connector.github_client
-                )
-            else:
-                # Single repository
-                repos = [
-                    github_connector.get_github_repo(github_connector.github_client)
-                ]
-        else:
-            # All repositories
-            repos = github_connector.get_all_repos(github_connector.github_client)
+        repos = github_connector.fetch_configured_repos()
 
-        logger.info(f"Found {len(repos)} repositories to check")
+        logger.info("Found %s repositories to check", len(repos))
     except Exception as e:
-        logger.error(f"Failed to fetch repositories: {e}")
+        logger.error("Failed to fetch repositories: %s", e)
         raise
 
     repo_to_doc_list_map: dict[str, list[DocumentRow]] = {}
@@ -86,7 +61,7 @@ def github_doc_sync(
     existing_docs: list[DocumentRow] = fetch_all_existing_docs_fn(
         sort_order=SortOrder.ASC
     )
-    logger.info(f"Found {len(existing_docs)} documents to check")
+    logger.info("Found %s documents to check", len(existing_docs))
     for doc in existing_docs:
         try:
             doc_metadata = DocMetadata.model_validate_json(json.dumps(doc.doc_metadata))
@@ -94,45 +69,42 @@ def github_doc_sync(
                 repo_to_doc_list_map[doc_metadata.repo] = []
             repo_to_doc_list_map[doc_metadata.repo].append(doc)
         except Exception as e:
-            logger.error(f"Failed to parse doc metadata: {e} for doc {doc.id}")
+            logger.error("Failed to parse doc metadata: %s for doc %s", e, doc.id)
             continue
-    logger.info(f"Found {len(repo_to_doc_list_map)} documents to check")
-    # Process each repository individually
+    logger.info("Found %s documents to check", len(repo_to_doc_list_map))
     for repo in repos:
         try:
-            logger.info(f"Processing repository: {repo.id} (name: {repo.name})")
+            logger.info("Processing repository: %s (name: %s)", repo.id, repo.name)
             repo_doc_list: list[DocumentRow] = repo_to_doc_list_map.get(
                 repo.full_name, []
             )
             if not repo_doc_list:
                 logger.warning(
-                    f"No documents found for repository {repo.id} ({repo.name})"
+                    "No documents found for repository %s (%s)", repo.id, repo.name
                 )
                 continue
 
             current_external_group_ids = repo_doc_list[0].external_user_group_ids or []
-            # Check if repository has any permission changes
-            has_changes = _check_repository_for_changes(
+            visibility_changed = _is_repo_visibility_changed_from_groups(
                 repo=repo,
-                github_client=github_connector.github_client,
                 current_external_group_ids=current_external_group_ids,
             )
 
-            if has_changes:
+            if visibility_changed:
                 logger.info(
-                    f"Repository {repo.id} ({repo.name}) has changes, updating documents"
+                    "Repository %s (%s) has changes, updating documents",
+                    repo.id,
+                    repo.name,
                 )
 
-                # Get new external access permissions for this repository
-                new_external_access = get_external_access_permission(
-                    repo, github_connector.github_client
-                )
+                new_external_access = get_external_access_permission(repo)
 
                 logger.info(
-                    f"Found {len(repo_doc_list)} documents for repository {repo.full_name}"
+                    "Found %s documents for repository %s",
+                    len(repo_doc_list),
+                    repo.full_name,
                 )
 
-                # Yield updated external access for each document
                 for doc in repo_doc_list:
                     if callback:
                         callback.progress(GITHUB_DOC_SYNC_LABEL, 1)
@@ -143,49 +115,18 @@ def github_doc_sync(
                     )
             else:
                 logger.info(
-                    f"Repository {repo.id} ({repo.name}) has no changes, skipping"
+                    "Repository %s (%s) has no changes, skipping", repo.id, repo.name
                 )
         except Exception as e:
-            logger.error(f"Error processing repository {repo.id} ({repo.name}): {e}")
+            logger.error(
+                "Error processing repository %s (%s): %s", repo.id, repo.name, e
+            )
 
-    logger.info(f"GitHub document sync completed for CC pair ID: {cc_pair.id}")
-
-
-def _check_repository_for_changes(
-    repo: Repository,
-    github_client: Github,
-    current_external_group_ids: list[str],
-) -> bool:
-    """
-    Check if repository has any permission changes (visibility or team updates).
-    """
-    logger.info(f"Checking repository {repo.id} ({repo.name}) for changes")
-
-    # Check for repository visibility changes using the sample document data
-    if _is_repo_visibility_changed_from_groups(
-        repo=repo,
-        current_external_group_ids=current_external_group_ids,
-    ):
-        logger.info(f"Repository {repo.id} ({repo.name}) has visibility changes")
-        return True
-
-    # Check for team membership changes if repository is private
-    if get_repository_visibility(
-        repo
-    ) == GitHubVisibility.PRIVATE and _teams_updated_from_groups(
-        repo=repo,
-        github_client=github_client,
-        current_external_group_ids=current_external_group_ids,
-    ):
-        logger.info(f"Repository {repo.id} ({repo.name}) has team changes")
-        return True
-
-    logger.info(f"Repository {repo.id} ({repo.name}) has no changes")
-    return False
+    logger.info("GitHub document sync completed for CC pair ID: %s", cc_pair.id)
 
 
 def _is_repo_visibility_changed_from_groups(
-    repo: Repository,
+    repo: GitHubRepository,
     current_external_group_ids: list[str],
 ) -> bool:
     """
@@ -199,9 +140,8 @@ def _is_repo_visibility_changed_from_groups(
         True if visibility has changed
     """
     current_repo_visibility = get_repository_visibility(repo)
-    logger.info(f"Current repository visibility: {current_repo_visibility.value}")
+    logger.info("Current repository visibility: %s", current_repo_visibility.value)
 
-    # Build expected group IDs for current visibility
     collaborators_group_id = build_ext_group_name_for_onyx(
         source=DocumentSource.GITHUB,
         ext_group_name=form_collaborators_group_id(repo.id),
@@ -214,7 +154,6 @@ def _is_repo_visibility_changed_from_groups(
             ext_group_name=form_organization_group_id(repo.organization.id),
         )
 
-    # Determine existing visibility from group IDs
     has_collaborators_group = collaborators_group_id in current_external_group_ids
     has_org_group = org_group_id and org_group_id in current_external_group_ids
 
@@ -225,70 +164,16 @@ def _is_repo_visibility_changed_from_groups(
     else:
         existing_repo_visibility = GitHubVisibility.PUBLIC
 
-    logger.info(f"Inferred existing visibility: {existing_repo_visibility.value}")
+    logger.info("Inferred existing visibility: %s", existing_repo_visibility.value)
 
     visibility_changed = existing_repo_visibility != current_repo_visibility
     if visibility_changed:
         logger.info(
-            f"Visibility changed for repo {repo.id} ({repo.name}): "
-            f"{existing_repo_visibility.value} -> {current_repo_visibility.value}"
+            "Visibility changed for repo %s (%s): %s -> %s",
+            repo.id,
+            repo.name,
+            existing_repo_visibility.value,
+            current_repo_visibility.value,
         )
 
     return visibility_changed
-
-
-def _teams_updated_from_groups(
-    repo: Repository,
-    github_client: Github,
-    current_external_group_ids: list[str],
-) -> bool:
-    """
-    Check if repository team memberships have changed using existing group IDs.
-    """
-    # Fetch current team slugs for the repository
-    current_teams = fetch_repository_team_slugs(repo=repo, github_client=github_client)
-    logger.info(
-        f"Current teams for repository {repo.id} (name: {repo.name}): {current_teams}"
-    )
-
-    # Build group IDs to exclude from team comparison (non-team groups)
-    collaborators_group_id = build_ext_group_name_for_onyx(
-        source=DocumentSource.GITHUB,
-        ext_group_name=form_collaborators_group_id(repo.id),
-    )
-    outside_collaborators_group_id = build_ext_group_name_for_onyx(
-        source=DocumentSource.GITHUB,
-        ext_group_name=form_outside_collaborators_group_id(repo.id),
-    )
-    non_team_group_ids = {collaborators_group_id, outside_collaborators_group_id}
-
-    # Extract existing team IDs from current external group IDs
-    existing_team_ids = set()
-    for group_id in current_external_group_ids:
-        # Skip all non-team groups, keep only team groups
-        if group_id not in non_team_group_ids:
-            existing_team_ids.add(group_id)
-
-    # Note: existing_team_ids from DB are already prefixed (e.g., "github__team-slug")
-    # but current_teams from API are raw team slugs, so we need to add the prefix
-    current_team_ids = set()
-    for team_slug in current_teams:
-        team_group_id = build_ext_group_name_for_onyx(
-            source=DocumentSource.GITHUB,
-            ext_group_name=team_slug,
-        )
-        current_team_ids.add(team_group_id)
-
-    logger.info(
-        f"Existing team IDs: {existing_team_ids}, Current team IDs: {current_team_ids}"
-    )
-
-    # Compare actual team IDs to detect changes
-    teams_changed = current_team_ids != existing_team_ids
-    if teams_changed:
-        logger.info(
-            f"Team changes detected for repo {repo.id} (name: {repo.name}): "
-            f"existing={existing_team_ids}, current={current_team_ids}"
-        )
-
-    return teams_changed

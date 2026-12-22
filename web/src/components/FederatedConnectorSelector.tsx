@@ -1,26 +1,22 @@
-import React, { useState, useRef, useEffect } from "react";
+import React, { useState } from "react";
+import { useTranslations } from "next-intl";
 import {
   FederatedConnectorDetail,
   FederatedConnectorConfig,
-  federatedSourceToRegularSource,
-  ValidSources,
 } from "@/lib/types";
+import { federatedSourceToRegularSource } from "@/lib/connectors/types/source";
 import { SourceIcon } from "@/components/SourceIcon";
-import SvgX from "@/icons/x";
-import SvgSettings from "@/icons/settings";
-import { Label } from "@/components/ui/label";
+import { Label } from "@opal/layouts";
 import { ErrorMessage } from "formik";
-import Text from "@/refresh-components/texts/Text";
-import IconButton from "@/refresh-components/buttons/IconButton";
-import { Input } from "@/components/ui/input";
-import InputTypeIn from "@/refresh-components/inputs/InputTypeIn";
 import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import Button from "@/refresh-components/buttons/Button";
+  Button,
+  Dropdown,
+  InputTypeIn,
+  Text,
+  type DropdownMenuItem,
+} from "@opal/components";
+import { SvgX } from "@opal/icons";
+import { cn } from "@opal/utils";
 
 interface FederatedConnectorSelectorProps {
   name: string;
@@ -33,194 +29,6 @@ interface FederatedConnectorSelectorProps {
   showError?: boolean;
 }
 
-interface EntityConfigDialogProps {
-  connectorId: number;
-  connectorName: string;
-  connectorSource: ValidSources | null;
-  currentEntities: Record<string, any>;
-  onSave: (entities: Record<string, any>) => void;
-  onClose: () => void;
-  isOpen: boolean;
-}
-
-const EntityConfigDialog = ({
-  connectorId,
-  connectorName,
-  connectorSource,
-  currentEntities,
-  onSave,
-  onClose,
-  isOpen,
-}: EntityConfigDialogProps) => {
-  const [entities, setEntities] =
-    useState<Record<string, any>>(currentEntities);
-  const [entitySchema, setEntitySchema] = useState<Record<string, any> | null>(
-    null
-  );
-  const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (isOpen) {
-      setEntities(currentEntities || {});
-    }
-  }, [currentEntities, isOpen]);
-
-  useEffect(() => {
-    if (isOpen && connectorId) {
-      const fetchEntitySchema = async () => {
-        setIsLoading(true);
-        setError(null);
-        try {
-          const response = await fetch(
-            `/api/federated/${connectorId}/entities`
-          );
-          if (!response.ok) {
-            throw new Error(
-              `Failed to fetch entity schema: ${response.statusText}`
-            );
-          }
-          const data = await response.json();
-          setEntitySchema(data.entities);
-        } catch (err) {
-          setError(
-            err instanceof Error ? err.message : "Failed to load entity schema"
-          );
-        } finally {
-          setIsLoading(false);
-        }
-      };
-      fetchEntitySchema();
-    }
-  }, [isOpen, connectorId]);
-
-  const handleSave = () => {
-    onSave(entities);
-    onClose();
-  };
-
-  const handleEntityChange = (key: string, value: any) => {
-    setEntities((prev) => ({
-      ...prev,
-      [key]: value,
-    }));
-  };
-
-  if (!connectorSource) {
-    return null;
-  }
-
-  return (
-    <Dialog open={isOpen} onOpenChange={onClose}>
-      <DialogContent className="max-w-md">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <SourceIcon
-              sourceType={federatedSourceToRegularSource(connectorSource)}
-              iconSize={20}
-            />
-            Configure {connectorName}
-          </DialogTitle>
-        </DialogHeader>
-
-        <div className="space-y-4">
-          {isLoading && (
-            <div className="text-center py-4">
-              <div className="animate-spin h-6 w-6 border-2 border-blue-500 border-t-transparent rounded-full mx-auto mb-2"></div>
-              <p className="text-sm text-muted-foreground">
-                Loading configuration...
-              </p>
-            </div>
-          )}
-
-          {error && (
-            <div className="text-red-500 text-sm p-3 bg-red-50 rounded-md">
-              {error}
-            </div>
-          )}
-
-          {entitySchema && !isLoading && (
-            <div className="space-y-3">
-              <p className="text-sm text-muted-foreground">
-                Configure which entities to include from this connector:
-              </p>
-
-              {Object.entries(entitySchema).map(
-                ([key, field]: [string, any]) => (
-                  <div key={key} className="space-y-2">
-                    <Label className="text-sm font-medium">
-                      {field.description || key}
-                      {field.required && (
-                        <span className="text-red-500 ml-1">*</span>
-                      )}
-                    </Label>
-
-                    {field.type === "list" ? (
-                      <div className="space-y-2">
-                        <Input
-                          type="text"
-                          placeholder={
-                            field.example || `Enter ${key} (comma-separated)`
-                          }
-                          value={
-                            Array.isArray(entities[key])
-                              ? entities[key].join(", ")
-                              : ""
-                          }
-                          onChange={(e) => {
-                            const value = e.target.value;
-                            const list = value
-                              ? value
-                                  .split(",")
-                                  .map((item) => item.trim())
-                                  .filter(Boolean)
-                              : [];
-                            handleEntityChange(key, list);
-                          }}
-                        />
-                        <p className="text-xs text-muted-foreground">
-                          {field.description && field.description !== key
-                            ? field.description
-                            : `Enter ${key} separated by commas`}
-                        </p>
-                      </div>
-                    ) : (
-                      <div className="space-y-2">
-                        <Input
-                          type="text"
-                          placeholder={field.example || `Enter ${key}`}
-                          value={entities[key] || ""}
-                          onChange={(e) =>
-                            handleEntityChange(key, e.target.value)
-                          }
-                        />
-                        {field.description && field.description !== key && (
-                          <p className="text-xs text-muted-foreground">
-                            {field.description}
-                          </p>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )
-              )}
-            </div>
-          )}
-
-          <div className="flex justify-end gap-2 pt-4">
-            <Button secondary onClick={onClose}>
-              Cancel
-            </Button>
-            <Button onClick={handleSave} disabled={isLoading}>
-              Save Configuration
-            </Button>
-          </div>
-        </div>
-      </DialogContent>
-    </Dialog>
-  );
-};
-
 export const FederatedConnectorSelector = ({
   name,
   label,
@@ -228,26 +36,12 @@ export const FederatedConnectorSelector = ({
   selectedConfigs,
   onChange,
   disabled = false,
-  placeholder = "Search federated connectors...",
+  placeholder,
   showError = false,
 }: FederatedConnectorSelectorProps) => {
+  const t = useTranslations("common.federatedConnectorSelector");
   const [open, setOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [configDialogState, setConfigDialogState] = useState<{
-    isOpen: boolean;
-    connectorId: number | null;
-    connectorName: string;
-    connectorSource: ValidSources | null;
-    currentEntities: Record<string, any>;
-  }>({
-    isOpen: false,
-    connectorId: null,
-    connectorName: "",
-    connectorSource: null,
-    currentEntities: {},
-  });
-  const dropdownRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
 
   const selectedConnectorIds = selectedConfigs.map(
     (config) => config.federated_connector_id
@@ -263,21 +57,6 @@ export const FederatedConnectorSelector = ({
 
   const allConnectorsSelected = unselectedConnectors.length === 0;
 
-  const filteredUnselectedConnectors = unselectedConnectors.filter(
-    (connector) => {
-      const connectorName = connector.name;
-      return connectorName.toLowerCase().includes(searchQuery.toLowerCase());
-    }
-  );
-
-  useEffect(() => {
-    if (allConnectorsSelected && open) {
-      setOpen(false);
-      inputRef.current?.blur();
-      setSearchQuery("");
-    }
-  }, [allConnectorsSelected, open]);
-
   const selectConnector = (connectorId: number) => {
     // Add connector with empty entities configuration
     const newConfig: FederatedConnectorConfig = {
@@ -285,18 +64,8 @@ export const FederatedConnectorSelector = ({
       entities: {},
     };
 
-    const newSelectedConfigs = [...selectedConfigs, newConfig];
-    onChange(newSelectedConfigs);
+    onChange([...selectedConfigs, newConfig]);
     setSearchQuery("");
-
-    const willAllBeSelected =
-      federatedConnectors.length === newSelectedConfigs.length;
-
-    if (!willAllBeSelected) {
-      setTimeout(() => {
-        inputRef.current?.focus();
-      }, 0);
-    }
   };
 
   const removeConnector = (connectorId: number) => {
@@ -307,135 +76,90 @@ export const FederatedConnectorSelector = ({
     );
   };
 
-  const openConfigDialog = (connectorId: number) => {
-    const connector = federatedConnectors.find((c) => c.id === connectorId);
-    const config = selectedConfigs.find(
-      (c) => c.federated_connector_id === connectorId
-    );
-
-    if (connector) {
-      setConfigDialogState({
-        isOpen: true,
-        connectorId,
-        connectorName: connector.name,
-        connectorSource: connector.source,
-        currentEntities: config?.entities || {},
-      });
-    }
-  };
-
-  const saveEntityConfig = (entities: Record<string, any>) => {
-    const updatedConfigs = selectedConfigs.map((config) => {
-      if (config.federated_connector_id === configDialogState.connectorId) {
-        return {
-          ...config,
-          entities,
-        };
-      }
-      return config;
-    });
-    onChange(updatedConfigs);
-  };
-
-  useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
-      if (
-        dropdownRef.current &&
-        !dropdownRef.current.contains(event.target as Node) &&
-        inputRef.current !== event.target &&
-        !inputRef.current?.contains(event.target as Node)
-      ) {
-        setOpen(false);
-      }
-    };
-
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => {
-      document.removeEventListener("mousedown", handleClickOutside);
-    };
-  }, []);
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Escape") {
-      setOpen(false);
-    }
-  };
-
   const effectivePlaceholder = allConnectorsSelected
-    ? "All federated connectors selected"
-    : placeholder;
+    ? t("allSelected.placeholder")
+    : (placeholder ?? t("search.placeholder"));
 
   const isInputDisabled = disabled || allConnectorsSelected;
 
+  // The unpicked connectors, each a custom row since its title carries an
+  // icon; one message row when there is nothing left to pick.
+  const items: DropdownMenuItem[] =
+    unselectedConnectors.length === 0
+      ? [
+          {
+            kind: "custom",
+            id: "message",
+            disabled: true,
+            pinned: true,
+            render: ({ props }) => (
+              <div {...props} className="py-4 text-center text-xs text-text-03">
+                {t("noMoreConnectors.text")}
+              </div>
+            ),
+          },
+        ]
+      : unselectedConnectors.map((connector) => ({
+          kind: "custom",
+          id: String(connector.id),
+          keywords: [connector.name],
+          onActivate: () => selectConnector(connector.id),
+          keepOpen: true,
+          render: ({ highlighted, props }) => (
+            <div
+              {...props}
+              aria-label={connector.name}
+              className={cn(
+                "w-full flex items-center justify-between py-2 px-3 cursor-pointer rounded-08 text-xs",
+                highlighted && "bg-background-neutral-01"
+              )}
+            >
+              <div className="flex items-center truncate me-2">
+                <div className="me-2">
+                  <SourceIcon
+                    sourceType={federatedSourceToRegularSource(
+                      connector.source
+                    )}
+                    iconSize={16}
+                  />
+                </div>
+                <span className="font-medium">{connector.name}</span>
+              </div>
+            </div>
+          ),
+        }));
+
   return (
     <div className="flex flex-col w-full space-y-2 mb-4">
-      {label && <Label className="text-base font-medium">{label}</Label>}
+      {label && (
+        <Label>
+          <Text color="text-05">{label}</Text>
+        </Label>
+      )}
 
-      <Text mainUiMuted text03>
-        Documents from selected federated connectors will be searched in
-        real-time during queries.
+      <Text as="p" font="main-ui-muted" color="text-03">
+        {t("realtimeSearchHint.description")}
       </Text>
-      <div className="relative">
-        <InputTypeIn
-          ref={inputRef}
-          leftSearchIcon
-          placeholder={effectivePlaceholder}
-          value={searchQuery}
-          disabled={isInputDisabled}
-          onChange={(e) => {
-            setSearchQuery(e.target.value);
-            setOpen(true);
-          }}
-          onKeyDown={handleKeyDown}
-          onFocus={() => {
-            if (!allConnectorsSelected) {
+      <Dropdown open={open} onOpenChange={setOpen}>
+        <Dropdown.Trigger asChild typeIn behavior="open">
+          <InputTypeIn
+            icon="search"
+            placeholder={effectivePlaceholder}
+            value={searchQuery}
+            variant={isInputDisabled ? "disabled" : undefined}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
               setOpen(true);
-            }
-          }}
-          className={
-            allConnectorsSelected
-              ? "rounded-12 bg-background-neutral-01"
-              : "rounded-12"
-          }
+            }}
+          />
+        </Dropdown.Trigger>
+        <Dropdown.Data
+          label={effectivePlaceholder}
+          query={searchQuery}
+          items={items}
+          noMatchText={t("noMatches.text")}
         />
-
-        {open && !allConnectorsSelected && (
-          <div
-            ref={dropdownRef}
-            className="absolute z-50 w-full mt-1 rounded-12 border border-border-02 bg-background-neutral-00 shadow-md default-scrollbar max-h-[300px] overflow-auto"
-          >
-            {filteredUnselectedConnectors.length === 0 ? (
-              <div className="py-4 text-center text-xs text-text-03">
-                {searchQuery
-                  ? "No matching federated connectors found"
-                  : "No more federated connectors available"}
-              </div>
-            ) : (
-              <div>
-                {filteredUnselectedConnectors.map((connector) => (
-                  <div
-                    key={connector.id}
-                    className="flex items-center justify-between py-2 px-3 cursor-pointer hover:bg-background-neutral-01 text-xs"
-                    onClick={() => selectConnector(connector.id)}
-                  >
-                    <div className="flex items-center truncate mr-2">
-                      <div className="mr-2">
-                        <SourceIcon
-                          sourceType={federatedSourceToRegularSource(
-                            connector.source
-                          )}
-                          iconSize={16}
-                        />
-                      </div>
-                      <span className="font-medium">{connector.name}</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+      </Dropdown>
 
       {selectedConnectors.length > 0 ? (
         <div className="mt-3">
@@ -453,7 +177,7 @@ export const FederatedConnectorSelector = ({
                   className="flex items-center bg-background-neutral-00 rounded-12 border border-border-02 transition-all px-2 py-1 max-w-full group text-xs"
                 >
                   <div className="flex items-center overflow-hidden">
-                    <div className="mr-1 flex-shrink-0">
+                    <div className="me-1 shrink-0">
                       <SourceIcon
                         sourceType={federatedSourceToRegularSource(
                           connector.source
@@ -466,25 +190,18 @@ export const FederatedConnectorSelector = ({
                     </span>
                     {hasEntitiesConfigured && (
                       <div
-                        className="ml-1 w-2 h-2 bg-green-500 rounded-full flex-shrink-0"
-                        title="Entities configured"
+                        className="ms-1 w-2 h-2 bg-green-500 rounded-full shrink-0"
+                        title={t("entitiesConfigured.tooltip")}
                       />
                     )}
                   </div>
-                  <div className="flex items-center ml-2 gap-1">
-                    <IconButton
-                      internal
+                  <div className="flex items-center ms-2 gap-1">
+                    <Button
+                      prominence="tertiary"
+                      size="sm"
                       type="button"
-                      tooltip="Configure entities"
-                      aria-label="Configure entities"
-                      onClick={() => openConfigDialog(connector.id)}
-                      icon={SvgSettings}
-                    />
-                    <IconButton
-                      internal
-                      type="button"
-                      aria-label="Remove connector"
-                      tooltip="Remove connector"
+                      aria-label={t("removeConnector.tooltip")}
+                      tooltip={t("removeConnector.tooltip")}
                       onClick={() => removeConnector(connector.id)}
                       icon={SvgX}
                     />
@@ -496,21 +213,9 @@ export const FederatedConnectorSelector = ({
         </div>
       ) : (
         <div className="mt-3 p-3 border border-dashed border-border-02 rounded-12 bg-background-neutral-01 text-text-03 text-xs">
-          No federated connectors selected. Search and select connectors above.
+          {t("noneSelected.text")}
         </div>
       )}
-
-      <EntityConfigDialog
-        connectorId={configDialogState.connectorId!}
-        connectorName={configDialogState.connectorName}
-        connectorSource={configDialogState.connectorSource}
-        currentEntities={configDialogState.currentEntities}
-        onSave={saveEntityConfig}
-        onClose={() =>
-          setConfigDialogState((prev) => ({ ...prev, isOpen: false }))
-        }
-        isOpen={configDialogState.isOpen}
-      />
 
       {showError && (
         <ErrorMessage

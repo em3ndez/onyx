@@ -2,26 +2,29 @@ import time
 from typing import cast
 from uuid import uuid4
 
-import redis
 from celery import Celery
-from redis import Redis
 from redis.lock import Lock as RedisLock
 from sqlalchemy.orm import Session
 
-from onyx.configs.app_configs import DB_YIELD_PER_DEFAULT
-from onyx.configs.constants import CELERY_VESPA_SYNC_BEAT_LOCK_TIMEOUT
-from onyx.configs.constants import OnyxCeleryPriority
-from onyx.configs.constants import OnyxCeleryQueues
-from onyx.configs.constants import OnyxCeleryTask
-from onyx.configs.constants import OnyxRedisConstants
+from onyx.configs.constants import (
+    CELERY_DOCUMENT_SYNC_BEAT_LOCK_TIMEOUT,
+    OnyxCeleryPriority,
+    OnyxCeleryQueues,
+    OnyxCeleryTask,
+    OnyxRedisConstants,
+)
+from onyx.db.document import stream_document_ids
 from onyx.db.document_set import construct_document_id_select_by_docset
 from onyx.redis.redis_object_helper import RedisObjectHelper
+from onyx.redis.tenant_redis_client import TenantRedisClient
 
 
 class RedisDocumentSet(RedisObjectHelper):
     PREFIX = "documentset"
     FENCE_PREFIX = PREFIX + "_fence"
+    FENCE_TTL = 7 * 24 * 60 * 60  # 7 days - defensive TTL to prevent memory leaks
     TASKSET_PREFIX = PREFIX + "_taskset"
+    TASKSET_TTL = FENCE_TTL
 
     def __init__(self, tenant_id: str, id: int) -> None:
         super().__init__(tenant_id, str(id))
@@ -36,7 +39,7 @@ class RedisDocumentSet(RedisObjectHelper):
             self.redis.delete(self.fence_key)
             return
 
-        self.redis.set(self.fence_key, payload)
+        self.redis.set(self.fence_key, payload, ex=self.FENCE_TTL)
         self.redis.sadd(OnyxRedisConstants.ACTIVE_FENCES, self.fence_key)
 
     @property
@@ -50,10 +53,10 @@ class RedisDocumentSet(RedisObjectHelper):
 
     def generate_tasks(
         self,
-        max_tasks: int,
+        max_tasks: int,  # noqa: ARG002
         celery_app: Celery,
         db_session: Session,
-        redis_client: Redis,
+        redis_client: TenantRedisClient,
         lock: RedisLock,
         tenant_id: str,
     ) -> tuple[int, int] | None:
@@ -65,11 +68,11 @@ class RedisDocumentSet(RedisObjectHelper):
         num_tasks_sent = 0
 
         stmt = construct_document_id_select_by_docset(int(self._id), current_only=False)
-        for doc_id in db_session.scalars(stmt).yield_per(DB_YIELD_PER_DEFAULT):
+        for doc_id in stream_document_ids(db_session, stmt):
             doc_id = cast(str, doc_id)
             current_time = time.monotonic()
             if current_time - last_lock_time >= (
-                CELERY_VESPA_SYNC_BEAT_LOCK_TIMEOUT / 4
+                CELERY_DOCUMENT_SYNC_BEAT_LOCK_TIMEOUT / 4
             ):
                 lock.reacquire()
                 last_lock_time = current_time
@@ -82,10 +85,14 @@ class RedisDocumentSet(RedisObjectHelper):
 
             # add to the set BEFORE creating the task.
             redis_client.sadd(self.taskset_key, custom_task_id)
+            redis_client.expire(self.taskset_key, self.TASKSET_TTL)
 
-            celery_app.send_task(
-                OnyxCeleryTask.VESPA_METADATA_SYNC_TASK,
-                kwargs=dict(document_id=doc_id, tenant_id=tenant_id),
+            # No expires=: on_task_revoked removes an expired task from the
+            # taskset, so the set would be marked synced with this document
+            # not synced. The fence allows one task per document at a time.
+            celery_app.send_task(  # celery-expires: allow (an expired task would count as synced)
+                OnyxCeleryTask.DOCUMENT_INDEX_METADATA_SYNC_TASK,
+                kwargs={"document_id": doc_id, "tenant_id": tenant_id},
                 queue=OnyxCeleryQueues.VESPA_METADATA_SYNC,
                 task_id=custom_task_id,
                 priority=OnyxCeleryPriority.MEDIUM,
@@ -101,7 +108,7 @@ class RedisDocumentSet(RedisObjectHelper):
         self.redis.delete(self.fence_key)
 
     @staticmethod
-    def reset_all(r: redis.Redis) -> None:
+    def reset_all(r: TenantRedisClient) -> None:
         for key in r.scan_iter(RedisDocumentSet.TASKSET_PREFIX + "*"):
             r.delete(key)
 

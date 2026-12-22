@@ -1,10 +1,8 @@
 import { FormikProps, ErrorMessage } from "formik";
-import Text from "@/refresh-components/texts/Text";
-import Button from "@/refresh-components/buttons/Button";
-import { SearchMultiSelectDropdown } from "@/components/Dropdown";
-import { cn } from "@/lib/utils";
-import SvgX from "@/icons/x";
-
+import { useTranslations } from "next-intl";
+import { InputSingleComboBox, Text } from "@opal/components";
+import { Tag } from "@opal/components";
+import { Disabled } from "@opal/core";
 export type GenericMultiSelectFormType<T extends string> = {
   [K in T]: number[];
 };
@@ -45,10 +43,13 @@ export function GenericMultiSelect<
   disabled = false,
   disabledMessage,
 }: GenericMultiSelectProps<T, F>) {
+  const t = useTranslations("common.genericMultiSelect");
   if (isLoading) {
     return (
       <div className="flex flex-col gap-2 w-full">
-        <Text mainUiAction>{label}</Text>
+        <Text as="p" font="main-ui-action" color="text-05">
+          {label}
+        </Text>
         <div className="animate-pulse bg-background-neutral-02 h-10 w-full rounded-08" />
       </div>
     );
@@ -57,9 +58,11 @@ export function GenericMultiSelect<
   if (error) {
     return (
       <div className="flex flex-col gap-2 w-full">
-        <Text mainUiAction>{label}</Text>
-        <Text text03 className="text-action-danger-05">
-          Failed to load {label.toLowerCase()}. Please try again.
+        <Text as="p" font="main-ui-action" color="text-05">
+          {label}
+        </Text>
+        <Text as="p" color="status-error-05">
+          {t("loadFailed.text", { label: label.toLowerCase() })}
         </Text>
       </div>
     );
@@ -68,8 +71,12 @@ export function GenericMultiSelect<
   if (!items || items.length === 0) {
     return (
       <div className="flex flex-col gap-2 w-full">
-        <Text mainUiAction>{label}</Text>
-        <Text text03>{emptyMessage}</Text>
+        <Text as="p" font="main-ui-action" color="text-05">
+          {label}
+        </Text>
+        <Text as="p" color="text-03">
+          {emptyMessage}
+        </Text>
       </div>
     );
   }
@@ -77,15 +84,11 @@ export function GenericMultiSelect<
   const selectedIds = (formikProps.values[fieldName] as number[]) || [];
   const selectedItems = items.filter((item) => selectedIds.includes(item.id));
 
-  const handleSelect = (option: { name: string; value: string | number }) => {
+  const handleSelect = (itemId: number) => {
     if (disabled) return;
     const currentIds = (formikProps.values[fieldName] as number[]) || [];
-    const numValue =
-      typeof option.value === "string"
-        ? parseInt(option.value, 10)
-        : option.value;
-    if (!currentIds.includes(numValue)) {
-      formikProps.setFieldValue(fieldName, [...currentIds, numValue]);
+    if (!currentIds.includes(itemId)) {
+      formikProps.setFieldValue(fieldName, [...currentIds, itemId]);
     }
   };
 
@@ -100,42 +103,56 @@ export function GenericMultiSelect<
 
   return (
     <div className="flex flex-col gap-2 w-full">
-      <Text mainUiAction>{label}</Text>
+      <Text as="p" font="main-ui-action" color="text-05">
+        {label}
+      </Text>
 
-      {subtext && <Text text03>{disabled ? disabledMessage : subtext}</Text>}
+      {subtext && (
+        <Text as="p" color="text-03">
+          {(disabled ? disabledMessage : subtext) ?? ""}
+        </Text>
+      )}
 
-      <div className={cn(disabled && "opacity-50 pointer-events-none")}>
-        <SearchMultiSelectDropdown
-          options={items
-            .filter((item) => !selectedIds.includes(item.id))
-            .map((item) => ({
-              name: item.name,
-              value: item.id,
-            }))}
-          onSelect={handleSelect}
-        />
-      </div>
+      <Disabled disabled={disabled}>
+        <div>
+          <InputSingleComboBox
+            placeholder={t("search.placeholder")}
+            value=""
+            onChange={() => {}}
+            onValueChange={(selectedValue) => {
+              const numValue = parseInt(selectedValue, 10);
+              if (!isNaN(numValue)) {
+                handleSelect(numValue);
+              }
+            }}
+            options={items
+              .filter((item) => !selectedIds.includes(item.id))
+              .map((item) => ({
+                title: item.name,
+                value: String(item.id),
+              }))}
+            searchIcon
+            data-testid={`${fieldName}-search-input`}
+          />
+        </div>
+      </Disabled>
 
       {selectedItems.length > 0 && (
         <div className="flex flex-wrap gap-2">
           {selectedItems.map((item) => (
-            <Button
+            <Tag
               key={item.id}
-              secondary
+              title={item.name}
               disabled={disabled}
-              rightIcon={SvgX}
-              onClick={() => handleRemove(item.id)}
-              className="!px-2 !py-1"
-            >
-              {item.name}
-            </Button>
+              onRemove={() => handleRemove(item.id)}
+            />
           ))}
         </div>
       )}
 
       <ErrorMessage name={fieldName} component="div">
         {(msg) => (
-          <Text text03 className="text-action-danger-05">
+          <Text as="p" color="status-error-05">
             {msg}
           </Text>
         )}
